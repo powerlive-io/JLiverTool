@@ -4,9 +4,9 @@ use crate::theme::Colors;
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::h_flex;
-use gpui_component::scroll::Scrollbar;
-use gpui_component::v_flex;
+use gpui::component::h_flex;
+use gpui::component::scroll::Scrollbar;
+use gpui::component::v_flex;
 use jlivertool_core::bilibili::api::{GuardListItem, OnlineGoldRankItem};
 
 /// Guard icon URLs from Bilibili CDN

@@ -1,6 +1,6 @@
 use crate::theme::Colors;
 use gpui::*;
-use gpui_component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
+use gpui::component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
 
 use super::dashboard_view::PanelSpec;
 
@@ -88,7 +88,7 @@ mod tests {
     use gpui::{
         div, AppContext, Context, IntoElement, ParentElement, Render, TestAppContext, Window,
     };
-    use gpui_component::dock::{
+    use gpui::component::dock::{
         register_panel, DockArea, DockAreaState, DockPlacement, DockSkin, PanelHandle,
     };
     use std::sync::Arc;
@@ -103,7 +103,7 @@ mod tests {
 
     #[gpui::test]
     fn restores_legacy_layout_with_styled_nonclosable_panels(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         for spec in [
             PanelSpec {
                 name: "dashboard.danmu",

@@ -1,7 +1,7 @@
-use super::{DisplayMessage, MainView, RenderRow};
+use super::{DisplayMessage, MainView};
 use crate::app::UiCommand;
+use gpui::component::Root;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
-use gpui_component::Root;
 use jlivertool_core::events::Event;
 use jlivertool_core::messages::{DanmuMessage, GiftMessage};
 use serde_json::json;
@@ -15,11 +15,12 @@ fn gift(name: &str) -> Event {
 fn visible_messages(main: &Entity<MainView>, cx: &TestAppContext) -> Vec<String> {
     cx.read(|cx| {
         main.read(cx)
-            .render_rows
-            .iter()
+            .feed
+            .read(cx)
+            .visible_messages()
             .map(|row| match row {
-                RenderRow::Full(DisplayMessage::Gift(gift)) => gift.gift_info.name.clone(),
-                RenderRow::Full(DisplayMessage::Danmu(danmu)) => danmu.content.clone(),
+                DisplayMessage::Gift(gift) => gift.gift_info.name.clone(),
+                DisplayMessage::Danmu(danmu) => danmu.content.clone(),
                 _ => panic!("expected a one-line gift or danmu"),
             })
             .collect()
@@ -33,8 +34,91 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn composer_keeps_equal_edge_insets_when_focused(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+    cx.update(gpui::init);
+    let (_events, rx) = mpsc::channel();
+    let (tx, _commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    click(window, "danmu-composer");
+    for width in [320., 480.] {
+        let viewport = size(px(width), px(360.));
+        window.simulate_resize(viewport);
+        window.run_until_parked();
+        let field = window.debug_bounds("danmu-composer").unwrap();
+        let button = window.debug_bounds("send-btn").unwrap();
+        assert_eq!(field.size.height, px(32.));
+        assert_eq!(
+            (field.top(), field.bottom()),
+            (button.top(), button.bottom())
+        );
+        assert_eq!(field.left(), px(12.));
+        assert_eq!(viewport.width - button.right(), field.left());
+        assert_eq!(viewport.height - button.bottom(), field.left());
+    }
+}
+
+#[gpui::test]
+fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (_events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    click(window, "danmu-composer");
+    window.simulate_input("/de");
+    window.simulate_keystrokes("enter");
+    window.simulate_input("sc 离线测试");
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    main.update(window, |view, _| {
+        view.room = Some(jlivertool_core::types::RoomId::new(0, 42, 7));
+    });
+    click(window, "danmu-composer");
+    window.simulate_input("/debug sc 按钮测试");
+    click(window, "send-btn");
+    main.read_with(window, |view, cx| {
+        let sc: Vec<_> = view
+            .feed
+            .read(cx)
+            .visible_messages()
+            .map(|m| match m {
+                DisplayMessage::SuperChat(sc) => sc.message.as_str(),
+                _ => panic!("expected a local SC"),
+            })
+            .collect();
+        assert_eq!(sc, ["离线测试", "按钮测试"]);
+    });
+    for text in [
+        "/",
+        "/bad",
+        "  //hello",
+        "/title",
+        "/bye extra",
+        "/debug typo",
+    ] {
+        main.update(window, |view, cx| view.submit_input(text, cx));
+    }
+    click(window, "danmu-composer");
+    window.simulate_input("今天 / 明天");
+    click(window, "send-btn");
+    let sent: Vec<_> = commands
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            UiCommand::SendDanmu { room_id, message } => Some((room_id, message)),
+            UiCommand::StopLive { .. } | UiCommand::UpdateRoomTitle { .. } => {
+                panic!("unexpected room command")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [(42, "今天 / 明天".into())]);
+}
+
+#[gpui::test]
 fn gift_switch_hides_and_restores_the_feed_in_arrival_order(cx: &mut TestAppContext) {
-    cx.update(gpui_component::init);
+    cx.update(gpui::component::init);
     let (events, rx) = mpsc::channel();
     let (tx, commands) = mpsc::channel();
     let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));

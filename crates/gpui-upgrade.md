@@ -1,5 +1,14 @@
 # GPUI upgrade and feature review
 
+## Current desktop stack
+
+JLiverTool now uses GPUI Kit 0.11.0 (default `gpui-pre` backend 0.3.14)
+and Rust 1.99.0. The regular window and dashboard share one `DanmuFeed`
+using Kit's `MessageScroller`: one item per visible message, native text
+wrapping, and incremental append/eviction. Scrolling away pauses tail
+following; returning to the bottom resumes it. Hidden gifts remain in history
+until evicted. The dated review below describes the previous stack.
+
 Reviewed on 2026-10-10 against JLiverTool's current UI, upstream release notes,
 and the downloaded crate sources. Recommendations below are project-specific
 judgments; available features are not automatically enabled or implemented.

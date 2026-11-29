@@ -5,8 +5,8 @@ use crate::theme::update_gpui_component_theme;
 use crate::tray::{TrayCommand, TrayManager};
 use crate::views::MainView;
 use gpui::*;
-use gpui_component::init;
-use gpui_component::Root;
+use gpui::component::init;
+use gpui::component::Root;
 use jlivertool_core::config::{ConfigStore, WindowConfig};
 use jlivertool_core::database::Database;
 use jlivertool_core::events::Event;
@@ -163,10 +163,10 @@ pub fn run_app_with_plugins(
         .map(|c| c.read().get_window_config(WindowType::Main))
         .unwrap_or_default();
 
-    gpui_platform::application().with_assets(crate::assets::UiAssets).run(move |cx| {
+    gpui::application().with_assets(crate::assets::UiAssets).run(move |cx| {
         // Initialize gpui-component
         init(cx);
-        gpui_component::set_locale("zh-CN");
+        gpui::component::set_locale("zh-CN");
 
         // Configure gpui-component theme colors based on current theme
         update_gpui_component_theme(cx);
@@ -251,10 +251,10 @@ pub fn run_app_with_tray(
         .map(|c| c.read().get_window_config(WindowType::Main))
         .unwrap_or_default();
 
-    gpui_platform::application().with_assets(crate::assets::UiAssets).run(move |cx| {
+    gpui::application().with_assets(crate::assets::UiAssets).run(move |cx| {
         // Initialize gpui-component
         init(cx);
-        gpui_component::set_locale("zh-CN");
+        gpui::component::set_locale("zh-CN");
 
         // Configure gpui-component theme colors based on current theme
         update_gpui_component_theme(cx);

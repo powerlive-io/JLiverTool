@@ -31,7 +31,7 @@ pub fn set_theme(name: &str) {
 /// This should be called with the GPUI context after set_theme
 pub fn update_gpui_component_theme(cx: &mut App) {
     let theme_colors = current_theme().read();
-    gpui_component::theme::Theme::update(cx, |gpui_theme| {
+    gpui::component::theme::Theme::update(cx, |gpui_theme| {
         // Set background to transparent so window opacity can work
         // The actual background color is applied by each view with opacity
         gpui_theme.colors.background = gpui::transparent_black();

@@ -11,17 +11,18 @@ mod content_rendering;
 mod danmu_list_item;
 mod emoji_image;
 mod event_processing;
+mod feed;
 mod render;
+mod superchat_card;
 #[cfg(test)]
 mod tests;
 mod user_info_card;
 mod username;
 
-pub use content_rendering::{
-    render_content_with_links, DisplayMessage, GiftTextRole, GiftTextRun, RenderRow,
-};
-pub(crate) use content_rendering::{append_message_rows, build_render_rows, DanmuRowOptions};
-pub(crate) use danmu_list_item::DanmuListItemView;
+pub use content_rendering::{render_content_with_links, DisplayMessage};
+pub(crate) use feed::DanmuFeed;
+use content_rendering::DanmuRowOptions;
+use danmu_list_item::DanmuListItemView;
 pub(crate) use user_info_card::SelectedUserState;
 use user_info_card::UserInfoCard;
 
@@ -30,7 +31,7 @@ use crate::components::update_dialog::UpdateDialog;
 use crate::tray::{TrayManager, TrayState};
 use crate::views::setting_view::SettingsData;
 use crate::views::AudienceView;
-use crate::views::{DashboardDanmuView, DashboardView, DashboardViews};
+use crate::views::{DashboardView, DashboardViews};
 use crate::views::GiftView;
 use crate::views::SettingView;
 use crate::views::StatisticsView;
@@ -41,7 +42,6 @@ use jlivertool_core::events::Event;
 use jlivertool_core::types::RoomId;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,15 +49,23 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_DANMU_COUNT: usize = 200;
-
 /// Available commands for the command autocomplete
 pub const AVAILABLE_COMMANDS: &[(&str, &str)] = &[
     ("/title", "修改直播间标题"),
     ("/bye", "关闭直播"),
-    #[cfg(debug_assertions)]
     ("/debug", "调试: sc/gift/guard/danmu"),
 ];
+
+fn command_matches(prefix: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    AVAILABLE_COMMANDS.iter().copied().filter(move |(name, _)| name.starts_with(prefix))
+}
+
+fn complete_command(name: &str) -> String {
+    match name {
+        "/title" | "/debug" => format!("{name} "),
+        _ => name.to_owned(),
+    }
+}
 
 /// Main window view state
 pub struct MainView {
@@ -69,15 +77,6 @@ pub struct MainView {
     area_id: u64,
     online_count: u64,
     connected: bool,
-    danmu_list: VecDeque<DisplayMessage>,
-    /// Flattened render rows for the uniform_list (zero rows for hidden messages)
-    render_rows: Rc<Vec<RenderRow>>,
-    /// Last window width used to compute render_rows (for change detection)
-    last_render_width: f32,
-    /// Number of source danmu_list items processed into render_rows (for incremental append)
-    render_rows_source_count: usize,
-    /// Deferred scroll-to-bottom (applied after render_rows are rebuilt)
-    pending_scroll_to_bottom: bool,
     // Settings view entity
     setting_view: Entity<SettingView>,
     // Gift view entity
@@ -88,8 +87,8 @@ pub struct MainView {
     statistics_view: Entity<StatisticsView>,
     // Audience view entity
     audience_view: Entity<AudienceView>,
-    // Dashboard-specific mirror of the danmu feed
-    dashboard_danmu_view: Entity<DashboardDanmuView>,
+    // Shared by the regular and dashboard layouts
+    feed: Entity<DanmuFeed>,
     // Database reference for statistics
     database: Option<Arc<Database>>,
     // Config store reference for window bounds
@@ -109,8 +108,6 @@ pub struct MainView {
     click_through: bool,
     // Pending click-through change from tray (Arc for thread-safe sharing)
     pending_click_through: Arc<AtomicBool>,
-    // Scroll handle for danmu list
-    scroll_handle: UniformListScrollHandle,
     // Window handles for single-instance windows
     settings_window: Option<AnyWindowHandle>,
     gift_window: Option<AnyWindowHandle>,
@@ -119,7 +116,7 @@ pub struct MainView {
     audience_window: Option<AnyWindowHandle>,
     dashboard_view: Option<Entity<DashboardView>>,
     // Input state for danmu input (lazily initialized)
-    input_state: Option<Entity<gpui_component::input::InputState>>,
+    input_state: Option<Entity<gpui::component::input::InputState>>,
     // Subscription for input events (must be kept alive)
     _input_subscription: Option<Subscription>,
     // Flag to clear input on next render (using Rc<Cell> for sharing with callback)
@@ -169,8 +166,7 @@ impl MainView {
         let superchat_view = cx.new(SuperChatView::new);
         let statistics_view = cx.new(StatisticsView::new);
         let audience_view = cx.new(AudienceView::new);
-        let dashboard_danmu_view =
-            cx.new(|_| DashboardDanmuView::new(selected_user.clone()));
+        let feed = cx.new(|cx| DanmuFeed::new(selected_user.clone(), cx));
 
         // Setup callbacks for setting view
         let tx_login = command_tx.clone();
@@ -212,7 +208,7 @@ impl MainView {
                             .update(cx, |v, cx| v.set_opacity(opacity, cx));
                         view.audience_view
                             .update(cx, |v, cx| v.set_opacity(opacity, cx));
-                        view.sync_dashboard_danmu_style(cx);
+                        view.sync_feed_style(cx);
                         cx.notify();
                     });
                 }
@@ -279,11 +275,6 @@ impl MainView {
                         let old_interact_display = view.interact_display;
                         let old_guard_effect = view.guard_effect;
                         let old_level_effect = view.level_effect;
-                        let old_message_count = view.danmu_list.len();
-
-                        if view.row_options.gift_display != gift_display && view.is_at_bottom() {
-                            view.scroll_to_bottom();
-                        }
                         view.row_options.lite_mode = lite_mode;
                         view.row_options.medal_display = medal_display;
                         view.row_options.gift_display = gift_display;
@@ -291,39 +282,20 @@ impl MainView {
                         view.guard_effect = guard_effect;
                         view.level_effect = level_effect;
 
-                        // Force rebuild of render rows on layout-affecting changes
-                        view.last_render_width = 0.0;
-                        view.render_rows_source_count = 0;
-
-                        // Remove interact messages if interact_display was disabled
-                        if old_interact_display && !interact_display {
-                            view.danmu_list
-                                .retain(|msg| !matches!(msg, DisplayMessage::Interact(_)));
-                        }
-
-                        // Remove entry effect messages based on settings changes
-                        if (old_guard_effect && !guard_effect)
+                        if (old_interact_display && !interact_display)
+                            || (old_guard_effect && !guard_effect)
                             || (old_level_effect && !level_effect)
                         {
-                            view.danmu_list.retain(|msg| {
-                                if let DisplayMessage::EntryEffect(entry) = msg {
-                                    let is_guard =
-                                        entry.privilege_type >= 1 && entry.privilege_type <= 3;
-                                    if is_guard {
-                                        guard_effect // Keep if guard_effect is still enabled
-                                    } else {
-                                        level_effect // Keep if level_effect is still enabled
-                                    }
-                                } else {
-                                    true // Keep non-entry-effect messages
-                                }
+                            view.feed.update(cx, |feed, cx| {
+                                feed.retain(|msg| match msg {
+                                    DisplayMessage::Interact(_) => interact_display,
+                                    DisplayMessage::EntryEffect(entry) if (1..=3).contains(&entry.privilege_type) => guard_effect,
+                                    DisplayMessage::EntryEffect(_) => level_effect,
+                                    _ => true,
+                                }, cx);
                             });
                         }
-
-                        view.sync_dashboard_danmu_style(cx);
-                        if old_message_count != view.danmu_list.len() {
-                            view.sync_dashboard_danmu(cx);
-                        }
+                        view.sync_feed_style(cx);
                         cx.notify();
                     });
                 }
@@ -344,8 +316,7 @@ impl MainView {
                     // Update local font size
                     let _ = entity.update(cx, |view, cx| {
                         view.row_options.font_size = font_size;
-                        view.last_render_width = 0.0; // Force rebuild of render rows
-                        view.sync_dashboard_danmu_style(cx);
+                        view.sync_feed_style(cx);
                         cx.notify();
                     });
                 }
@@ -480,17 +451,12 @@ impl MainView {
             area_id: 0,
             online_count: 0,
             connected: false,
-            danmu_list: VecDeque::with_capacity(MAX_DANMU_COUNT),
-            render_rows: Rc::new(Vec::new()),
-            last_render_width: 0.0,
-            render_rows_source_count: 0,
-            pending_scroll_to_bottom: true,
             setting_view,
             gift_view,
             superchat_view,
             statistics_view,
             audience_view,
-            dashboard_danmu_view,
+            feed,
             database: None,
             config: None,
             opacity: 1.0,
@@ -502,7 +468,6 @@ impl MainView {
             pending_always_on_top: None,
             click_through: false,
             pending_click_through: Arc::new(AtomicBool::new(false)),
-            scroll_handle: UniformListScrollHandle::new(),
             settings_window: None,
             gift_window: None,
             superchat_window: None,
@@ -652,68 +617,43 @@ impl MainView {
         }
     }
 
-    /// Check if scroll is at or near the bottom
-    fn is_at_bottom(&self) -> bool {
-        if self.render_rows.len() <= 1 {
-            return true;
-        }
-
-        let scroll_state = self.scroll_handle.0.borrow();
-        let base_handle = &scroll_state.base_handle;
-        let offset = base_handle.offset();
-        let max_offset = base_handle.max_offset();
-        let threshold = px(50.0);
-        offset.y <= -max_offset.y + threshold
-    }
-
-    fn active_danmu_is_at_bottom(&self, cx: &App) -> bool {
-        if self.dashboard_view.is_some() {
-            self.dashboard_danmu_view.read(cx).is_at_bottom()
-        } else {
-            self.is_at_bottom()
-        }
-    }
-
     fn push_display_message(&mut self, message: DisplayMessage, cx: &mut Context<Self>) {
-        let dashboard_active = self.dashboard_view.is_some();
-        let should_auto_scroll = self.active_danmu_is_at_bottom(cx);
-        let dashboard_message = dashboard_active.then(|| message.clone());
+        self.feed.update(cx, |feed, cx| feed.push(message, cx));
+    }
 
-        self.danmu_list.push_back(message);
-        let mut removed_from_front = 0;
-        if should_auto_scroll {
-            while self.danmu_list.len() > MAX_DANMU_COUNT {
-                self.danmu_list.pop_front();
-                removed_from_front += 1;
+    /// Slash-prefixed input is reserved even when the command is unknown,
+    /// incomplete, or unavailable. Leave unhandled drafts in the editor.
+    fn submit_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let args = args.trim();
+        if name == "/debug" {
+            let (kind, content) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            if !self.handle_debug_command(kind, content.trim(), cx) {
+                return;
             }
-            self.scroll_to_bottom();
+        } else {
+            let Some(room_id) = self.room.as_ref().map(|r| r.real_id()) else {
+                return;
+            };
+            let command = match name {
+                "/title" if !args.is_empty() => UiCommand::UpdateRoomTitle { room_id, title: args.to_owned() },
+                "/bye" if args.is_empty() => UiCommand::StopLive { room_id },
+                _ if name.starts_with('/') => return,
+                _ => UiCommand::SendDanmu { room_id, message: text.to_owned() },
+            };
+            let _ = self.command_tx.send(command);
         }
-
-        if let Some(message) = dashboard_message {
-            self.dashboard_danmu_view.update(cx, |view, cx| {
-                view.push_message(message, removed_from_front, cx);
-            });
-        }
+        self.pending_input_clear.set(true);
+        self.show_command_popup.set(false);
+        self.selected_command_index.set(0);
+        cx.notify();
     }
 
-    /// Scroll to the bottom of the danmu list (deferred until render_rows are rebuilt)
-    fn scroll_to_bottom(&mut self) {
-        self.pending_scroll_to_bottom = true;
-    }
-
-    /// Apply pending scroll-to-bottom after render_rows have been rebuilt
-    fn apply_pending_scroll(&mut self) {
-        if self.pending_scroll_to_bottom && !self.render_rows.is_empty() {
-            self.pending_scroll_to_bottom = false;
-            let last_index = self.render_rows.len().saturating_sub(1);
-            self.scroll_handle
-                .scroll_to_item(last_index, ScrollStrategy::Bottom);
-        }
-    }
-
-    /// Handle debug commands (only available in debug builds)
-    #[cfg(debug_assertions)]
-    pub(super) fn handle_debug_command(&mut self, args: &str, cx: &mut Context<Self>) {
+    fn handle_debug_command(&mut self, sub_cmd: &str, content: &str, cx: &mut Context<Self>) -> bool {
         use jlivertool_core::messages::{GiftInfo, GiftMessage, GuardMessage, SuperChatMessage};
         use jlivertool_core::types::{MedalInfo, Sender};
 
@@ -737,9 +677,7 @@ impl MainView {
             },
         };
 
-        let parts: Vec<&str> = args.splitn(2, ' ').collect();
-        let sub_cmd = parts.first().copied().unwrap_or("");
-        let content = parts.get(1).copied().unwrap_or("测试内容");
+        let content = if content.is_empty() { "测试内容" } else { content };
 
         let message = match sub_cmd {
             "sc" => {
@@ -794,7 +732,7 @@ impl MainView {
                 };
                 DisplayMessage::Guard(guard)
             }
-            "danmu" | _ => {
+            "danmu" => {
                 let danmu = jlivertool_core::messages::DanmuMessage {
                     sender: fake_sender,
                     content: content.to_string(),
@@ -807,65 +745,17 @@ impl MainView {
                 };
                 DisplayMessage::Danmu(danmu)
             }
+            _ => return false,
         };
 
         self.push_display_message(message, cx);
-        // Reset render rows so they get rebuilt on next render
-        self.render_rows_source_count = 0;
-        self.render_rows = Rc::new(Vec::new());
-    }
-
-    /// Update render rows: full rebuild if width changed, incremental append otherwise.
-    pub(super) fn update_render_rows(&mut self, window_width: f32) {
-        if (window_width - self.last_render_width).abs() > 1.0 || self.last_render_width == 0.0 {
-            self.rebuild_render_rows(window_width);
-        } else {
-            self.append_new_render_rows(window_width);
-        }
-    }
-
-    /// Fully rebuild render_rows from danmu_list for the given window width.
-    fn rebuild_render_rows(&mut self, window_width: f32) {
-        let available_width = window_width - 14.0; // scrollbar buffer
-        let rows = build_render_rows(&self.danmu_list, available_width, self.row_options);
-        self.render_rows = Rc::new(rows);
-        self.last_render_width = window_width;
-        self.render_rows_source_count = self.danmu_list.len();
-    }
-
-    /// Incrementally append new messages to render_rows.
-    fn append_new_render_rows(&mut self, window_width: f32) {
-        let current_source_len = self.danmu_list.len();
-
-        // If items were removed from front (MAX_DANMU_COUNT), full rebuild needed
-        if current_source_len < self.render_rows_source_count {
-            self.rebuild_render_rows(window_width);
-            return;
-        }
-
-        // Nothing new to add
-        if current_source_len == self.render_rows_source_count {
-            return;
-        }
-
-        let available_width = window_width - 14.0;
-        let mut rows = Rc::try_unwrap(std::mem::replace(&mut self.render_rows, Rc::new(Vec::new())))
-            .unwrap_or_else(|rc| (*rc).clone());
-
-        let new_start = self.render_rows_source_count;
-        for i in new_start..current_source_len {
-            let msg = &self.danmu_list[i];
-            append_message_rows(&mut rows, msg, available_width, self.row_options);
-        }
-
-        self.render_rows = Rc::new(rows);
-        self.render_rows_source_count = current_source_len;
+        true
     }
 
     /// Open settings window
     fn open_settings_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         use crate::views::WindowBoundsTracker;
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         // Check if window is already open and focus it
@@ -934,7 +824,7 @@ impl MainView {
     /// This is called from cx.spawn() to avoid opening windows during render
     fn open_settings_window_deferred(&mut self, cx: &mut Context<Self>) {
         use crate::views::WindowBoundsTracker;
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         // Check if window is already open and focus it
@@ -999,22 +889,8 @@ impl MainView {
         }
     }
 
-    fn sync_dashboard_danmu(&mut self, cx: &mut Context<Self>) {
-        if self.dashboard_view.is_none() {
-            return;
-        }
-        self.sync_dashboard_danmu_now(cx);
-    }
-
-    fn sync_dashboard_danmu_now(&mut self, cx: &mut Context<Self>) {
-        let messages = &self.danmu_list;
-        self.dashboard_danmu_view.update(cx, |view, cx| {
-            view.replace_messages(messages, cx);
-        });
-    }
-
-    fn sync_dashboard_danmu_style(&mut self, cx: &mut Context<Self>) {
-        self.dashboard_danmu_view.update(cx, |view, cx| {
+    fn sync_feed_style(&mut self, cx: &mut Context<Self>) {
+        self.feed.update(cx, |view, cx| {
             view.set_style(self.row_options, self.opacity, cx);
         });
     }
@@ -1061,7 +937,6 @@ impl MainView {
             }
 
             self.dashboard_view = None;
-            self.last_render_width = 0.0;
             self.last_saved_bounds = None;
 
             let saved_size = self.regular_window_size.or_else(|| {
@@ -1102,9 +977,6 @@ impl MainView {
         let (dashboard_width, dashboard_height) = saved_size.unwrap_or((1440, 900));
 
         self.close_dashboard_secondary_windows(cx);
-        self.sync_dashboard_danmu_now(cx);
-        self.sync_dashboard_danmu_style(cx);
-
         if let Some(db) = &self.database {
             let room_id = self.room.as_ref().map(|room| room.real_id());
             self.statistics_view.update(cx, |view, cx| {
@@ -1140,7 +1012,7 @@ impl MainView {
             });
         }
 
-        let danmu_view = self.dashboard_danmu_view.clone();
+        let danmu_view = self.feed.clone();
         let gift_view = self.gift_view.clone();
         let superchat_view = self.superchat_view.clone();
         let statistics_view = self.statistics_view.clone();
@@ -1175,7 +1047,7 @@ impl MainView {
     /// Open gift window
     fn open_gift_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         use crate::views::{WindowBoundsTracker, WindowFrame};
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         if self.dashboard_view.is_some() {
@@ -1245,7 +1117,7 @@ impl MainView {
     /// Open superchat window
     fn open_superchat_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         use crate::views::{WindowBoundsTracker, WindowFrame};
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         if self.dashboard_view.is_some() {
@@ -1316,7 +1188,7 @@ impl MainView {
     /// Open statistics window
     fn open_statistics_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         use crate::views::{WindowBoundsTracker, WindowFrame};
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         if self.dashboard_view.is_some() {
@@ -1390,7 +1262,7 @@ impl MainView {
     /// Open audience window
     fn open_audience_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         use crate::views::{WindowBoundsTracker, WindowFrame};
-        use gpui_component::Root;
+        use gpui::component::Root;
         use jlivertool_core::types::WindowType;
 
         if self.dashboard_view.is_some() {

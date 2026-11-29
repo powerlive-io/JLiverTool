@@ -1,16 +1,14 @@
 //! Render methods for MainView
 
 use super::user_info_card::SelectedUser;
-use super::{DanmuListItemView, MainView, UserInfoCard};
+use super::{MainView, UserInfoCard};
 use crate::app::UiCommand;
 use crate::components::draggable_area;
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::h_flex;
-use gpui_component::scroll::Scrollbar;
-use gpui_component::v_flex;
-use std::rc::Rc;
+use gpui::component::h_flex;
+use gpui::component::v_flex;
 
 impl MainView {
     fn render_user_info_overlay(
@@ -462,14 +460,16 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use super::AVAILABLE_COMMANDS;
+        use super::{command_matches, complete_command};
 
         let opacity = self.opacity;
-        let command_tx = self.command_tx.clone();
-        let room_id = self.room.as_ref().map(|r| r.real_id());
+        let control_height = px(32.);
+        let control_radius = px(6.);
+        let footer_inset = px(12.);
+        let footer_bg = Colors::bg_secondary_with_opacity(opacity);
 
         struct CommandInputWrapper {
-            input: Entity<gpui_component::input::InputState>,
+            input: Entity<gpui::component::input::InputState>,
         }
 
         let state = window.use_keyed_state(
@@ -477,8 +477,8 @@ impl MainView {
             cx,
             |window, cx| {
                 let input = cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
-                        .placeholder("发送弹幕或输入命令 (/title, /bye)...")
+                    gpui::component::input::InputState::new(window, cx)
+                        .placeholder("发送弹幕，或输入 / 查看命令")
                 });
                 CommandInputWrapper { input }
             },
@@ -487,28 +487,20 @@ impl MainView {
         let input_state = state.read(cx).input.clone();
 
         if self.input_state.as_ref() != Some(&input_state) {
-            let command_tx_enter = self.command_tx.clone();
-            let pending_clear = self.pending_input_clear.clone();
             let show_popup = self.show_command_popup.clone();
             let selected_idx = self.selected_command_index.clone();
             let pending_cmd = self.pending_command_insert.clone();
             let subscription = cx.subscribe(
                 &input_state,
-                move |this, input, event: &gpui_component::input::InputEvent, cx| {
+                move |this, input, event: &gpui::component::input::InputEvent, cx| {
                     match event {
-                        gpui_component::input::InputEvent::PressEnter { .. } => {
+                        gpui::component::input::InputEvent::PressEnter { .. } => {
+                            let text = input.read(cx).text().to_string();
                             // If popup is showing and user presses enter, select the command
                             if show_popup.get() {
                                 let idx = selected_idx.get();
-                                if idx < AVAILABLE_COMMANDS.len() {
-                                    let (cmd, _) = AVAILABLE_COMMANDS[idx];
-                                    // Set the command text with a trailing space for /title
-                                    let new_text = if cmd == "/title" {
-                                        format!("{} ", cmd)
-                                    } else {
-                                        cmd.to_string()
-                                    };
-                                    *pending_cmd.borrow_mut() = Some(new_text);
+                                if let Some((cmd, _)) = command_matches(&text).nth(idx) {
+                                    *pending_cmd.borrow_mut() = Some(complete_command(cmd));
                                     show_popup.set(false);
                                     selected_idx.set(0);
                                     cx.notify();
@@ -516,57 +508,18 @@ impl MainView {
                                 }
                             }
 
-                            let text = input.read(cx).text().to_string().trim().to_string();
-                            if text.is_empty() {
-                                return;
-                            }
-
-                            // Handle debug commands (debug builds only)
-                            #[cfg(debug_assertions)]
-                            if let Some(args) = text.strip_prefix("/debug ") {
-                                this.handle_debug_command(args, cx);
-                                pending_clear.set(true);
-                                show_popup.set(false);
-                                selected_idx.set(0);
-                                cx.notify();
-                                return;
-                            }
-
-                            if let Some(room_id) = this.room.as_ref().map(|r| r.real_id()) {
-                                if let Some(title) = text.strip_prefix("/title ") {
-                                    let title = title.trim().to_string();
-                                    if !title.is_empty() {
-                                        let _ = command_tx_enter
-                                            .send(UiCommand::UpdateRoomTitle { room_id, title });
-                                    }
-                                } else if text == "/bye" {
-                                    let _ = command_tx_enter.send(UiCommand::StopLive { room_id });
-                                } else {
-                                    let _ = command_tx_enter.send(UiCommand::SendDanmu {
-                                        room_id,
-                                        message: text,
-                                    });
-                                }
-                            }
-
-                            pending_clear.set(true);
-                            show_popup.set(false);
-                            selected_idx.set(0);
-                            cx.notify();
+                            this.submit_input(&text, cx);
                         }
-                        gpui_component::input::InputEvent::Change => {
+                        gpui::component::input::InputEvent::Change => {
                             let text = input.read(cx).text().to_string();
                             // Show popup when text starts with "/" but is not a complete command with args
                             let should_show = text.starts_with('/')
-                                && !text.contains(' ')
-                                && text.len() < 10;
+                                && command_matches(&text).any(|(name, _)| name != text);
                             show_popup.set(should_show);
-                            if !should_show {
-                                selected_idx.set(0);
-                            }
+                            selected_idx.set(0);
                             cx.notify();
                         }
-                        gpui_component::input::InputEvent::Blur => {
+                        gpui::component::input::InputEvent::Blur => {
                             // Hide popup when input loses focus
                             show_popup.set(false);
                             selected_idx.set(0);
@@ -604,14 +557,7 @@ impl MainView {
 
         // Get current input text to filter commands
         let current_text = input_state.read(cx).text().to_string();
-        let filtered_commands: Vec<(usize, &str, &str)> = AVAILABLE_COMMANDS
-            .iter()
-            .enumerate()
-            .filter(|(_, (cmd, _))| {
-                current_text.is_empty() || cmd.starts_with(&current_text)
-            })
-            .map(|(i, (cmd, desc))| (i, *cmd, *desc))
-            .collect();
+        let filtered_commands: Vec<_> = command_matches(&current_text).collect();
 
         // Clone state for popup click handlers
         let input_state_for_popup = input_state.clone();
@@ -623,17 +569,37 @@ impl MainView {
         let selected_idx_for_key = self.selected_command_index.clone();
         let pending_cmd_for_key = self.pending_command_insert.clone();
         let filtered_count = filtered_commands.len();
+        let selected_completion = filtered_commands.get(selected_idx).map(|&(cmd, _)| cmd);
+
+        // Paint one continuous backdrop. Two separate translucent fills would
+        // reset alpha at the list/footer seam, especially over a bright desktop.
+        let overlap = px(28.);
+        let feed = self.feed.clone();
+        let backdrop = canvas(|_, _, _| (), move |bounds, _, window, cx| {
+            let seam = overlap / bounds.size.height;
+            let (start, end) = if feed.read(cx).is_reading_history(cx) {
+                (0., seam)
+            } else {
+                // Keep the latest message unobscured; fade within the title row.
+                (seam, (overlap + px(28.)) / bounds.size.height)
+            };
+            window.paint_quad(fill(bounds, linear_gradient(
+                180.,
+                linear_color_stop(footer_bg.opacity(0.), start),
+                linear_color_stop(footer_bg, end),
+            )));
+        })
+        .absolute().top(-overlap).bottom_0().left_0().right_0();
 
         v_flex()
+            .relative()
             .w_full()
-            .bg(Colors::bg_secondary_with_opacity(opacity))
-            .border_t_1()
-            .border_color(Colors::bg_hover_with_opacity(opacity))
+            .child(backdrop)
             .child(
                 h_flex()
                     .w_full()
                     .h(px(32.0))
-                    .px_3()
+                    .px(footer_inset)
                     .items_center()
                     .justify_between()
                     .child(
@@ -690,15 +656,8 @@ impl MainView {
                             }
                             "tab" => {
                                 // Tab also selects the current command
-                                let idx = selected_idx_for_key.get();
-                                if idx < AVAILABLE_COMMANDS.len() {
-                                    let (cmd, _) = AVAILABLE_COMMANDS[idx];
-                                    let new_text = if cmd == "/title" {
-                                        format!("{} ", cmd)
-                                    } else {
-                                        cmd.to_string()
-                                    };
-                                    *pending_cmd_for_key.borrow_mut() = Some(new_text);
+                                if let Some(cmd) = selected_completion {
+                                    *pending_cmd_for_key.borrow_mut() = Some(complete_command(cmd));
                                     show_popup_for_key.set(false);
                                     selected_idx_for_key.set(0);
                                     cx.stop_propagation();
@@ -711,66 +670,41 @@ impl MainView {
                     .child(
                         h_flex()
                             .w_full()
-                            .h(px(40.0))
-                            .px_3()
-                            .py_2()
+                            .px(footer_inset)
+                            .pt(px(4.))
+                            .pb(footer_inset)
                             .gap_2()
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(gpui_component::input::Input::new(&input_state).cleanable(true)),
+                                    .h(control_height)
+                                    .debug_selector(|| "danmu-composer".into())
+                                    .child(gpui::component::input::Input::new(&input_state)
+                                        .cleanable(true)
+                                        .size_full()
+                                        .rounded(control_radius)),
                             )
                             .child(
                                 div()
                                     .id("send-btn")
+                                    .debug_selector(|| "send-btn".into())
                                     .px_3()
-                                    .py(px(6.0))
-                                    .rounded(px(4.0))
+                                    .h(control_height)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(control_radius)
                                     .cursor_pointer()
                                     .bg(Colors::accent())
                                     .hover(|s| s.opacity(0.8))
                                     .text_size(px(12.0))
                                     .text_color(Colors::button_text())
                                     .child("发送")
-                                    .on_click({
-                                        move |_event, window, cx| {
-                                            let text = input_state_for_click
-                                                .read(cx)
-                                                .text()
-                                                .to_string()
-                                                .trim()
-                                                .to_string();
-                                            if text.is_empty() {
-                                                return;
-                                            }
-
-                                            if let Some(room_id) = room_id {
-                                                if let Some(title) = text.strip_prefix("/title ") {
-                                                    let title = title.trim().to_string();
-                                                    if !title.is_empty() {
-                                                        let _ =
-                                                            command_tx.send(UiCommand::UpdateRoomTitle {
-                                                                room_id,
-                                                                title,
-                                                            });
-                                                    }
-                                                } else if text == "/bye" {
-                                                    let _ =
-                                                        command_tx.send(UiCommand::StopLive { room_id });
-                                                } else {
-                                                    let _ = command_tx.send(UiCommand::SendDanmu {
-                                                        room_id,
-                                                        message: text,
-                                                    });
-                                                }
-                                            }
-
-                                            input_state_for_click.update(cx, |state, cx| {
-                                                state.set_value("", window, cx);
-                                            });
-                                        }
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let text = input_state_for_click.read(cx).text().to_string();
+                                        this.submit_input(&text, cx);
+                                    })),
                             ),
                     )
                     // Command autocomplete popup
@@ -778,9 +712,9 @@ impl MainView {
                         this.child(
                             div()
                                 .absolute()
-                                .bottom(px(44.0))
-                                .left(px(12.0))
-                                .right(px(12.0))
+                                .bottom(relative(1.))
+                                .left(footer_inset)
+                                .right(footer_inset)
                                 .bg(Colors::bg_secondary_with_opacity(opacity))
                                 .border_1()
                                 .border_color(Colors::border())
@@ -791,7 +725,7 @@ impl MainView {
                                     v_flex()
                                         .w_full()
                                         .py_1()
-                                        .children(filtered_commands.iter().enumerate().map(|(display_idx, (_, cmd, desc))| {
+                                        .children(filtered_commands.iter().enumerate().map(|(display_idx, (cmd, desc))| {
                                             let is_selected = display_idx == selected_idx;
                                             let cmd_str = cmd.to_string();
                                             let show_popup_for_item = show_popup_state.clone();
@@ -807,11 +741,7 @@ impl MainView {
                                                 .when(is_selected, |s| s.bg(Colors::bg_hover_with_opacity(opacity)))
                                                 .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
                                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                                    let new_text = if cmd_str == "/title" {
-                                                        format!("{} ", cmd_str)
-                                                    } else {
-                                                        cmd_str.clone()
-                                                    };
+                                                    let new_text = complete_command(&cmd_str);
                                                     // Set the value directly since we have window access
                                                     input_for_focus.update(cx, |state, cx| {
                                                         state.set_value(&new_text, window, cx);
@@ -845,52 +775,7 @@ impl MainView {
             ))
     }
 
-    pub(super) fn render_danmu_list(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let font_size = self.row_options.font_size;
-        let lite_mode = self.row_options.lite_mode;
-        let medal_display = self.row_options.medal_display;
-        let opacity = self.opacity;
-        let scroll_handle = self.scroll_handle.clone();
-        let selected_user = self.selected_user.clone();
 
-        let render_rows = Rc::clone(&self.render_rows);
-        let item_count = render_rows.len();
-
-        h_flex()
-            .id("danmu-container")
-            .flex_1()
-            .w_full()
-            .overflow_hidden()
-            .child(
-                uniform_list("danmu-list", item_count, {
-                    move |range, _window, _cx| {
-                        range
-                            .map(|ix| {
-                                let row = render_rows[ix].clone();
-                                let selected_user = selected_user.clone();
-                                DanmuListItemView::new(
-                                    row,
-                                    ix,
-                                    font_size,
-                                    lite_mode,
-                                    medal_display,
-                                    opacity,
-                                    selected_user,
-                                ).render_element()
-                            })
-                            .collect()
-                    }
-                })
-                .flex_1()
-                .h_full()
-                .track_scroll(&scroll_handle),
-            )
-            .child(Scrollbar::vertical(&scroll_handle))
-    }
 }
 
 impl Render for MainView {
@@ -1009,17 +894,12 @@ impl Render for MainView {
                 .into_any_element();
         }
 
-        // Update render rows (incremental if width unchanged, full rebuild if changed)
-        let window_width = f32::from(bounds.size.width);
-        self.update_render_rows(window_width);
-        self.apply_pending_scroll();
-
         v_flex()
             .size_full()
             .bg(Colors::bg_primary_with_opacity(opacity))
             .text_color(Colors::text_primary())
             .child(self.render_header(window, cx))
-            .child(self.render_danmu_list(window, cx))
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(self.feed.clone()))
             .child(self.render_footer(window, cx))
             .when_some(selected_user, |this, selected| {
                 this.child(self.render_user_info_overlay(&selected, danmu_history, opacity))

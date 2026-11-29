@@ -3,12 +3,12 @@ use crate::theme::Colors;
 use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState, MaskPattern};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::scroll::Scrollbar;
-use gpui_component::switch::Switch;
-use gpui_component::{h_flex, v_flex, Selectable, Sizable};
+use gpui::component::button::{Button, ButtonVariants};
+use gpui::component::input::{Input, InputEvent, InputState, MaskPattern};
+use gpui::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui::component::scroll::Scrollbar;
+use gpui::component::switch::Switch;
+use gpui::component::{h_flex, v_flex, Selectable, Sizable};
 use jlivertool_core::types::guard_level_name;
 use std::time::{Duration, Instant};
 
@@ -332,7 +332,7 @@ impl GiftView {
             .w_full()
             .overflow_hidden()
             .when(confirmation.read(cx).armed.is_some(), |el| {
-                el.on_scroll_wheel(
+                el.on_scroll(
                     window.listener_for(&confirmation, |this, _, _, cx| this.cancel(cx)),
                 )
                 .capture_key_down(window.listener_for(

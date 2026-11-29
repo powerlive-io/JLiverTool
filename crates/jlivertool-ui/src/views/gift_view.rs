@@ -215,7 +215,7 @@ impl GiftView {
                     crate::platform::set_window_always_on_top(window, true);
                 }
                 let frame = cx.new(|_| crate::views::WindowFrame::new(query, "在线记录查询"));
-                cx.new(|cx| gpui_component::Root::new(frame, window, cx))
+                cx.new(|cx| gpui::component::Root::new(frame, window, cx))
             },
         ) {
             Ok(handle) => self.online_window = Some(handle.into()),

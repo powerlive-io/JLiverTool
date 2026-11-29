@@ -1,17 +1,18 @@
 //! Cookie-authenticated gift history, separate from the local live-event log.
 
+use super::picker_date::picker_date;
 use crate::app::UiCommand;
 use crate::theme::Colors;
 use crate::views::window_wrapper::WindowFrameContent;
 use chrono::{Datelike, Duration, NaiveDate};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::calendar::{Date, Matcher};
-use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateRangePreset};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::scroll::Scrollbar;
-use gpui_component::{h_flex, v_flex, Disableable, Icon, IconName, Sizable, Size};
+use gpui::component::button::{Button, ButtonVariants};
+use gpui::component::calendar::{Date, Matcher};
+use gpui::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateRangePreset};
+use gpui::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui::component::scroll::Scrollbar;
+use gpui::component::{h_flex, v_flex, Disableable, Icon, IconName, Sizable, Size};
 use jlivertool_core::bilibili::api::{
     gift_stream_date_ranges, gift_stream_default_period, gift_stream_today, GiftStreamCategory,
     GiftStreamFilter, GiftStreamRecord, GiftStreamType,
@@ -37,7 +38,7 @@ pub struct OnlineGiftView {
     subscriptions: Vec<Subscription>,
     selected_gift: Option<GiftStreamType>,
     selected_category: Option<usize>,
-    queried_period: Option<(NaiveDate, NaiveDate)>,
+    queried_period: Option<(jiff::civil::Date, jiff::civil::Date)>,
     has_queried: bool,
     error: bool,
     pending: Option<u64>,
@@ -48,10 +49,11 @@ pub struct OnlineGiftView {
 
 impl OnlineGiftView {
     pub fn new(command_tx: mpsc::Sender<UiCommand>) -> Self {
+        let (begin, end) = gift_stream_default_period(gift_stream_today());
         Self {
             command_tx,
             account: None,
-            period: gift_stream_default_period(gift_stream_today()).into(),
+            period: (picker_date(begin), picker_date(end)).into(),
             date_picker: None,
             gift_types: Vec::new(),
             types_pending: None,
@@ -269,7 +271,7 @@ impl OnlineGiftView {
             let picker = cx.new(|cx| {
                 let mut picker = DatePickerState::range(window, cx)
                     .date_format("%Y-%m-%d")
-                    .disabled_matcher(Matcher::custom(|date| *date >= gift_stream_today()));
+                    .disabled_matcher(Matcher::custom(|date| *date >= picker_date(gift_stream_today())));
                 picker.set_date(self.period, window, cx);
                 picker
             });
@@ -454,16 +456,17 @@ impl OnlineGiftView {
 }
 
 fn date_presets(today: NaiveDate) -> Vec<DateRangePreset> {
+    let range = |label, start, end| DateRangePreset::range(label, picker_date(start), picker_date(end));
     let yesterday = today.pred_opt().unwrap();
     let last_month_end = today.with_day(1).unwrap().pred_opt().unwrap();
     let mut presets = vec![
-        DateRangePreset::range("昨天", yesterday, yesterday),
-        DateRangePreset::range("近 7 天", today - Duration::days(7), yesterday),
-        DateRangePreset::range("近 30 天", today - Duration::days(30), yesterday),
-        DateRangePreset::range("上月", last_month_end.with_day(1).unwrap(), last_month_end),
+        range("昨天", yesterday, yesterday),
+        range("近 7 天", today - Duration::days(7), yesterday),
+        range("近 30 天", today - Duration::days(30), yesterday),
+        range("上月", last_month_end.with_day(1).unwrap(), last_month_end),
     ];
     if today.day() > 1 {
-        presets.push(DateRangePreset::range(
+        presets.push(range(
             "本月至昨天",
             today.with_day(1).unwrap(),
             yesterday,

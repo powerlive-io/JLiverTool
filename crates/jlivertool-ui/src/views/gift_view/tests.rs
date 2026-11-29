@@ -1,16 +1,16 @@
 use super::{GiftEntry, GiftView};
 use gpui::{
     point, px, size, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
 };
-use gpui_component::Root;
+use gpui::component::Root;
 use jlivertool_core::database::Database;
 use jlivertool_core::messages::{GiftMessage, GuardMessage};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 fn sample_records(cx: &mut TestAppContext) -> Entity<GiftView> {
-    cx.update(gpui_component::init);
+    cx.update(gpui::component::init);
     let view = cx.new(GiftView::new);
     view.update(cx, |view, cx| {
         let mut gift = GiftMessage::from_raw(
@@ -169,7 +169,7 @@ fn interrupted_delete_requires_a_new_first_click(cx: &mut TestAppContext) {
         .debug_bounds("gift-confirm-delete-flower")
         .unwrap()
         .center();
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.0), px(20.0))),
         ..Default::default()

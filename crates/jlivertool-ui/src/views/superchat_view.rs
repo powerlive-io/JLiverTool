@@ -5,8 +5,8 @@ use crate::views::window_wrapper::WindowFrameContent;
 use crate::views::render_content_with_links;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::h_flex;
-use gpui_component::v_flex;
+use gpui::component::h_flex;
+use gpui::component::v_flex;
 use jlivertool_core::database::Database;
 use jlivertool_core::messages::SuperChatMessage;
 use std::cell::RefCell;
@@ -33,7 +33,7 @@ pub struct SuperChatView {
     show_clear_confirm: bool,
     show_archived: bool,
     search_query: String,
-    search_input: Option<Entity<gpui_component::input::InputState>>,
+    search_input: Option<Entity<gpui::component::input::InputState>>,
     controls_window: Option<WindowId>,
 }
 
@@ -198,7 +198,7 @@ impl SuperChatView {
         if self.search_input.is_none() {
             let search_query = self.search_query.clone();
             let input = cx.new(|cx| {
-                let mut state = gpui_component::input::InputState::new(window, cx)
+                let mut state = gpui::component::input::InputState::new(window, cx)
                     .placeholder("搜索用户名或内容...");
                 if !search_query.is_empty() {
                     state.set_value(search_query, window, cx);
@@ -231,7 +231,7 @@ impl SuperChatView {
                     .child(
                         div()
                             .flex_1()
-                            .child(gpui_component::input::Input::new(&input_state).cleanable(true)),
+                            .child(gpui::component::input::Input::new(&input_state).cleanable(true)),
                     )
                     .child(
                         h_flex()
@@ -256,7 +256,7 @@ impl SuperChatView {
                                             .child("已归档"),
                                     )
                                     .child(
-                                        gpui_component::switch::Switch::new("show-archived-toggle")
+                                        gpui::component::switch::Switch::new("show-archived-toggle")
                                             .checked(self.show_archived)
                                             .on_click(cx.listener(
                                                 |this, checked: &bool, _window, cx| {

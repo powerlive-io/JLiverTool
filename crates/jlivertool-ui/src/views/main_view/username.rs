@@ -2,7 +2,7 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::tooltip::Tooltip;
+use gpui::component::tooltip::Tooltip;
 use pinyin::ToPinyin;
 
 fn pronunciation(name: &str) -> Option<String> {
@@ -65,7 +65,7 @@ mod tests {
     use super::pronunciation;
     use crate::{views::MainView, UiCommand};
     use gpui::{AppContext, Modifiers, TestAppContext};
-    use gpui_component::{tooltip::Tooltip, Root};
+    use gpui::component::{tooltip::Tooltip, Root};
     use jlivertool_core::{events::Event, messages::DanmuMessage, types::Sender};
     use std::{
         cell::Cell,
@@ -88,7 +88,7 @@ mod tests {
 
     #[gpui::test]
     fn hovering_a_name_shows_a_tip_without_reflow_or_intercepting_clicks(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         let tips = Rc::new(Cell::new(0));
         let _observe = cx.update(|cx| {
             cx.observe_new::<Tooltip>({
