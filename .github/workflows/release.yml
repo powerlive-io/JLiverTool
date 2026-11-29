@@ -25,13 +25,76 @@ jobs:
       - name: Build release
         run: cargo build --release --locked -p jlivertool
 
-      - name: Package
-        run: cargo packager --release -p jlivertool
+      - name: Configure release signing identity
+        shell: python
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          identity = os.environ["APPLE_SIGNING_IDENTITY"]
+          if not identity.startswith("Developer ID Application: "):
+              raise SystemExit("APPLE_SIGNING_IDENTITY must name a Developer ID Application certificate")
+
+          # cargo-packager reads the identity from Cargo metadata, not the environment.
+          manifest = Path("crates/jlivertool/Cargo.toml")
+          text = manifest.read_text()
+          section = "[package.metadata.packager.macos]\n"
+          if text.count(section) != 1:
+              raise SystemExit("Expected a macOS packager section in the app manifest")
+          setting = f"signing-identity = {json.dumps(identity, ensure_ascii=False)}\n"
+          manifest.write_text(text.replace(section, section + setting))
+
+      - name: Sign and notarize macOS package
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            : "${!key:?Missing required macOS release secret: $key}"
+          done
+
+          # cargo-packager imports the certificate, notarizes and staples the app, and signs the DMG.
+          cargo packager --release -p jlivertool --formats dmg
+
+          # Notarize the distribution container as well so its ticket is available offline.
+          shopt -s failglob
+          for dmg in target/release/*.dmg; do
+            codesign --verify --strict "$dmg"
+            xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" --wait --output-format json |
+              jq -e 'if .status == "Accepted" then .id else error("Notarization \(.id): \(.status)") end'
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+
+      - name: Verify application in release DMG
+        shell: bash
+        run: |
+          shopt -s failglob
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/jlivertool-mount.XXXXXX")
+          for dmg in target/release/*.dmg; do
+            hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mountpoint"
+            trap 'hdiutil detach "$mountpoint"' EXIT
+            app="$mountpoint/JLiverTool.app"
+            codesign --verify --deep --strict "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=2 "$app"
+            hdiutil detach "$mountpoint"
+            trap - EXIT
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-aarch64
+          if-no-files-found: error
           path: |
             target/release/*.dmg
 
