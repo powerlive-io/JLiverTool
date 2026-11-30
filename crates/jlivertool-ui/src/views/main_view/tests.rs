@@ -110,6 +110,43 @@ fn composer_keeps_equal_edge_insets_when_focused(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn debug_count_appends_independent_local_messages(cx: &mut TestAppContext) {
+    let (_events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    cx.update(gpui::init);
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    main.update(cx, |view, cx| {
+        view.submit_input("/debug gift 10 粉丝团灯牌", cx);
+        view.submit_input("/debug sc 2", cx);
+        view.submit_input("/debug guard 2", cx);
+        view.submit_input("/debug danmu 2 666", cx);
+        for bad in ["0", "-1", "201", "9999999999999999999999999999"] {
+            view.submit_input(&format!("/debug danmu {bad} 不应生成"), cx);
+        }
+        let mut messages = view.feed.read(cx).visible_messages();
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let Some(DisplayMessage::Gift(g)) = messages.next() else { panic!("missing gift") };
+            assert_eq!((g.num, g.gift_info.name.as_str()), (1, "粉丝团灯牌"));
+            assert!(ids.insert(&g.id));
+        }
+        for _ in 0..2 {
+            assert!(matches!(messages.next(), Some(DisplayMessage::SuperChat(sc)) if sc.message == "测试内容" && ids.insert(&sc.id)));
+        }
+        for _ in 0..2 {
+            assert!(matches!(messages.next(), Some(DisplayMessage::Guard(g)) if g.num == 1 && ids.insert(&g.id)));
+        }
+        for _ in 0..2 {
+            assert!(matches!(messages.next(), Some(DisplayMessage::Danmu(d)) if d.content == "666"));
+        }
+        assert!(messages.next().is_none());
+    });
+    assert!(!commands
+        .try_iter()
+        .any(|c| matches!(c, UiCommand::SendDanmu { .. })));
+}
+
+#[gpui::test]
 fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut TestAppContext) {
     cx.update(gpui::init);
     let (_events, rx) = mpsc::channel();

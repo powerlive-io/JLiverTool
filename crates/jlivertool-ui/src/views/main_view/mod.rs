@@ -56,7 +56,7 @@ use std::time::Duration;
 pub const AVAILABLE_COMMANDS: &[(&str, &str)] = &[
     ("/title", "修改直播间标题"),
     ("/bye", "关闭直播"),
-    ("/debug", "调试: sc/gift/guard/danmu"),
+    ("/debug", "sc/gift/guard/danmu [条数] [内容]"),
 ];
 
 fn command_matches(prefix: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
@@ -67,6 +67,20 @@ fn complete_command(name: &str) -> String {
     match name {
         "/title" | "/debug" => format!("{name} "),
         _ => name.to_owned(),
+    }
+}
+
+/// An optional integer token after the type counts independent previews, not
+/// the quantity or price of an individual event.
+fn debug_batch(args: &str) -> Option<(usize, &str)> {
+    let args = args.trim();
+    let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let digits = first.strip_prefix(['+', '-']).unwrap_or(first);
+    if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
+        let count = first.parse::<usize>().ok()?;
+        (1..=200).contains(&count).then_some((count, rest.trim_start()))
+    } else {
+        Some((1, args))
     }
 }
 
@@ -634,9 +648,15 @@ impl MainView {
         let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let args = args.trim();
         if name == "/debug" {
-            let (kind, content) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
-            if !self.handle_debug_command(kind, content.trim(), cx) {
+            let (kind, args) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let Some((count, content)) = debug_batch(args) else {
                 return;
+            };
+            for _ in 0..count {
+                let Some(message) = Self::debug_message(kind, content) else {
+                    return;
+                };
+                self.push_display_message(message, cx);
             }
         } else {
             let Some(room_id) = self.room.as_ref().map(|r| r.real_id()) else {
@@ -656,12 +676,14 @@ impl MainView {
         cx.notify();
     }
 
-    fn handle_debug_command(&mut self, sub_cmd: &str, content: &str, cx: &mut Context<Self>) -> bool {
+    fn debug_message(sub_cmd: &str, content: &str) -> Option<DisplayMessage> {
         use jlivertool_core::messages::{GiftInfo, GiftMessage, GuardMessage, SuperChatMessage};
         use jlivertool_core::types::{MedalInfo, Sender};
+        use std::sync::atomic::AtomicU64;
 
+        static NEXT_DEBUG_ID: AtomicU64 = AtomicU64::new(1);
         let now = chrono::Utc::now().timestamp();
-        let debug_id = format!("debug-{}", now);
+        let debug_id = || format!("debug-{}", NEXT_DEBUG_ID.fetch_add(1, Ordering::Relaxed));
         let fake_sender = Sender {
             uid: 12345678,
             uname: "测试用户".to_string(),
@@ -682,10 +704,10 @@ impl MainView {
 
         let content = if content.is_empty() { "测试内容" } else { content };
 
-        let message = match sub_cmd {
+        Some(match sub_cmd {
             "sc" => {
                 let sc = SuperChatMessage {
-                    id: debug_id.clone(),
+                    id: debug_id(),
                     room: 0,
                     sender: fake_sender,
                     message: content.to_string(),
@@ -701,7 +723,7 @@ impl MainView {
             }
             "gift" => {
                 let gift = GiftMessage {
-                    id: debug_id.clone(),
+                    id: debug_id(),
                     room: 0,
                     gift_info: GiftInfo {
                         id: 1,
@@ -723,7 +745,7 @@ impl MainView {
             }
             "guard" => {
                 let guard = GuardMessage {
-                    id: debug_id.clone(),
+                    id: debug_id(),
                     room: 0,
                     sender: fake_sender,
                     num: 1,
@@ -748,11 +770,8 @@ impl MainView {
                 };
                 DisplayMessage::Danmu(danmu)
             }
-            _ => return false,
-        };
-
-        self.push_display_message(message, cx);
-        true
+            _ => return None,
+        })
     }
 
     /// Open settings window
