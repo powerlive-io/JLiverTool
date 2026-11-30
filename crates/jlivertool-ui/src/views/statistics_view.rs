@@ -2,17 +2,18 @@
 
 use crate::theme::Colors;
 use crate::views::window_wrapper::WindowFrameContent;
+use super::picker_date::{naive_date, picker_date};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::calendar::Date;
-use gpui_component::chart::LineChart;
-use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
-use gpui_component::h_flex;
-use gpui_component::scroll::Scrollbar;
-use gpui_component::select::{Select, SelectEvent, SelectState};
-use gpui_component::v_flex;
-use gpui_component::Sizable;
+use gpui::component::calendar::Date;
+use gpui::component::chart::LineChart;
+use gpui::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
+use gpui::component::h_flex;
+use gpui::component::scroll::Scrollbar;
+use gpui::component::select::{Select, SelectEvent, SelectState};
+use gpui::component::v_flex;
+use gpui::component::Sizable;
 use jlivertool_core::database::{Database, TimeBasedStats, TimeSeriesPoint};
 use std::sync::Arc;
 use std::time::Duration;
@@ -480,7 +481,7 @@ impl StatisticsView {
             let picker = cx.new(|cx| {
                 let mut state = DatePickerState::new(window, cx).date_format("%Y/%m/%d");
                 if let Some(date) = default_date {
-                    state.set_date(Date::Single(Some(date)), window, cx);
+                    state.set_date(Date::Single(Some(picker_date(date))), window, cx);
                     self.custom_start_date = Some(date);
                 }
                 state
@@ -493,7 +494,7 @@ impl StatisticsView {
                 |this, _, event: &DatePickerEvent, _window, cx| {
                     let DatePickerEvent::Change(date) = event;
                     if let Date::Single(Some(d)) = date.date() {
-                        this.custom_start_date = Some(d);
+                        this.custom_start_date = Some(naive_date(d));
                         cx.notify();
                     }
                 },
@@ -513,7 +514,7 @@ impl StatisticsView {
             let picker = cx.new(|cx| {
                 let mut state = DatePickerState::new(window, cx).date_format("%Y/%m/%d");
                 if let Some(date) = default_date {
-                    state.set_date(Date::Single(Some(date)), window, cx);
+                    state.set_date(Date::Single(Some(picker_date(date))), window, cx);
                     self.custom_end_date = Some(date);
                 }
                 state
@@ -526,7 +527,7 @@ impl StatisticsView {
                 |this, _, event: &DatePickerEvent, _window, cx| {
                     let DatePickerEvent::Change(date) = event;
                     if let Date::Single(Some(d)) = date.date() {
-                        this.custom_end_date = Some(d);
+                        this.custom_end_date = Some(naive_date(d));
                         cx.notify();
                     }
                 },
@@ -543,7 +544,7 @@ impl StatisticsView {
             let select = cx.new(|cx| {
                 SelectState::new(
                     hours,
-                    Some(gpui_component::IndexPath::new(selected)),
+                    Some(gpui::component::IndexPath::new(selected)),
                     window,
                     cx,
                 )
@@ -570,7 +571,7 @@ impl StatisticsView {
             let select = cx.new(|cx| {
                 SelectState::new(
                     minutes,
-                    Some(gpui_component::IndexPath::new(selected)),
+                    Some(gpui::component::IndexPath::new(selected)),
                     window,
                     cx,
                 )
@@ -597,7 +598,7 @@ impl StatisticsView {
             let select = cx.new(|cx| {
                 SelectState::new(
                     hours,
-                    Some(gpui_component::IndexPath::new(selected)),
+                    Some(gpui::component::IndexPath::new(selected)),
                     window,
                     cx,
                 )
@@ -624,7 +625,7 @@ impl StatisticsView {
             let select = cx.new(|cx| {
                 SelectState::new(
                     minutes,
-                    Some(gpui_component::IndexPath::new(selected)),
+                    Some(gpui::component::IndexPath::new(selected)),
                     window,
                     cx,
                 )

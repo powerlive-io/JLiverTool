@@ -2,7 +2,7 @@ use crate::app::UiCommand;
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{h_flex, v_flex};
+use gpui::component::{h_flex, v_flex};
 use jlivertool_core::update::install::InstallProgress;
 use std::sync::mpsc;
 
@@ -83,7 +83,7 @@ impl Render for UpdateDialog {
             .justify_center()
             .bg(gpui::black().opacity(0.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
                     .w(px(400.0))
@@ -210,7 +210,7 @@ mod tests {
 
     #[gpui::test]
     fn download_click_sends_one_command_and_failure_allows_retry(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         let (tx, rx) = mpsc::channel();
         let (dialog, cx) = cx.add_window_view(|_, _| UpdateDialog::new(tx));
         dialog.update(cx, |dialog, cx| {

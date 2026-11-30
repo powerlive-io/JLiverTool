@@ -1,26 +1,19 @@
 //! Superchat window view
 
 use crate::theme::Colors;
+use crate::views::main_view::superchat_card;
 use crate::views::window_wrapper::WindowFrameContent;
-use crate::views::render_content_with_links;
+use gpui::component::h_flex;
+use gpui::component::menu::PopupMenuItem;
+use gpui::component::v_flex;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::h_flex;
-use gpui_component::v_flex;
 use jlivertool_core::database::Database;
 use jlivertool_core::messages::SuperChatMessage;
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::Arc;
 
 const MAX_SC_COUNT: usize = 500;
-
-/// Shared state for pending archive toggle
-type PendingArchiveToggle = Rc<RefCell<Option<String>>>;
-
-/// Shared state for pending delete
-type PendingDelete = Rc<RefCell<Option<String>>>;
 
 pub struct SuperChatView {
     sc_list: VecDeque<SuperChatMessage>,
@@ -28,12 +21,10 @@ pub struct SuperChatView {
     opacity: f32,
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
-    pending_archive_toggle: PendingArchiveToggle,
-    pending_delete: PendingDelete,
     show_clear_confirm: bool,
     show_archived: bool,
     search_query: String,
-    search_input: Option<Entity<gpui_component::input::InputState>>,
+    search_input: Option<Entity<gpui::component::input::InputState>>,
     controls_window: Option<WindowId>,
 }
 
@@ -45,8 +36,6 @@ impl SuperChatView {
             opacity: 1.0,
             database: None,
             room_id: None,
-            pending_archive_toggle: Rc::new(RefCell::new(None)),
-            pending_delete: Rc::new(RefCell::new(None)),
             show_clear_confirm: false,
             show_archived: false,
             search_query: String::new(),
@@ -166,7 +155,7 @@ impl SuperChatView {
     }
 
     /// Filter superchats based on search query and archived status
-    fn filtered_sc_list(&self) -> Vec<SuperChatMessage> {
+    fn filtered_sc_list(&self) -> Vec<&SuperChatMessage> {
         self.sc_list
             .iter()
             .filter(|sc| {
@@ -182,7 +171,6 @@ impl SuperChatView {
                 }
                 true
             })
-            .cloned()
             .collect()
     }
 
@@ -198,7 +186,7 @@ impl SuperChatView {
         if self.search_input.is_none() {
             let search_query = self.search_query.clone();
             let input = cx.new(|cx| {
-                let mut state = gpui_component::input::InputState::new(window, cx)
+                let mut state = gpui::component::input::InputState::new(window, cx)
                     .placeholder("搜索用户名或内容...");
                 if !search_query.is_empty() {
                     state.set_value(search_query, window, cx);
@@ -229,9 +217,9 @@ impl SuperChatView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex_1()
-                            .child(gpui_component::input::Input::new(&input_state).cleanable(true)),
+                        div().flex_1().child(
+                            gpui::component::input::Input::new(&input_state).cleanable(true),
+                        ),
                     )
                     .child(
                         h_flex()
@@ -256,14 +244,16 @@ impl SuperChatView {
                                             .child("已归档"),
                                     )
                                     .child(
-                                        gpui_component::switch::Switch::new("show-archived-toggle")
-                                            .checked(self.show_archived)
-                                            .on_click(cx.listener(
-                                                |this, checked: &bool, _window, cx| {
-                                                    this.show_archived = *checked;
-                                                    cx.notify();
-                                                },
-                                            )),
+                                        gpui::component::switch::Switch::new(
+                                            "show-archived-toggle",
+                                        )
+                                        .checked(self.show_archived)
+                                        .on_click(
+                                            cx.listener(|this, checked: &bool, _window, cx| {
+                                                this.show_archived = *checked;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             )
                             // Clear button
@@ -288,13 +278,10 @@ impl SuperChatView {
     }
 
     fn render_sc_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sc_list: Vec<SuperChatMessage> = self.filtered_sc_list();
+        let sc_list = self.filtered_sc_list();
         let scroll_handle = self.scroll_handle.clone();
-        let pending_archive_toggle = self.pending_archive_toggle.clone();
-        let pending_delete = self.pending_delete.clone();
         let is_filtered = !self.search_query.is_empty();
         let filtered_count = sc_list.len();
-        let opacity = self.opacity;
 
         div()
             .id("sc-container")
@@ -307,8 +294,6 @@ impl SuperChatView {
                 v_flex()
                     .id("sc-list")
                     .w_full()
-                    .p_1()
-                    .gap(px(2.0))
                     // Show filter result count
                     .when(is_filtered, |this| {
                         this.child(
@@ -321,31 +306,72 @@ impl SuperChatView {
                                 .child(format!("找到 {} 条结果", filtered_count)),
                         )
                     })
-                    .children(sc_list.iter().enumerate().map(|(ix, sc)| {
-                        let pending = pending_archive_toggle.clone();
-                        let pending_del = pending_delete.clone();
-                        cx.new(|_| {
-                            SuperChatItemView::new(sc.clone(), ix, pending, pending_del, opacity)
-                        })
-                    })),
+                    .children(
+                        sc_list
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, sc)| self.render_record(sc, ix, cx)),
+                    ),
             )
+    }
+
+    fn render_record(
+        &self,
+        sc: &SuperChatMessage,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let owner = cx.weak_entity();
+        let id = sc.id.clone();
+        let archived = sc.archived;
+        v_flex()
+            .id(SharedString::from(format!("sc-record-{id}")))
+            .w_full()
+            .flex_shrink_0()
+            .when(archived, |row| row.opacity(0.6))
+            .when(archived, |row| {
+                row.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .text_size(px(10.))
+                        .text_color(Colors::text_muted())
+                        .child("已归档"),
+                )
+            })
+            .child(superchat_card(
+                sc,
+                index,
+                14.,
+                false,
+                self.opacity,
+                cx,
+                move |menu| {
+                    let archive_owner = owner.clone();
+                    let archive_id = id.clone();
+                    let delete_owner = owner.clone();
+                    let delete_id = id.clone();
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new(if archived { "恢复" } else { "归档" }).on_click(
+                                move |_, _, cx| {
+                                    let _ = archive_owner.update(cx, |view, cx| {
+                                        view.toggle_archived(&archive_id, cx)
+                                    });
+                                },
+                            ),
+                        )
+                        .item(PopupMenuItem::new("删除").on_click(move |_, _, cx| {
+                            let _ = delete_owner
+                                .update(cx, |view, cx| view.delete_superchat(&delete_id, cx));
+                        }))
+                },
+            ))
     }
 }
 
 impl Render for SuperChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Process pending archive toggle
-        let pending_id = self.pending_archive_toggle.borrow_mut().take();
-        if let Some(id) = pending_id {
-            self.toggle_archived(&id, cx);
-        }
-
-        // Process pending delete
-        let pending_del_id = self.pending_delete.borrow_mut().take();
-        if let Some(id) = pending_del_id {
-            self.delete_superchat(&id, cx);
-        }
-
         let opacity = self.opacity;
         let show_confirm = self.show_clear_confirm;
 
@@ -442,166 +468,90 @@ impl WindowFrameContent for SuperChatView {
     }
 }
 
-struct SuperChatItemView {
-    sc: SuperChatMessage,
-    index: usize,
-    pending_archive_toggle: PendingArchiveToggle,
-    pending_delete: PendingDelete,
-    opacity: f32,
-}
+#[cfg(test)]
+mod tests {
+    use super::SuperChatView;
+    use gpui::{component::Root, AppContext, Modifiers, TestAppContext};
+    use jlivertool_core::{database::Database, messages::SuperChatMessage};
+    use serde_json::json;
+    use std::sync::Arc;
 
-impl SuperChatItemView {
-    fn new(
-        sc: SuperChatMessage,
-        index: usize,
-        pending_archive_toggle: PendingArchiveToggle,
-        pending_delete: PendingDelete,
-        opacity: f32,
-    ) -> Self {
-        Self {
-            sc,
-            index,
-            pending_archive_toggle,
-            pending_delete,
-            opacity,
+    #[gpui::test]
+    fn record_card_repaints_both_tier_surfaces_when_opacity_changes(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let view = cx.new(SuperChatView::new);
+        let sc = SuperChatMessage::from_raw(
+            &json!({"data":{
+                "id":1, "uid":42, "user_info":{"uname":"小满"}, "message":"留言",
+                "price":30, "start_time":1, "end_time":60,
+                "background_color":"#EDF5FF", "background_bottom_color":"#2A60B2"
+            }}),
+            7,
+        )
+        .unwrap();
+        view.update(cx, |v, cx| v.add_superchat(sc, cx));
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        for opacity in [0.4, 1.] {
+            view.update(window, |v, cx| v.set_opacity(opacity, cx));
+            window.run_until_parked();
+            window.update(|w, _| {
+                let quads = w.painted_quads();
+                for tier in [0xedf5ff, 0x2a60b2] {
+                    let color = gpui::rgb(tier).alpha(opacity).into();
+                    // Exclude the small avatar placeholder, which stays opaque.
+                    assert!(quads.iter().any(|q| q.background == color
+                        && q.bounds.size.width > gpui::px(100.).scale(w.scale_factor())));
+                }
+            });
         }
     }
 
-    fn format_timestamp(timestamp: i64) -> String {
-        use chrono::{Local, TimeZone};
-        let dt = Local.timestamp_opt(timestamp, 0).unwrap();
-        dt.format("%m/%d %H:%M").to_string()
-    }
-}
-
-impl Render for SuperChatItemView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let archived = self.sc.archived;
-        let id = self.sc.id.clone();
-        let index = self.index;
-        let pending_archive_toggle = self.pending_archive_toggle.clone();
-        let pending_delete = self.pending_delete.clone();
-        let opacity = self.opacity;
-
-        // Use SC theme color
-        let sc_color = Colors::superchat();
-        let accent = if archived {
-            Colors::text_muted()
-        } else {
-            sc_color
-        };
-        let text_primary = if archived {
-            Colors::text_muted()
-        } else {
-            Colors::text_primary()
-        };
-        let text_secondary = if archived {
-            Colors::text_muted()
-        } else {
-            Colors::text_secondary()
+    #[gpui::test]
+    fn record_menu_manages_the_selected_sc_after_filtering_and_sorting(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        for id in [1, 2] {
+            let sc = SuperChatMessage::from_raw(
+                &json!({"data":{
+                    "id":id, "uid":42, "user_info":{"uname":"小满"}, "message":format!("留言 {id}"),
+                    "price":30, "start_time":id, "end_time":60
+                }}),
+                7,
+            )
+            .unwrap();
+            db.insert_superchat(&sc).unwrap();
+        }
+        let view = cx.new(SuperChatView::new);
+        view.update(cx, |v, cx| v.load_from_database(&db, 7, cx));
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        let manage = |selector, keys, window: &mut gpui::VisualTestContext| {
+            let target = window.debug_bounds(selector).unwrap();
+            window.simulate_click(target.center(), Modifiers::default());
+            window.simulate_keystrokes(keys);
+            window.run_until_parked();
         };
 
-        // Simplified single-row layout
-        h_flex()
-            .w_full()
-            .px_2()
-            .py(px(6.0))
-            .gap_2()
-            .items_start()
-            .rounded(px(4.0))
-            .bg(Colors::bg_secondary_with_opacity(opacity))
-            .border_l_2()
-            .border_color(accent)
-            .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
-            .when(archived, |el| el.opacity(0.6))
-            // Price badge (compact)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(accent)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui::white())
-                    .child(format!("¥{}", self.sc.price)),
-            )
-            // Content area
-            .child(
-                v_flex()
-                    .flex_1()
-                    .gap(px(2.0))
-                    .overflow_hidden()
-                    // Username and timestamp row
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text_primary)
-                                    .child(self.sc.sender.uname.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(text_secondary)
-                                    .child(Self::format_timestamp(self.sc.timestamp)),
-                            ),
-                    )
-                    // Message with BV link support
-                    .child(render_content_with_links(
-                        &self.sc.message,
-                        12.0,
-                        text_primary,
-                        index,
-                    )),
-            )
-            // Action buttons (compact)
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child({
-                        let id = id.clone();
-                        let pending = pending_archive_toggle.clone();
-                        div()
-                            .id(SharedString::from(format!("archive-sc-btn-{}", index)))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(Colors::bg_hover_with_opacity(opacity))
-                            .text_size(px(10.0))
-                            .text_color(Colors::text_muted())
-                            .hover(|s| s.text_color(Colors::text_primary()))
-                            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                *pending.borrow_mut() = Some(id.clone());
-                                cx.refresh_windows();
-                            })
-                            .child(if archived { "恢复" } else { "归档" })
-                    })
-                    .child({
-                        let id = id.clone();
-                        let pending = pending_delete.clone();
-                        div()
-                            .id(SharedString::from(format!("delete-sc-btn-{}", index)))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(hsla(0.0, 0.6, 0.5, 0.8))
-                            .hover(|s| s.text_color(hsla(0.0, 0.7, 0.5, 1.0)))
-                            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                *pending.borrow_mut() = Some(id.clone());
-                                cx.refresh_windows();
-                            })
-                            .child("删除")
-                    }),
-            )
+        manage("sc-more-1", "down down enter", window); // Archive the second card.
+        assert!(db
+            .get_recent_superchats(7, 2)
+            .unwrap()
+            .iter()
+            .any(|sc| sc.id == "2" && sc.archived));
+        assert!(window.debug_bounds("sc-more-1").is_none());
+        view.update(window, |v, cx| {
+            v.show_archived = true;
+            cx.notify();
+        });
+        window.run_until_parked();
+        manage("sc-more-0", "down down enter", window); // Archived cards sort first.
+        assert!(db
+            .get_recent_superchats(7, 2)
+            .unwrap()
+            .iter()
+            .all(|sc| !sc.archived));
+        manage("sc-more-1", "up enter", window); // Delete by id, not display index.
+        let remaining = db.get_recent_superchats(7, 2).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "1");
     }
 }

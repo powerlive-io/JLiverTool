@@ -3,7 +3,7 @@ use crate::theme::Colors;
 use futures::{channel::mpsc, StreamExt};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{
+use gpui::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -478,7 +478,7 @@ impl Render for FeedbackDialog {
             .absolute().inset_0().flex().items_center().justify_center()
             .bg(gpui::black().opacity(0.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex().id("feedback-modal").track_focus(&self.focus_handle).w(px(520.0)).max_w_full().max_h_full()
                     .overflow_y_scroll().p_4().rounded(px(8.0)).gap_3()
@@ -531,7 +531,7 @@ impl Render for FeedbackDialog {
 mod tests {
     use super::{freeze_draft, FeedbackDialog, FeedbackDraft};
     use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
-    use gpui_component::Root;
+    use gpui::component::Root;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
     }
 
     fn dialog_window(cx: &mut TestAppContext) -> (Entity<FeedbackDialog>, &mut VisualTestContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         let mut dialog = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| FeedbackDialog::new(None, cx));

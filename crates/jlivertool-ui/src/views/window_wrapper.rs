@@ -5,7 +5,7 @@ use crate::components::draggable_area;
 use crate::components::window_controls::render_window_controls;
 use crate::theme::Colors;
 use gpui::*;
-use gpui_component::v_flex;
+use gpui::component::v_flex;
 use jlivertool_core::types::WindowType;
 use std::sync::mpsc;
 

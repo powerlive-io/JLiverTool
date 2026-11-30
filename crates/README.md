@@ -48,21 +48,19 @@ crates/
 
 ### 前置要求
 
-- Rust 1.98.1（`rust-toolchain.toml` 自动选择，推荐使用 rustup 安装）
+- Rust 1.99.0（`rust-toolchain.toml` 自动选择，推荐使用 rustup 安装）
 - 系统依赖 (macOS):
   - Xcode Command Line Tools
 
 ### 依赖配置
 
-GPUI、平台后端和组件库必须使用匹配的版本；不要单独升级 `gpui-pre`。
+GPUI Kit 统一选择 GPUI、平台后端和组件库的匹配版本。
 Metal 着色器在运行时编译，无需安装完整 Xcode 的 Metal 工具。
 工作区配置如下，macOS 仍固定 `core-text` 版本以解决依赖冲突：
 
 ```toml
 [workspace.dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.8" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
-gpui-component = "=0.7.1"
+gpui = { package = "gpui-kit", version = "=0.11.0", default-features = false, features = ["component", "x11"] }
 core-text = "=21.0.0"
 ```
 

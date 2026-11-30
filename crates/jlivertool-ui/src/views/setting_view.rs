@@ -4,7 +4,7 @@ use crate::components::{draggable_area, render_window_controls, QrCodeView};
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{
+use gpui::component::{
     h_flex,
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
@@ -1109,7 +1109,7 @@ impl SettingView {
 
         // Create InputState using keyed state - returns a wrapper struct
         struct RoomInputWrapper {
-            input: Entity<gpui_component::input::InputState>,
+            input: Entity<gpui::component::input::InputState>,
         }
 
         let state =
@@ -1117,7 +1117,7 @@ impl SettingView {
                 let initial_value = current_room_id.map(|id| id.to_string()).unwrap_or_default();
 
                 let input = cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
+                    gpui::component::input::InputState::new(window, cx)
                         .placeholder("输入房间号...")
                         .default_value(initial_value)
                 });
@@ -1129,13 +1129,13 @@ impl SettingView {
 
         // Create title input state using keyed state (same pattern as room input)
         struct TitleInputWrapper {
-            input: Entity<gpui_component::input::InputState>,
+            input: Entity<gpui::component::input::InputState>,
         }
 
         let title_state =
             window.use_keyed_state(SharedString::from("room-title-input-state"), cx, |window, cx| {
                 let input = cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
+                    gpui::component::input::InputState::new(window, cx)
                         .placeholder("输入直播间标题...")
                         .default_value(current_title.clone())
                 });
@@ -1171,7 +1171,7 @@ impl SettingView {
                             .gap_2()
                             .items_center()
                             .child(div().flex_1().child(
-                                gpui_component::input::Input::new(&input_state).cleanable(true),
+                                gpui::component::input::Input::new(&input_state).cleanable(true),
                             ))
                             .child(
                                 div()
@@ -1237,7 +1237,7 @@ impl SettingView {
                                             .gap_2()
                                             .items_center()
                                             .child(div().flex_1().child(
-                                                gpui_component::input::Input::new(&title_input_state).cleanable(true),
+                                                gpui::component::input::Input::new(&title_input_state).cleanable(true),
                                             ))
                                             .child({
                                                 let title_input_state = title_input_state.clone();
@@ -1682,7 +1682,7 @@ impl SettingView {
 
         // Create input state for adding rooms
         struct MergeRoomInputWrapper {
-            input: Entity<gpui_component::input::InputState>,
+            input: Entity<gpui::component::input::InputState>,
         }
 
         let state = window.use_keyed_state(
@@ -1690,7 +1690,7 @@ impl SettingView {
             cx,
             |window, cx| {
                 let input = cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
+                    gpui::component::input::InputState::new(window, cx)
                         .placeholder("输入房间号...")
                 });
                 MergeRoomInputWrapper { input }
@@ -1800,7 +1800,7 @@ impl SettingView {
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .child(gpui_component::input::Input::new(&input_state).cleanable(true)),
+                                                        .child(gpui::component::input::Input::new(&input_state).cleanable(true)),
                                                 )
                                                 .child(
                                                     div()
@@ -2538,7 +2538,7 @@ impl SettingView {
     ) -> impl IntoElement {
         // Create InputState using keyed state
         struct PluginImportInputWrapper {
-            input: Entity<gpui_component::input::InputState>,
+            input: Entity<gpui::component::input::InputState>,
         }
 
         let state = window.use_keyed_state(
@@ -2546,7 +2546,7 @@ impl SettingView {
             cx,
             |window, cx| {
                 let input = cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
+                    gpui::component::input::InputState::new(window, cx)
                         .placeholder("GitHub 插件链接...")
                 });
                 PluginImportInputWrapper { input }
@@ -2584,7 +2584,7 @@ impl SettingView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(gpui_component::input::Input::new(&input_state).cleanable(true)),
+                                        .child(gpui::component::input::Input::new(&input_state).cleanable(true)),
                                 )
                                 .child(
                                     div()
@@ -2885,10 +2885,10 @@ impl SettingView {
 
                 // Create input states for port inputs
                 struct WsPortInputWrapper {
-                    input: Entity<gpui_component::input::InputState>,
+                    input: Entity<gpui::component::input::InputState>,
                 }
                 struct HttpPortInputWrapper {
-                    input: Entity<gpui_component::input::InputState>,
+                    input: Entity<gpui::component::input::InputState>,
                 }
 
                 let ws_input_state = window.use_keyed_state(
@@ -2896,7 +2896,7 @@ impl SettingView {
                     cx,
                     |window, cx| {
                         let input = cx.new(|cx| {
-                            gpui_component::input::InputState::new(window, cx)
+                            gpui::component::input::InputState::new(window, cx)
                                 .placeholder("8081")
                                 .default_value(ws_port_value.clone())
                         });
@@ -2909,7 +2909,7 @@ impl SettingView {
                     cx,
                     |window, cx| {
                         let input = cx.new(|cx| {
-                            gpui_component::input::InputState::new(window, cx)
+                            gpui::component::input::InputState::new(window, cx)
                                 .placeholder("8080")
                                 .default_value(http_port_value.clone())
                         });
@@ -2943,7 +2943,7 @@ impl SettingView {
                                         .child(
                                             div()
                                                 .w(px(100.0))
-                                                .child(gpui_component::input::Input::new(&http_input)),
+                                                .child(gpui::component::input::Input::new(&http_input)),
                                         ),
                                 )
                                 .child(
@@ -2960,7 +2960,7 @@ impl SettingView {
                                         .child(
                                             div()
                                                 .w(px(100.0))
-                                                .child(gpui_component::input::Input::new(&ws_input)),
+                                                .child(gpui::component::input::Input::new(&ws_input)),
                                         ),
                                 )
                                 .child(
@@ -3831,7 +3831,7 @@ mod update_tests {
 
     #[gpui::test]
     fn manual_check_remains_available_after_an_update_is_found(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         let (tx, rx) = mpsc::channel();
         let (settings, cx) = cx.add_window_view(|_, cx| SettingView::new(cx));
         settings.update(cx, |settings, cx| {
@@ -3851,12 +3851,12 @@ mod update_tests {
 
     #[gpui::test]
     fn about_feedback_link_opens_the_modal(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         let mut settings = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(SettingView::new);
             settings = Some(view.clone());
-            gpui_component::Root::new(view, window, cx)
+            gpui::component::Root::new(view, window, cx)
         });
         let settings = settings.unwrap();
         settings.update(cx, |settings, cx| {

@@ -1,13 +1,13 @@
 use super::panel::DashboardPanel;
-use super::DashboardDanmuView;
+use crate::views::main_view::DanmuFeed;
 use crate::app::UiCommand;
 use crate::theme::Colors;
 use crate::views::{AudienceView, GiftView, StatisticsView, SuperChatView};
 use gpui::*;
-use gpui_component::dock::{
+use gpui::component::dock::{
     register_panel, DockArea, DockAreaState, DockEvent, DockLayout, DockSkin, PanelHandle,
 };
-use gpui_component::v_flex;
+use gpui::component::v_flex;
 use jlivertool_core::config::ConfigStore;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ const AUDIENCE_PANEL: PanelSpec = PanelSpec {
 };
 
 pub(crate) struct DashboardViews {
-    danmu: Entity<DashboardDanmuView>,
+    danmu: Entity<DanmuFeed>,
     gift: Entity<GiftView>,
     superchat: Entity<SuperChatView>,
     statistics: Entity<StatisticsView>,
@@ -51,7 +51,7 @@ pub(crate) struct DashboardViews {
 
 impl DashboardViews {
     pub(crate) fn new(
-        danmu: Entity<DashboardDanmuView>,
+        danmu: Entity<DanmuFeed>,
         gift: Entity<GiftView>,
         superchat: Entity<SuperChatView>,
         statistics: Entity<StatisticsView>,

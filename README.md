@@ -35,6 +35,9 @@
 
 - `/title <new title>` - 修改直播间标题
 - `/bye` - 关闭直播
+- `/debug <类型> [条数] [内容]` - 本地连续生成 `sc`、`gift`、`guard` 或 `danmu`，无需连接直播间。条数为 1–200，默认为 1。例如 `/debug gift 10 粉丝团灯牌` 生成 10 张独立卡片，每张礼物数量仍为 1。
+
+以 `/` 开头的输入（忽略前导空白）只作为命令处理，即使拼错也不会发送到直播间。
 
 ### 2. 礼物窗口
 
@@ -115,7 +118,7 @@ npm run docs:preview
 
 ### Run
 
-使用 `rust-toolchain.toml` 指定的 Rust 1.98.1。GPUI 的升级说明和新功能评估见 [GPUI 升级评估](crates/gpui-upgrade.md)。
+使用 `rust-toolchain.toml` 指定的 Rust 1.99.0。GPUI 的升级说明和新功能评估见 [GPUI 升级评估](crates/gpui-upgrade.md)。
 
 ```bash
 cargo run --locked

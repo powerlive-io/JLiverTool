@@ -515,6 +515,7 @@ impl BiliApi {
         color: u32,
         fontsize: u8,
     ) -> Result<()> {
+        anyhow::ensure!(!msg.trim_start().starts_with('/'), "Slash commands cannot be sent as danmaku");
         let cookies = self
             .cookies
             .as_ref()
@@ -750,6 +751,15 @@ fn login_cookies_from_map(values: &HashMap<String, String>) -> Option<Cookies> {
 mod tests {
     use super::{login_cookies_from_map, parse_set_cookie};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn slash_input_is_rejected_before_login_or_network_access() {
+        let api = super::BiliApi::new().unwrap();
+        for text in ["/debug sc", " \t/not-a-command", "/", "//"] {
+            let err = api.send_danmu(1, text, 1, 16777215, 25).await.unwrap_err();
+            assert!(err.to_string().contains("Slash commands"));
+        }
+    }
 
     #[test]
     fn parses_set_cookie_without_attributes() {

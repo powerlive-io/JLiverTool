@@ -1,6 +1,6 @@
 use crate::theme::Colors;
 use gpui::*;
-use gpui_component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
+use gpui::component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
 
 use super::dashboard_view::PanelSpec;
 
@@ -78,6 +78,10 @@ impl<V: Render + 'static> Render for DashboardPanel<V> {
         div()
             .size_full()
             .overflow_hidden()
+            // Transparent content (such as the shared feed) should show the
+            // dashboard surface, not the dock skin's default split background.
+            .bg(Colors::bg_primary())
+            .text_color(Colors::text_primary())
             .child(self.content.clone())
     }
 }
@@ -88,7 +92,7 @@ mod tests {
     use gpui::{
         div, AppContext, Context, IntoElement, ParentElement, Render, TestAppContext, Window,
     };
-    use gpui_component::dock::{
+    use gpui::component::dock::{
         register_panel, DockArea, DockAreaState, DockPlacement, DockSkin, PanelHandle,
     };
     use std::sync::Arc;
@@ -103,7 +107,7 @@ mod tests {
 
     #[gpui::test]
     fn restores_legacy_layout_with_styled_nonclosable_panels(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
+        cx.update(gpui::component::init);
         for spec in [
             PanelSpec {
                 name: "dashboard.danmu",

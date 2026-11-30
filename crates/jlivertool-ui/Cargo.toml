@@ -7,8 +7,7 @@ license.workspace = true
 
 [dependencies]
 gpui = { workspace = true }
-gpui_platform = { workspace = true }
-gpui-component = { workspace = true }
+jiff = "1"
 jlivertool-core = { path = "../jlivertool-core" }
 
 # Async runtime

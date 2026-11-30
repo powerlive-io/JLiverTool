@@ -9,7 +9,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 #[cfg(target_os = "windows")]
 #[cfg(target_os = "windows")]
-use gpui_component::h_flex;
+use gpui::component::h_flex;
 
 /// Window control button width
 #[cfg(target_os = "windows")]

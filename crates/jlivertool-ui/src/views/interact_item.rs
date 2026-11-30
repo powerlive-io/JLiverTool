@@ -3,7 +3,7 @@
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::h_flex;
+use gpui::component::h_flex;
 use jlivertool_core::messages::{EntryEffectMessage, InteractMessage};
 
 /// Guard icon URLs from Bilibili CDN

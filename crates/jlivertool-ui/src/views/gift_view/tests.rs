@@ -1,16 +1,16 @@
 use super::{GiftEntry, GiftView};
 use gpui::{
     point, px, size, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
 };
-use gpui_component::Root;
+use gpui::component::Root;
 use jlivertool_core::database::Database;
 use jlivertool_core::messages::{GiftMessage, GuardMessage};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 fn sample_records(cx: &mut TestAppContext) -> Entity<GiftView> {
-    cx.update(gpui_component::init);
+    cx.update(gpui::component::init);
     let view = cx.new(GiftView::new);
     view.update(cx, |view, cx| {
         let mut gift = GiftMessage::from_raw(
@@ -81,6 +81,23 @@ fn amount_filters_stay_live_when_collapsed_and_survive_a_new_host_window(cx: &mu
         "an empty maximum removes the upper bound"
     );
     view.read_with(window, |view, _| assert_eq!(view.min_value, 0.8));
+}
+
+#[gpui::test]
+fn record_actions_stay_beside_the_sender_in_a_narrow_panel(cx: &mut TestAppContext) {
+    let view = sample_records(cx);
+    let window = open(&view, cx);
+    for width in [400., 300.] {
+        window.simulate_resize(size(px(width), px(300.)));
+        window.run_until_parked();
+        let sender = window.debug_bounds("gift-user-0").unwrap();
+        let archive = window.debug_bounds("gift-archive-flower").unwrap();
+        let delete = window.debug_bounds("gift-delete-flower").unwrap();
+        assert!(archive.left() >= sender.right());
+        assert!(archive.top() <= sender.center().y && sender.center().y <= archive.bottom());
+        assert_eq!(archive.top(), delete.top());
+        assert!(delete.left() >= archive.right() && delete.right() <= px(width));
+    }
 }
 
 #[gpui::test]
@@ -169,7 +186,7 @@ fn interrupted_delete_requires_a_new_first_click(cx: &mut TestAppContext) {
         .debug_bounds("gift-confirm-delete-flower")
         .unwrap()
         .center();
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.0), px(20.0))),
         ..Default::default()

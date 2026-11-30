@@ -4,22 +4,21 @@
 //! messages in the danmu list (danmu, interact, entry effect, gift, guard, superchat).
 
 use super::content_rendering::{
-    guard_icon_url, guard_level_name, render_content_with_links, DisplayMessage, GiftTextRole,
-    GiftTextRun, RenderRow,
+    first_line, guard_icon_url, guard_level_name, render_content_with_links, DanmuRowOptions,
+    DisplayMessage,
 };
 use super::emoji_image::emoji_image;
 use super::user_info_card::{SelectedUser, SelectedUserState};
 use super::username::username_label;
+use super::{gift_card::medal_badge, GiftRecord};
 use crate::theme::Colors;
+use gpui::component::h_flex;
 use gpui::*;
-use gpui_component::h_flex;
-use jlivertool_core::messages::{
-    DanmuMessage, EntryEffectMessage, GiftMessage, GuardMessage, InteractMessage, SuperChatMessage,
-};
+use jlivertool_core::messages::{DanmuMessage, EntryEffectMessage, InteractMessage};
 
 /// Unified view for rendering any display message type
-pub struct DanmuListItemView {
-    row: RenderRow,
+pub(super) struct DanmuListItemView<'a> {
+    message: &'a DisplayMessage,
     index: usize,
     font_size: f32,
     lite_mode: bool,
@@ -28,22 +27,20 @@ pub struct DanmuListItemView {
     selected_user: SelectedUserState,
 }
 
-impl DanmuListItemView {
+impl<'a> DanmuListItemView<'a> {
     pub fn new(
-        row: RenderRow,
+        message: &'a DisplayMessage,
         index: usize,
-        font_size: f32,
-        lite_mode: bool,
-        medal_display: bool,
+        options: DanmuRowOptions,
         opacity: f32,
         selected_user: SelectedUserState,
     ) -> Self {
         Self {
-            row,
+            message,
             index,
-            font_size,
-            lite_mode,
-            medal_display,
+            font_size: options.font_size,
+            lite_mode: options.lite_mode,
+            medal_display: options.medal_display,
             opacity,
             selected_user,
         }
@@ -51,9 +48,9 @@ impl DanmuListItemView {
 
     fn row_height(&self) -> f32 {
         if self.lite_mode {
-            self.font_size + 6.0
+            self.font_size + 4.0
         } else {
-            self.font_size + 10.0
+            self.font_size + 8.0
         }
     }
 
@@ -61,84 +58,27 @@ impl DanmuListItemView {
         username_label(("user", self.index), name, None, size)
     }
 
-    /// Full messages and wrapped first lines have the same clickable prefix.
     fn render_danmu_prefix(&self, danmu: &DanmuMessage) -> Div {
         let font_size = self.font_size;
         let lite_mode = self.lite_mode;
-        let opacity = self.opacity;
         let row_height = self.row_height();
         let sender = &danmu.sender;
         let medal = &sender.medal_info;
         let show_medal = self.medal_display && !medal.medal_name.is_empty() && medal.is_lighted;
 
-        // Use fixed height for uniform_list
         let mut el = h_flex()
             .w_full()
-            .h(px(row_height))
+            .min_h(px(row_height))
+            .flex_wrap()
             .gap_1()
-            .items_center()
-            .rounded_sm()
-            .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
+            .line_height(px(row_height))
+            .items_start()
             .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
 
         // Medal badge
         if show_medal && !lite_mode {
-            let (medal_bg, medal_border) = Colors::medal_colors(medal.medal_level);
-            let guard_level = medal.guard_level;
-            let medal_height = (font_size * 1.2).clamp(14.0, 20.0);
-            let medal_font_size = (font_size * 0.75).clamp(8.0, 12.0);
-
-            let mut medal_name_el = h_flex()
-                .h_full()
-                .px(px(3.0))
-                .gap(px(2.0))
-                .items_center()
-                .bg(medal_bg);
-
-            if let Some(icon_url) = guard_icon_url(guard_level) {
-                medal_name_el = medal_name_el.child(
-                    img(icon_url)
-                        .size(px(medal_height - 2.0))
-                        .object_fit(ObjectFit::Contain),
-                );
-            }
-
-            medal_name_el = medal_name_el.child(
-                div()
-                    .text_size(px(medal_font_size))
-                    .text_color(gpui::white())
-                    .child(medal.medal_name.clone()),
-            );
-
-            el = el.child(
-                h_flex()
-                    .flex_shrink_0()
-                    .h(px(medal_height))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(medal_border)
-                    .overflow_hidden()
-                    .child(medal_name_el)
-                    .child(
-                        div()
-                            .h_full()
-                            .px(px(3.0))
-                            .min_w(px(medal_height))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(gpui::white())
-                            .text_size(px(medal_font_size))
-                            .text_color(medal_bg.opacity(1.0))
-                            .child(medal.medal_level.to_string()),
-                    ),
-            );
+            let badge = medal_badge(medal, font_size);
+            el = el.child(h_flex().h(px(row_height)).items_center().child(badge));
         }
 
         // Username
@@ -177,67 +117,90 @@ impl DanmuListItemView {
             );
         } else if let Some(reply) = &danmu.reply_uname {
             el = el.child(
-                username_label(("reply", self.index), reply, Some(format!("@{reply}")), font_size)
-                    .text_color(Colors::text_muted()),
+                username_label(
+                    ("reply", self.index),
+                    reply,
+                    Some(format!("@{reply}")),
+                    font_size,
+                )
+                .text_color(Colors::text_muted()),
+            );
+        }
+        if danmu.is_mirror {
+            el = el.child(
+                div()
+                    .text_size(px(self.font_size * 0.8))
+                    .text_color(Colors::text_muted())
+                    .child("[跨房]"),
             );
         }
         el
     }
 
-    fn render_danmu(&self, danmu: &DanmuMessage) -> Div {
+    fn render_danmu(
+        &self,
+        danmu: &DanmuMessage,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let gap = window.rem_size() * 0.25; // gap_1 between the prefix and the text
+        let inset = if self.lite_mode { gap } else { gap * 2. };
+        let mut row = gpui::component::v_flex()
+            .w_full()
+            .px(inset)
+            .line_height(px(self.row_height()))
+            .rounded_sm()
+            .hover(|s| s.bg(Colors::bg_hover_with_opacity(self.opacity)));
         let mut el = self.render_danmu_prefix(danmu);
-        let font_size = self.font_size;
-        let item_index = self.index;
-
-        // Content or Emoji
-        if let Some(emoji) = &danmu.emoji_content {
-            // For emoji danmu, display emoji image constrained to row height
-            // Only render if URL is not empty to avoid GPUI crash on empty images
-            if !emoji.url.is_empty() {
-                let emoji_size = self.row_height() - 4.0;
-                if danmu.is_mirror {
-                    el = el.child(
-                        div()
-                            .text_size(px(font_size * 0.8))
-                            .text_color(Colors::text_muted())
-                            .child("[跨房]"),
-                    );
-                }
-                el = el.child(emoji_image(emoji.url.clone(), emoji_size));
-            } else {
-                // Fallback to text content if emoji URL is empty
-                // Add mirror indicator if it's a mirror danmu
-                if danmu.is_mirror {
-                    el = el.child(
-                        div()
-                            .text_size(px(font_size * 0.8))
-                            .text_color(Colors::text_muted())
-                            .child("[跨房]"),
-                    );
-                }
-                el = el.child(
-                    render_content_with_links(&danmu.content, font_size, Colors::text_primary(), item_index)
-                        .flex_1(),
-                );
-            }
-        } else {
-            // Regular text content with BV link support and tooltip for long content
-            // Add mirror indicator if it's a mirror danmu
-            if danmu.is_mirror {
-                el = el.child(
+        if let Some(emoji) = danmu
+            .emoji_content
+            .as_ref()
+            .filter(|emoji| !emoji.url.is_empty())
+        {
+            return row.child(
+                el.child(
                     div()
-                        .text_size(px(font_size * 0.8))
-                        .text_color(Colors::text_muted())
-                        .child("[跨房]"),
-                );
-            }
-            el = el.child(
-                render_content_with_links(&danmu.content, font_size, Colors::text_primary(), item_index)
-                    .flex_1(),
+                        .debug_selector(|| format!("feed-emoji-{}", self.index))
+                        .flex_shrink_0()
+                        .py(px(1.))
+                        .child(emoji_image(emoji.url.clone(), self.row_height() - 2.)),
+                ),
             );
         }
-
-        el
+        // Only the first line shares space with the badge and interactive names.
+        // Measure their actual elements, including icons, gaps and font fallback.
+        let prefix = self
+            .render_danmu_prefix(danmu)
+            .w_auto()
+            .into_any_element()
+            .layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+        let (head, tail) = first_line(
+            &danmu.content,
+            px(self.font_size),
+            width - inset * 2. - prefix.width - gap,
+            window,
+        );
+        let text = |part: &str| {
+            render_content_with_links(part, self.font_size, Colors::text_primary(), self.index)
+        };
+        if !head.is_empty() {
+            el = el.child(text(head).whitespace_nowrap());
+        }
+        row = row.child(el);
+        if let Some(tail) = tail {
+            row = row.child(
+                text(tail)
+                    .id(("continuation", self.index))
+                    .w_full()
+                    .debug_selector(|| format!("danmu-continuation-{}", self.index)),
+            );
+        }
+        row
     }
 
     fn render_interact(&self, interact: &InteractMessage) -> Div {
@@ -254,7 +217,8 @@ impl DanmuListItemView {
 
         let mut el = h_flex()
             .w_full()
-            .h(px(row_height))
+            .min_h(px(row_height))
+            .flex_wrap()
             .gap_1()
             .items_center()
             .rounded_sm()
@@ -297,7 +261,8 @@ impl DanmuListItemView {
 
         let mut el = h_flex()
             .w_full()
-            .h(px(row_height))
+            .min_h(px(row_height))
+            .flex_wrap()
             .gap_1()
             .items_center()
             .rounded_sm()
@@ -328,527 +293,32 @@ impl DanmuListItemView {
             .child("进入直播间")
     }
 
-    fn render_gift(&self, gift: &GiftMessage) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let opacity = self.opacity;
-        let row_height = self.row_height();
-
-        let is_paid = gift.gift_info.coin_type != "silver";
-        let price_text = if is_paid {
-            format!("¥{:.2}", gift.gift_info.price as f64 / 1000.0)
-        } else {
-            "免费".to_string()
-        };
-
-        // Golden color #EDB83F for paid gifts, secondary for free
-        let gift_color = if is_paid {
-            hsla(42.0 / 360.0, 0.85, 0.59, 1.0)
-        } else {
-            Colors::text_secondary()
-        };
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .gap_1()
-            .items_center()
-            .rounded_sm()
-            .border_l_2()
-            .border_t_1()
-            .border_b_1()
-            .border_color(gift_color)
-            .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
-            .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
-
-        el = el
-            .child(
-                self.username(&gift.sender.uname, font_size)
-                    .text_color(Colors::text_secondary()),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .text_color(Colors::text_secondary())
-                    .child(gift.action.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gift_color)
-                    .child(gift.gift_info.name.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .text_color(Colors::text_secondary())
-                    .child(format!("x{}", gift.num)),
-            );
-
-        if !lite_mode && is_paid {
-            el = el.child(
-                div()
-                    .text_size(px(font_size * 0.9))
-                    .text_color(gift_color)
-                    .child(price_text),
-            );
-        }
-
-        el
-    }
-
-    fn render_guard(&self, guard: &GuardMessage) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let row_height = self.row_height();
-
-        let guard_name = guard_level_name(guard.guard_level);
-        let price_text = format!("¥{:.2}", guard.price as f64 / 1000.0);
-        let icon_size = (font_size * 1.2).clamp(14.0, 20.0);
-
-        // Golden color #EDB83F for guard messages
-        let guard_color = hsla(42.0 / 360.0, 0.85, 0.59, 1.0);
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .gap_1()
-            .items_center()
-            .rounded_sm()
-            .border_l_2()
-            .border_color(guard_color)
-            .bg(guard_color.opacity(0.1))
-            .hover(|s| s.bg(guard_color.opacity(0.15)))
-            .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
-
-        if let Some(icon_url) = guard_icon_url(guard.guard_level) {
-            el = el.child(
-                img(icon_url)
-                    .size(px(icon_size))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-
-        el = el
-            .child(
-                self.username(&guard.sender.uname, font_size)
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(guard_color),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .text_color(Colors::text_secondary())
-                    .child("开通了"),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(guard_color)
-                    .child(guard_name),
-            )
-            .child(
-                div()
-                    .text_size(px(font_size))
-                    .text_color(Colors::text_secondary())
-                    .child(format!("{}{}", guard.num, guard.unit)),
-            );
-
-        if !lite_mode {
-            el = el.child(
-                div()
-                    .text_size(px(font_size * 0.9))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(guard_color)
-                    .child(price_text),
-            );
-        }
-
-        el
-    }
-
-    fn render_superchat(&self, sc: &SuperChatMessage) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let row_height = self.row_height();
-
-        // Golden color #EDB83F for superchat
-        let sc_color = hsla(42.0 / 360.0, 0.85, 0.59, 1.0);
-
-        // Get first character of username for avatar
-        let avatar_char = sc.sender.uname.chars().next().unwrap_or('U').to_string();
-
-        // Use fixed height for uniform_list
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .gap_2()
-            .items_center()
-            .rounded(px(4.0))
-            .bg(sc_color.opacity(0.15))
-            .border_l_4()
-            .border_color(sc_color)
-            .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
-
-        let message_el = div()
-            .flex_1()
-            .text_size(px(font_size * 0.9))
-            .text_color(Colors::text_secondary())
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(sc.message.clone());
-
-        el = el
-            // Avatar circle with user initial
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .size(px(row_height * 0.7))
-                    .rounded_full()
-                    .bg(sc_color)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(font_size * 0.7))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui::white())
-                    .child(avatar_char),
-            )
-            // Price badge
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(10.0))
-                    .bg(sc_color)
-                    .text_size(px(font_size * 0.75))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui::white())
-                    .child(format!("¥{}", sc.price)),
-            )
-            // Username
-            .child(
-                self.username(&sc.sender.uname, font_size * 0.9)
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Colors::text_primary()),
-            )
-            // Message with tooltip
-            .child(message_el);
-
-        el
-    }
-}
-
-impl Render for DanmuListItemView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_element()
-    }
-}
-
-impl DanmuListItemView {
-    /// Render the element directly without going through the Render trait.
-    /// This is used by uniform_list to avoid creating entities which would
-    /// reset tooltip state on each render.
-    pub fn render_element(&self) -> Div {
-        match &self.row {
-            RenderRow::Full(msg) => match msg {
-                DisplayMessage::Danmu(danmu) => self.render_danmu(danmu),
-                DisplayMessage::Interact(interact) => self.render_interact(interact),
-                DisplayMessage::EntryEffect(entry) => self.render_entry_effect(entry),
-                DisplayMessage::Gift(gift) => self.render_gift(gift),
-                DisplayMessage::Guard(guard) => self.render_guard(guard),
-                DisplayMessage::SuperChat(sc) => self.render_superchat(sc),
-            },
-            RenderRow::DanmuFirstLine { danmu, content_slice } => {
-                self.render_danmu_first_line(danmu, content_slice)
-            }
-            RenderRow::DanmuContinuation { danmu, content_slice, continuation_index } => {
-                self.render_danmu_continuation(danmu, content_slice, *continuation_index)
-            }
-            RenderRow::DanmuEmoji { danmu } => {
-                let mut el = h_flex()
-                    .w_full()
-                    .h(px(self.row_height()))
-                    .gap_1()
-                    .items_center()
-                    .overflow_hidden();
-                el = if self.lite_mode {
-                    el.px_1()
-                } else {
-                    el.px_2()
-                };
-                if danmu.is_mirror {
-                    el = el.child(
-                        div()
-                            .text_size(px(self.font_size * 0.8))
-                            .text_color(Colors::text_muted())
-                            .child("[跨房]"),
-                    );
-                }
-                if let Some(emoji) = &danmu.emoji_content {
-                    el = el.child(emoji_image(emoji.url.clone(), self.row_height() - 4.0));
-                }
-                el
-            }
-            RenderRow::GiftLine {
-                gift,
-                runs,
-                line_index,
-                is_last,
-            } => self.render_gift_line(gift, runs, *line_index, *is_last),
-            RenderRow::SuperChatHeader { sc } => {
-                self.render_superchat_header(sc)
-            }
-            RenderRow::SuperChatContent { sc, content_slice, continuation_index, is_last } => {
-                self.render_superchat_content(sc, content_slice, *continuation_index, *is_last)
-            }
-        }
-    }
-
-    fn render_gift_line(
-        &self,
-        gift: &GiftMessage,
-        runs: &[GiftTextRun],
-        line_index: usize,
-        is_last: bool,
-    ) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let opacity = self.opacity;
-        let row_height = self.row_height();
-        let is_paid = gift.gift_info.coin_type != "silver";
-        let gift_color = if is_paid {
-            hsla(42.0 / 360.0, 0.85, 0.59, 1.0)
-        } else {
-            Colors::text_secondary()
-        };
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .gap_1()
-            .items_center()
-            .border_l_2()
-            .border_color(gift_color)
-            .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
-            .overflow_hidden();
-
-        if line_index == 0 {
-            el = el.rounded_t_sm().border_t_1();
-        }
-        if is_last {
-            el = el.rounded_b_sm().border_b_1();
-        }
-        el = if lite_mode { el.px_1() } else { el.px_2() };
-
-        for run in runs {
-            let (color, weight, size) = match run.role {
-                GiftTextRole::GiftName => (gift_color, FontWeight::BOLD, font_size),
-                GiftTextRole::Price => (gift_color, FontWeight::NORMAL, font_size * 0.9),
-                _ => (Colors::text_secondary(), FontWeight::NORMAL, font_size),
-            };
-            el = if run.role == GiftTextRole::Sender {
-                el.child(
-                    username_label(
-                        ("user", self.index),
-                        &gift.sender.uname,
-                        Some(run.text.clone()),
-                        size,
-                    )
-                    .font_weight(weight)
-                    .text_color(color),
-                )
-            } else {
-                el.child(
-                    div()
-                        .text_size(px(size))
-                        .font_weight(weight)
-                        .text_color(color)
-                        .child(run.text.clone()),
-                )
-            };
-        }
-
-        el
-    }
-
-    /// Render the first line of a wrapped danmu (medal + username + partial content)
-    fn render_danmu_first_line(&self, danmu: &DanmuMessage, content_slice: &str) -> Div {
-        self.render_danmu_prefix(danmu).child(
-            render_content_with_links(content_slice, self.font_size, Colors::text_primary(), self.index)
-                .overflow_hidden(),
+    fn render_receipt(&self, record: GiftRecord<'_>) -> Div {
+        record.card(
+            self.index,
+            self.font_size,
+            self.medal_display && !self.lite_mode,
+            self.opacity,
+            None,
         )
     }
 
-    /// Render a continuation line of a wrapped danmu (indented remaining content)
-    fn render_danmu_continuation(
-        &self,
-        _danmu: &DanmuMessage,
-        content_slice: &str,
-        _continuation_index: usize,
-    ) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let opacity = self.opacity;
-        let row_height = self.row_height();
-        let item_index = self.index;
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .items_center()
-            .rounded_sm()
-            .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
-            .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
+    pub fn render_element(&self, width: Pixels, window: &mut Window, cx: &mut App) -> Div {
+        match self.message {
+            DisplayMessage::Danmu(m) => self.render_danmu(m, width, window, cx),
+            DisplayMessage::Interact(m) => self.render_interact(m),
+            DisplayMessage::EntryEffect(m) => self.render_entry_effect(m),
+            DisplayMessage::Gift(m) => self.render_receipt(GiftRecord::Gift(m)),
+            DisplayMessage::Guard(m) => self.render_receipt(GiftRecord::Guard(m)),
+            DisplayMessage::SuperChat(m) => super::superchat_card(
+                m,
+                self.index,
+                self.font_size,
+                self.lite_mode,
+                self.opacity,
+                cx,
+                |menu| menu,
+            ),
         }
-
-        // Continuation content with BV link support
-        el = el.child(
-            render_content_with_links(content_slice, font_size, Colors::text_primary(), item_index)
-                .id(SharedString::from(format!("cont-{}", item_index)))
-                .flex_1()
-                .overflow_hidden(),
-        );
-
-        el
-    }
-
-    /// Render superchat header row: avatar + price + username
-    fn render_superchat_header(&self, sc: &SuperChatMessage) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let row_height = self.row_height();
-
-        let sc_color = hsla(42.0 / 360.0, 0.85, 0.59, 1.0);
-        let avatar_char = sc.sender.uname.chars().next().unwrap_or('U').to_string();
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .gap_2()
-            .items_center()
-            .rounded_t(px(4.0))
-            .bg(sc_color.opacity(0.15))
-            .border_l_4()
-            .border_t_1()
-            .border_color(sc_color)
-            .overflow_hidden();
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
-
-        el = el
-            // Avatar circle with user initial
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .size(px(row_height * 0.7))
-                    .rounded_full()
-                    .bg(sc_color)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(font_size * 0.7))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui::white())
-                    .child(avatar_char),
-            )
-            // Price badge
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(10.0))
-                    .bg(sc_color)
-                    .text_size(px(font_size * 0.75))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui::white())
-                    .child(format!("¥{}", sc.price)),
-            )
-            // Username
-            .child(
-                self.username(&sc.sender.uname, font_size * 0.9)
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Colors::text_primary()),
-            );
-
-        el
-    }
-
-    /// Render superchat content row: message text with SC styling
-    fn render_superchat_content(
-        &self,
-        _sc: &SuperChatMessage,
-        content_slice: &str,
-        _continuation_index: usize,
-        is_last: bool,
-    ) -> Div {
-        let font_size = self.font_size;
-        let lite_mode = self.lite_mode;
-        let row_height = self.row_height();
-        let item_index = self.index;
-
-        let sc_color = hsla(42.0 / 360.0, 0.85, 0.59, 1.0);
-
-        let mut el = h_flex()
-            .w_full()
-            .h(px(row_height))
-            .items_center()
-            .bg(sc_color.opacity(0.15))
-            .border_l_4()
-            .border_color(sc_color)
-            .overflow_hidden();
-
-        if is_last {
-            el = el.rounded_b(px(4.0)).border_b_1();
-        }
-
-        if lite_mode {
-            el = el.px_1();
-        } else {
-            el = el.px_2();
-        }
-
-        el = el.child(
-            render_content_with_links(content_slice, font_size * 0.9, Colors::text_secondary(), item_index)
-                .id(SharedString::from(format!("sc-cont-{}", item_index)))
-                .flex_1()
-                .overflow_hidden(),
-        );
-
-        el
     }
 }

@@ -1,13 +1,11 @@
 //! Event processing for MainView
 
-use super::{DanmuRowOptions, DisplayMessage, MainView, MAX_DANMU_COUNT};
+use super::{DanmuRowOptions, DisplayMessage, MainView};
 use gpui::Context;
 use jlivertool_core::events::Event;
 
 impl MainView {
     pub(super) fn process_events(&mut self, cx: &mut Context<Self>) {
-        let mut list_modified = false;
-        let mut dashboard_needs_reset = false;
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 Event::UpdateRoom {
@@ -44,15 +42,12 @@ impl MainView {
                             });
 
                             if let Ok(recent_danmus) = db.get_danmus_since(real_id, 30) {
-                                for danmu in recent_danmus {
-                                    self.danmu_list.push_back(DisplayMessage::Danmu(danmu));
-                                }
-                                while self.danmu_list.len() > MAX_DANMU_COUNT {
-                                    self.danmu_list.pop_front();
-                                }
-                                list_modified = true;
-                                dashboard_needs_reset = true;
-                                self.scroll_to_bottom();
+                                self.feed.update(cx, |feed, cx| {
+                                    feed.follow_tail(cx);
+                                    for danmu in recent_danmus {
+                                        feed.push(DisplayMessage::Danmu(danmu), cx);
+                                    }
+                                });
                             }
                         }
                     }
@@ -74,13 +69,11 @@ impl MainView {
                 Event::NewDanmu(danmu) => {
                     if !danmu.is_generated {
                         self.push_display_message(DisplayMessage::Danmu(danmu), cx);
-                        list_modified = true;
                     }
                 }
                 Event::NewInteract(interact) => {
                     if self.interact_display {
                         self.push_display_message(DisplayMessage::Interact(interact), cx);
-                        list_modified = true;
                     }
                 }
                 Event::NewEntryEffect(entry) => {
@@ -93,26 +86,22 @@ impl MainView {
 
                     if should_display {
                         self.push_display_message(DisplayMessage::EntryEffect(entry), cx);
-                        list_modified = true;
                     }
                 }
                 Event::NewGift(gift) => {
                     self.push_display_message(DisplayMessage::Gift(gift.clone()), cx);
-                    list_modified = true;
                     self.gift_view.update(cx, |view, cx| {
                         view.add_gift(gift, cx);
                     });
                 }
                 Event::NewGuard(guard) => {
                     self.push_display_message(DisplayMessage::Guard(guard.clone()), cx);
-                    list_modified = true;
                     self.gift_view.update(cx, |view, cx| {
                         view.add_guard(guard, cx);
                     });
                 }
                 Event::NewSuperChat(sc) => {
                     self.push_display_message(DisplayMessage::SuperChat(sc.clone()), cx);
-                    list_modified = true;
                     self.superchat_view.update(cx, |view, cx| {
                         view.add_superchat(sc, cx);
                     });
@@ -242,9 +231,6 @@ impl MainView {
                     self.guard_effect = guard_effect;
                     self.level_effect = level_effect;
                     self.always_on_top = always_on_top;
-                    // Force rebuild of render rows
-                    self.last_render_width = 0.0;
-                    self.render_rows_source_count = 0;
                     self.gift_view.update(cx, |v, cx| {
                         v.set_opacity(opacity, cx);
                         v.set_online_query_always_on_top(always_on_top, cx);
@@ -255,7 +241,7 @@ impl MainView {
                         .update(cx, |v, cx| v.set_opacity(opacity, cx));
                     self.audience_view
                         .update(cx, |v, cx| v.set_opacity(opacity, cx));
-                    self.sync_dashboard_danmu_style(cx);
+                    self.sync_feed_style(cx);
                     if always_on_top {
                         self.pending_always_on_top = Some(always_on_top);
                     }
@@ -271,9 +257,7 @@ impl MainView {
                     });
                 }
                 Event::ClearDanmuList => {
-                    self.danmu_list.clear();
-                    list_modified = true;
-                    dashboard_needs_reset = true;
+                    self.feed.update(cx, |feed, cx| feed.clear(cx));
                 }
                 Event::UserInfoFetched { uid, user_info } => {
                     let mut selected = self.selected_user.borrow_mut();
@@ -317,9 +301,7 @@ impl MainView {
                 }
                 Event::DataCleared => {
                     // Clear all UI lists when data is cleared
-                    self.danmu_list.clear();
-                    list_modified = true;
-                    dashboard_needs_reset = true;
+                    self.feed.update(cx, |feed, cx| feed.clear(cx));
                     // Gift and SC views will be reloaded from database (which is now empty)
                     tracing::info!("Data cleared, UI lists reset");
                 }
@@ -372,14 +354,6 @@ impl MainView {
                 }
                 _ => {}
             }
-        }
-        if list_modified {
-            // Render rows will be updated in render() via update_render_rows()
-            self.render_rows_source_count = 0;
-            self.render_rows = std::rc::Rc::new(Vec::new());
-        }
-        if dashboard_needs_reset {
-            self.sync_dashboard_danmu(cx);
         }
     }
 }
