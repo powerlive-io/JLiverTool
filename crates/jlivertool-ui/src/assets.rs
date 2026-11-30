@@ -5,6 +5,8 @@ use std::borrow::Cow;
 
 pub struct UiAssets;
 
+gpui::assets::icon_assets!(MainMenuIcons, [Users, ChartColumn, Settings, LogOut]);
+
 const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/calendar.svg",
@@ -54,6 +56,9 @@ const ICONS: &[(&str, &[u8])] = &[
 
 impl AssetSource for UiAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(icon) = MainMenuIcons.load(path)? {
+            return Ok(Some(icon));
+        }
         Ok(ICONS
             .iter()
             .find(|(name, _)| *name == path)
@@ -61,10 +66,13 @@ impl AssetSource for UiAssets {
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(ICONS
-            .iter()
-            .filter(|(name, _)| name.starts_with(path))
-            .map(|(name, _)| (*name).into())
-            .collect())
+        let mut icons = MainMenuIcons.list(path)?;
+        icons.extend(
+            ICONS
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
+        Ok(icons)
     }
 }

@@ -194,18 +194,7 @@ pub fn run_app_with_plugins(
         };
 
         cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("JLiverTool".into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                window_background: WindowBackgroundAppearance::Transparent,
-                // Minimum window size
-                window_min_size: Some(size(px(350.0), px(200.0))),
-                ..Default::default()
-            },
+            main_window_options(bounds),
             |window, cx| {
                 // Create MainView
                 let main_view = cx.new(|cx| {
@@ -312,18 +301,7 @@ pub fn run_app_with_tray(
 
         let window_handle = cx
             .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("JLiverTool".into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    // Minimum window size
-                    window_min_size: Some(size(px(350.0), px(200.0))),
-                    ..Default::default()
-                },
+                main_window_options(bounds),
                 |window, cx| {
                     // Create MainView
                     let main_view = cx.new(|cx| {
@@ -435,6 +413,22 @@ pub fn run_app_with_tray(
             .detach();
         }
     });
+}
+
+fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("JLiverTool".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        // On macOS only the status area, not the adjacent toolbar, handles titlebar gestures.
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_min_size: Some(size(px(350.0), px(200.0))),
+        ..Default::default()
+    }
 }
 
 /// Helper to create window bounds from WindowConfig or default

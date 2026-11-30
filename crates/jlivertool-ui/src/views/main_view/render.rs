@@ -3,12 +3,55 @@
 use super::user_info_card::SelectedUser;
 use super::{MainView, UserInfoCard};
 use crate::app::UiCommand;
-use crate::components::draggable_area;
 use crate::theme::Colors;
+use gpui::assets::IconName;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui::component::h_flex;
-use gpui::component::v_flex;
+use gpui::component::{
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    h_flex,
+    menu::{DropdownMenu, PopupMenuItem},
+    v_flex,
+};
+
+fn main_titlebar_drag_area(status: impl IntoElement) -> Div {
+    #[cfg(target_os = "macos")]
+    {
+        // TitleBar handles native dragging and the user's preferred double-click action.
+        // Keep the toolbar buttons as siblings, outside this gesture target.
+        div().debug_selector(|| "titlebar-drag-area".into()).flex_1().child(
+            gpui::component::TitleBar::new()
+                .h(px(32.0))
+                .pl(px(78.0))
+                .border_b_0()
+                .bg(transparent_black())
+                .child(status),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::components::draggable_area()
+            .flex_1()
+            .h_full()
+            .pl(px(12.0))
+            .flex()
+            .items_center()
+            .child(status)
+    }
+}
+
+fn header_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    let highlight = hsla(0.0, 0.0, 1.0, 0.2);
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .custom(ButtonCustomVariant::new(cx).hover(highlight).active(highlight))
+        .size(px(24.0))
+        .px_0()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .accessibility_label(label)
+        .tooltip(label)
+}
 
 impl MainView {
     fn render_user_info_overlay(
@@ -66,11 +109,6 @@ impl MainView {
         let is_live = self.live_status == 1;
         let opacity = self.opacity;
 
-        #[cfg(target_os = "macos")]
-        let left_padding = px(78.0);
-        #[cfg(not(target_os = "macos"))]
-        let left_padding = px(12.0);
-
         let header_bg = if is_live {
             Colors::live_with_opacity(opacity)
         } else {
@@ -88,38 +126,23 @@ impl MainView {
             .h(px(32.0))
             .items_center()
             .bg(header_bg)
-            .child(
-                draggable_area()
-                    .flex_1()
-                    .h_full()
-                    .pl(left_padding)
-                    .flex()
-                    .items_center()
+            .child(main_titlebar_drag_area(
+                h_flex().gap_2().items_center().when(is_live, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(header_text_color)
+                            .child("LIVE"),
+                    )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when(is_live, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(header_text_color)
-                                        .child("LIVE"),
-                                )
-                            })
-                            .when(is_live, |this| {
-                                this.child(
-                                    h_flex().gap_1().items_center().child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(header_text_color)
-                                            .child(format!("{}", self.online_count)),
-                                    ),
-                                )
-                            }),
-                    ),
-            )
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(header_text_color)
+                            .child(self.online_count.to_string()),
+                    )
+                }),
+            ))
             .child(
                 h_flex()
                     .pr_2()
@@ -129,9 +152,7 @@ impl MainView {
                     .child(self.render_dashboard_button(is_live, cx))
                     .child(self.render_gift_button(is_live, cx))
                     .child(self.render_superchat_button(is_live, cx))
-                    .child(self.render_stats_button(is_live, cx))
-                    .child(self.render_audience_button(is_live, cx))
-                    .child(self.render_settings_button(is_live, cx)),
+                    .child(self.render_main_menu(is_live, cx)),
             )
     }
 
@@ -145,16 +166,10 @@ impl MainView {
             Colors::text_muted()
         };
 
-        div()
-            .id("pin-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
+        let label = if is_pinned { "取消窗口置顶" } else { "窗口置顶" };
+        header_button("pin-btn", label, cx)
+            .toggled(is_pinned)
             .when(is_pinned, |this| this.bg(hsla(0.0, 0.0, 1.0, 0.1)))
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.always_on_top = !this.always_on_top;
                 let always_on_top = this.always_on_top;
@@ -232,15 +247,9 @@ impl MainView {
             Colors::text_muted()
         };
 
-        div()
-            .id("dashboard-mode-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|style| style.bg(hsla(0.0, 0.0, 1.0, 0.2)))
+        let label = if is_dashboard { "退出仪表盘模式" } else { "进入仪表盘模式" };
+        header_button("dashboard-mode-btn", label, cx)
+            .toggled(is_dashboard)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_dashboard_mode(window, cx);
             }))
@@ -268,15 +277,7 @@ impl MainView {
             Colors::text_muted()
         };
 
-        div()
-            .id("gift-window-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
+        header_button("gift-window-btn", "礼物窗口", cx)
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.open_gift_window(window, cx);
             }))
@@ -325,15 +326,7 @@ impl MainView {
             Colors::text_muted()
         };
 
-        div()
-            .id("sc-window-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
+        header_button("sc-window-btn", "醒目留言窗口", cx)
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.open_superchat_window(window, cx);
             }))
@@ -347,106 +340,15 @@ impl MainView {
             )
     }
 
-    fn render_stats_button(&self, is_live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main_menu(&self, is_live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let icon_color = if is_live {
             hsla(0.0, 0.0, 1.0, 0.7)
         } else {
             Colors::text_muted()
         };
 
-        div()
-            .id("stats-window-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.open_statistics_window(window, cx);
-            }))
-            .child(
-                h_flex()
-                    .gap(px(1.0))
-                    .items_end()
-                    .h(px(12.0))
-                    .child(div().w(px(3.0)).h(px(6.0)).bg(icon_color))
-                    .child(div().w(px(3.0)).h(px(10.0)).bg(icon_color))
-                    .child(div().w(px(3.0)).h(px(8.0)).bg(icon_color)),
-            )
-    }
-
-    fn render_audience_button(&self, is_live: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_color = if is_live {
-            hsla(0.0, 0.0, 1.0, 0.7)
-        } else {
-            Colors::text_muted()
-        };
-
-        div()
-            .id("audience-window-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.open_audience_window(window, cx);
-            }))
-            .child(
-                h_flex()
-                    .gap(px(1.0))
-                    .items_end()
-                    .h(px(12.0))
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .child(div().size(px(4.0)).rounded_full().bg(icon_color))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(4.0))
-                                    .rounded_t(px(3.0))
-                                    .bg(icon_color),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .child(div().size(px(4.0)).rounded_full().bg(icon_color))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(4.0))
-                                    .rounded_t(px(3.0))
-                                    .bg(icon_color),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_settings_button(&self, is_live: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_color = if is_live {
-            hsla(0.0, 0.0, 1.0, 0.7)
-        } else {
-            Colors::text_muted()
-        };
-
-        div()
-            .id("settings-btn")
-            .size(px(24.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.2)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.open_settings_window(window, cx);
-            }))
+        let view = cx.entity();
+        header_button("main-menu", "主菜单", cx)
             .child(
                 v_flex()
                     .gap(px(2.0))
@@ -454,6 +356,38 @@ impl MainView {
                     .child(div().w(px(12.0)).h(px(2.0)).rounded_sm().bg(icon_color))
                     .child(div().w(px(12.0)).h(px(2.0)).rounded_sm().bg(icon_color)),
             )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                let dashboard = view.read(cx).dashboard_view.is_some();
+                menu.item(
+                    PopupMenuItem::new("观众列表")
+                        .icon(IconName::Users)
+                        .disabled(dashboard)
+                        .on_click(window.listener_for(&view, |this, _, window, cx| {
+                            this.open_audience_window(window, cx)
+                        })),
+                )
+                .item(
+                    PopupMenuItem::new("数据统计")
+                        .icon(IconName::ChartColumn)
+                        .disabled(dashboard)
+                        .on_click(window.listener_for(&view, |this, _, window, cx| {
+                            this.open_statistics_window(window, cx)
+                        })),
+                )
+                .item(
+                    PopupMenuItem::new("设置")
+                        .icon(IconName::Settings)
+                        .on_click(window.listener_for(&view, |this, _, window, cx| {
+                            this.open_settings_window(window, cx)
+                        })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("退出")
+                        .icon(IconName::LogOut)
+                        .on_click(|_, _, cx| cx.quit()),
+                )
+            })
     }
 
     pub(super) fn render_footer(
