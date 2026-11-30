@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type K
 import { withBasePath } from '@/lib/paths';
 import './live-demo.css';
 
-type IconKind = 'pin' | 'dashboard' | 'gift' | 'sc' | 'stats' | 'audience' | 'settings';
+type IconKind = 'pin' | 'dashboard' | 'gift' | 'sc' | 'menu';
 type Message = { name: string; text: string; level?: number; guard?: 2 | 3 };
 
 // Layout and dimensions follow main_view/render.rs and danmu_list_item.rs.
@@ -37,9 +37,7 @@ function NativeIcon({ kind }: { kind: IconKind }) {
     dashboard: <><rect x="0.5" y="0.5" width="5" height="5" rx="0.5" /><rect x="8.5" y="0.5" width="5" height="5" rx="0.5" /><rect x="0.5" y="8.5" width="5" height="5" rx="0.5" /><rect x="8.5" y="8.5" width="5" height="5" rx="0.5" /></>,
     gift: <><path d="M1 5h12v8H1zM0 2h14v3H0z" /><path d="M7 5v8" strokeWidth="2" /></>,
     sc: <path d="M3 .5h8a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5H.5V3A2.5 2.5 0 0 1 3 .5Z" />,
-    stats: <g fill="currentColor" stroke="none"><path d="M1 8h3v6H1zM5 4h3v10H5zM9 6h3v8H9z" /></g>,
-    audience: <g fill="currentColor" stroke="none"><circle cx="3.5" cy="5" r="2" /><circle cx="10.5" cy="5" r="2" /><path d="M.5 13V10a3 3 0 0 1 6 0v3zm7 0V10a3 3 0 0 1 6 0v3z" /></g>,
-    settings: <path d="M1 3h12M1 7h12M1 11h12" strokeWidth="2" strokeLinecap="round" />,
+    menu: <path d="M1 3h12M1 7h12M1 11h12" strokeWidth="2" strokeLinecap="round" />,
   };
   return <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" aria-hidden="true">{shapes[kind]}</svg>;
 }
@@ -117,9 +115,7 @@ export function LiveDemo() {
               {([
                 ['gift', '礼物窗口'],
                 ['sc', '醒目留言窗口'],
-                ['stats', '统计窗口'],
-                ['audience', '观众列表'],
-                ['settings', '设置'],
+                ['menu', '主菜单（桌面端功能）'],
               ] as const).map(([kind, label]) => <span key={kind} title={label} aria-label={label} role="img" className="native-tool native-tool-static"><NativeIcon kind={kind} /></span>)}
             </div>
           </header>

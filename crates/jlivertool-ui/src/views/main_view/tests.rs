@@ -34,6 +34,102 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn header_buttons_share_hover_fill_and_show_tooltips(cx: &mut TestAppContext) {
+    use gpui::{component::tooltip::Tooltip, hsla, px, size};
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    cx.update(gpui::init);
+    let tips = Rc::new(Cell::new(0));
+    let _observe = cx.update(|cx| {
+        let tips = tips.clone();
+        cx.observe_new::<Tooltip>(move |_, _, _| tips.set(tips.get() + 1))
+    });
+    let (_events, rx) = mpsc::channel();
+    let (tx, _commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main, w, cx));
+    for id in ["pin-btn", "dashboard-mode-btn", "gift-window-btn", "sc-window-btn", "main-menu"] {
+        let bounds = window.debug_bounds(id).expect(id);
+        assert_eq!(bounds.size, size(px(24.), px(24.)), "{id}");
+        let before = tips.get();
+        window.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        window.dispatcher.advance_clock(Duration::from_secs(1));
+        window.run_until_parked();
+        assert!(tips.get() > before, "missing tooltip for {id}");
+        window.update(|w, _| {
+            assert!(w.painted_quads().iter().any(|q|
+                q.bounds == bounds.scale(w.scale_factor())
+                    && q.background == hsla(0., 0., 1., 0.2).into()
+            ), "unexpected hover fill for {id}");
+        });
+    }
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn titlebar_buttons_are_outside_the_native_gesture_area(cx: &mut TestAppContext) {
+    use gpui::{px, size, MouseButton, MouseDownEvent, MouseUpEvent};
+
+    cx.update(gpui::init);
+    let (_events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main, w, cx));
+    window.simulate_resize(size(px(350.), px(300.)));
+    window.run_until_parked();
+    let drag = window.debug_bounds("titlebar-drag-area").unwrap();
+    assert!(drag.size.width >= px(78.));
+    for id in ["pin-btn", "dashboard-mode-btn", "gift-window-btn", "sc-window-btn", "main-menu"] {
+        assert!(window.debug_bounds(id).expect(id).left() >= drag.right());
+    }
+
+    let position = window.debug_bounds("pin-btn").unwrap().center();
+    for click_count in [1, 2] {
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count,
+            ..Default::default()
+        });
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            click_count,
+            ..Default::default()
+        });
+    }
+    let toggles: Vec<_> = commands.try_iter().filter_map(|cmd| match cmd {
+        UiCommand::UpdateAlwaysOnTop(pinned) => Some(pinned),
+        _ => None,
+    }).collect();
+    assert_eq!(toggles, [true, false]);
+}
+
+#[gpui::test]
+fn main_menu_opens_only_the_selected_window(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (_events, rx) = mpsc::channel();
+    let (tx, _commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    for (keys, expected) in [
+        ("escape", (false, false, false)),
+        ("down enter", (true, false, false)),
+        ("down down enter", (true, true, false)),
+        ("down down down enter", (true, true, true)),
+    ] {
+        click(window, "main-menu");
+        window.simulate_keystrokes(keys);
+        main.read_with(window, |m, _| {
+            assert_eq!(
+                (m.audience_window.is_some(), m.statistics_window.is_some(), m.settings_window.is_some()),
+                expected,
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn history_scrolls_to_the_last_record_without_scrolling_the_feed(cx: &mut TestAppContext) {
     use gpui::{point, px, size, ScrollDelta, ScrollEvent};
     use jlivertool_core::{database::Database, types::RoomId};
