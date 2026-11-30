@@ -78,6 +78,10 @@ impl<V: Render + 'static> Render for DashboardPanel<V> {
         div()
             .size_full()
             .overflow_hidden()
+            // Transparent content (such as the shared feed) should show the
+            // dashboard surface, not the dock skin's default split background.
+            .bg(Colors::bg_primary())
+            .text_color(Colors::text_primary())
             .child(self.content.clone())
     }
 }

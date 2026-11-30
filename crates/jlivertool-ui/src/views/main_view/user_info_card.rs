@@ -442,6 +442,7 @@ impl UserInfoCard {
                         .child(
                             div()
                                 .id("danmu-history-container")
+                                .debug_selector(|| "danmu-history-container".into())
                                 .w_full()
                                 .h(px(150.0))
                                 .rounded(px(4.0))
@@ -453,7 +454,8 @@ impl UserInfoCard {
                                         danmu_history
                                             .iter()
                                             .take(50)
-                                            .map(|(content, timestamp)| {
+                                            .enumerate()
+                                            .map(|(index, (content, timestamp))| {
                                                 let time_str = Local
                                                     .timestamp_opt(*timestamp, 0)
                                                     .single()
@@ -462,6 +464,7 @@ impl UserInfoCard {
                                                     })
                                                     .unwrap_or_default();
                                                 v_flex()
+                                                    .debug_selector(|| format!("history-row-{index}"))
                                                     .gap(px(1.0))
                                                     .child(
                                                         div()

@@ -21,6 +21,7 @@ impl MainView {
 
         div()
             .id("user-info-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()

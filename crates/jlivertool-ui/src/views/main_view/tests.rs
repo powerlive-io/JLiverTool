@@ -34,6 +34,56 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn history_scrolls_to_the_last_record_without_scrolling_the_feed(cx: &mut TestAppContext) {
+    use gpui::{point, px, size, ScrollDelta, ScrollEvent};
+    use jlivertool_core::{database::Database, types::RoomId};
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, _) = mpsc::channel();
+    let db = Database::in_memory().unwrap();
+    for i in 0..50 {
+        let msg = DanmuMessage::from_raw(
+            &json!({"info":[[],format!("第 {i} 条发言"),[42,"小满"]]}),
+            None,
+        )
+        .unwrap();
+        db.insert_danmu(123, &msg).unwrap();
+        events.send(Event::NewDanmu(msg)).unwrap();
+    }
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.room = Some(RoomId::new(0, 123, 7));
+        main.set_database(db.into());
+        main
+    });
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    window.simulate_resize(size(px(550.), px(600.)));
+    window.run_until_parked();
+    click(window, "user-49");
+    let viewport = window.debug_bounds("danmu-history-container").unwrap();
+    let first = window.debug_bounds("history-row-0").unwrap();
+    for delta in [-5000., 5000.] {
+        window.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        window.run_until_parked();
+        if delta < 0. {
+            let last = window.debug_bounds("history-row-49").unwrap();
+            assert!(
+                last.top() >= viewport.top() && last.bottom() <= viewport.bottom(),
+                "{last:?} outside {viewport:?}"
+            );
+        } else {
+            assert_eq!(window.debug_bounds("history-row-0"), Some(first));
+        }
+        assert!(!main.read_with(window, |m, cx| m.feed.read(cx).is_reading_history(cx)));
+    }
+}
+
+#[gpui::test]
 fn composer_keeps_equal_edge_insets_when_focused(cx: &mut TestAppContext) {
     use gpui::{px, size};
     cx.update(gpui::init);
