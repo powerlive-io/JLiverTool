@@ -1,6 +1,5 @@
 use super::{GiftEntry, GiftView};
 use crate::theme::Colors;
-use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui::component::button::{Button, ButtonVariants};
@@ -9,7 +8,6 @@ use gpui::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui::component::scroll::Scrollbar;
 use gpui::component::switch::Switch;
 use gpui::component::{h_flex, v_flex, Selectable, Sizable};
-use jlivertool_core::types::guard_level_name;
 use std::time::{Duration, Instant};
 
 const DELETE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -350,7 +348,7 @@ impl GiftView {
                         .map(|ix| {
                             let entry = &entries[ix];
                             let actions = row_actions(entry, &view, &confirmation, window, cx);
-                            render_row(entry, opacity, actions)
+                            entry.record().card(ix, 13., true, opacity, Some(actions.into_any_element()))
                         })
                         .collect()
                 })
@@ -381,122 +379,6 @@ impl Render for GiftView {
                 self.render_list(entries, window, cx).into_any_element()
             })
     }
-}
-
-fn render_row(entry: &GiftEntry, opacity: f32, actions: impl IntoElement) -> impl IntoElement {
-    let (action, name, quantity, price) = match entry {
-        GiftEntry::Gift(g) => (
-            g.action.as_str(),
-            g.gift_info.name.as_str(),
-            format!("×{}", g.num),
-            if g.gift_info.coin_type == "silver" {
-                "免费".to_owned()
-            } else {
-                let unit = if g.num > 1 { "/个" } else { "" };
-                format!("¥{:.2}{unit}", g.gift_info.price as f64 / 1000.0)
-            },
-        ),
-        GiftEntry::Guard(g) => (
-            "开通了",
-            guard_level_name(g.guard_level),
-            format!("{}{}", g.num, g.unit),
-            format!("¥{:.2}", g.price as f64 / 1000.0),
-        ),
-    };
-    let archived = entry.archived();
-    let time = Local
-        .timestamp_opt(entry.timestamp(), 0)
-        .single()
-        .map(|dt| dt.format("%Y/%m/%d %H:%M:%S").to_string())
-        .unwrap_or_default();
-    let secondary = Colors::text_secondary();
-    v_flex()
-        .w_full()
-        .h(px(56.0))
-        .justify_center()
-        .gap(px(2.0))
-        .px_3()
-        .border_b_1()
-        .border_color(Colors::border().opacity(0.28 * opacity))
-        .when(!archived, |el| match entry {
-            GiftEntry::Guard(g) => {
-                el.bg(Colors::guard_color(g.guard_level).opacity(0.08 * opacity))
-            }
-            _ => el,
-        })
-        .hover(|s| s.bg(Colors::bg_hover_with_opacity(opacity)))
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when(archived, |el| el.text_color(secondary))
-                                .child(entry.sender_name().to_owned()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(relative(0.18))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(secondary)
-                                .child(action.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(relative(0.45))
-                                .truncate()
-                                .text_color(if archived {
-                                    secondary
-                                } else {
-                                    Colors::accent()
-                                })
-                                .child(name.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(12.0))
-                                .text_color(secondary)
-                                .child(quantity),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(archived, |el| el.text_color(secondary))
-                        .child(price),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .text_size(px(11.0))
-                        .text_color(secondary)
-                        .child(div().truncate().child(time))
-                        .when(archived, |el| {
-                            el.child(div().flex_shrink_0().child("已归档"))
-                        }),
-                )
-                .child(actions),
-        )
 }
 
 fn row_actions(

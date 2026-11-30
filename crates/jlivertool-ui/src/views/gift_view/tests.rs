@@ -84,6 +84,23 @@ fn amount_filters_stay_live_when_collapsed_and_survive_a_new_host_window(cx: &mu
 }
 
 #[gpui::test]
+fn record_actions_stay_beside_the_sender_in_a_narrow_panel(cx: &mut TestAppContext) {
+    let view = sample_records(cx);
+    let window = open(&view, cx);
+    for width in [400., 300.] {
+        window.simulate_resize(size(px(width), px(300.)));
+        window.run_until_parked();
+        let sender = window.debug_bounds("gift-user-0").unwrap();
+        let archive = window.debug_bounds("gift-archive-flower").unwrap();
+        let delete = window.debug_bounds("gift-delete-flower").unwrap();
+        assert!(archive.left() >= sender.right());
+        assert!(archive.top() <= sender.center().y && sender.center().y <= archive.bottom());
+        assert_eq!(archive.top(), delete.top());
+        assert!(delete.left() >= archive.right() && delete.right() <= px(width));
+    }
+}
+
+#[gpui::test]
 fn archive_and_restore_are_single_click_actions(cx: &mut TestAppContext) {
     let view = sample_records(cx);
     let window = open(&view, cx);

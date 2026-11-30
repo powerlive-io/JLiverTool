@@ -5,6 +5,7 @@ mod layout;
 mod tests;
 
 use crate::app::UiCommand;
+use crate::views::main_view::GiftRecord;
 use crate::views::online_gift_view::OnlineGiftView;
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::*;
@@ -58,18 +59,15 @@ impl GiftEntry {
         }
     }
 
-    /// Get the value in CNY (yuan)
-    fn value_cny(&self) -> f64 {
+    fn record(&self) -> GiftRecord<'_> {
         match self {
-            GiftEntry::Gift(g) => {
-                if g.gift_info.coin_type == "silver" {
-                    0.0
-                } else {
-                    (g.gift_info.price * g.num as u64) as f64 / 1000.0
-                }
-            }
-            GiftEntry::Guard(g) => g.price as f64 / 1000.0,
+            Self::Gift(g) => GiftRecord::Gift(g),
+            Self::Guard(g) => GiftRecord::Guard(g),
         }
+    }
+
+    fn value_cny(&self) -> f64 {
+        self.record().total_milli_yuan() as f64 / 1000.0
     }
 }
 

@@ -12,6 +12,7 @@ mod danmu_list_item;
 mod emoji_image;
 mod event_processing;
 mod feed;
+mod gift_card;
 mod render;
 mod superchat_card;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod user_info_card;
 mod username;
 
 pub(super) use superchat_card::superchat_card;
+pub(super) use gift_card::GiftRecord;
 pub use content_rendering::{render_content_with_links, DisplayMessage};
 pub(crate) use feed::DanmuFeed;
 use content_rendering::DanmuRowOptions;
