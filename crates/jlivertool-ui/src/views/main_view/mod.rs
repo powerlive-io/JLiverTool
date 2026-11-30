@@ -19,6 +19,7 @@ mod tests;
 mod user_info_card;
 mod username;
 
+pub(super) use superchat_card::superchat_card;
 pub use content_rendering::{render_content_with_links, DisplayMessage};
 pub(crate) use feed::DanmuFeed;
 use content_rendering::DanmuRowOptions;

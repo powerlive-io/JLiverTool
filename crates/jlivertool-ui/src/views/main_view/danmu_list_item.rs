@@ -505,12 +505,13 @@ impl<'a> DanmuListItemView<'a> {
             DisplayMessage::EntryEffect(m) => self.render_entry_effect(m),
             DisplayMessage::Gift(m) => self.render_gift(m),
             DisplayMessage::Guard(m) => self.render_guard(m),
-            DisplayMessage::SuperChat(m) => super::superchat_card::superchat_card(
+            DisplayMessage::SuperChat(m) => super::superchat_card(
                 m,
                 self.index,
                 self.font_size,
                 self.lite_mode,
                 cx,
+                |menu| menu,
             ),
         }
     }
