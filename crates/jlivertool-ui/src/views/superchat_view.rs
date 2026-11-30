@@ -310,12 +310,17 @@ impl SuperChatView {
                         sc_list
                             .into_iter()
                             .enumerate()
-                            .map(|(ix, sc)| Self::render_record(sc, ix, cx)),
+                            .map(|(ix, sc)| self.render_record(sc, ix, cx)),
                     ),
             )
     }
 
-    fn render_record(sc: &SuperChatMessage, index: usize, cx: &Context<Self>) -> impl IntoElement {
+    fn render_record(
+        &self,
+        sc: &SuperChatMessage,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let owner = cx.weak_entity();
         let id = sc.id.clone();
         let archived = sc.archived;
@@ -334,25 +339,34 @@ impl SuperChatView {
                         .child("已归档"),
                 )
             })
-            .child(superchat_card(sc, index, 14., false, cx, move |menu| {
-                let archive_owner = owner.clone();
-                let archive_id = id.clone();
-                let delete_owner = owner.clone();
-                let delete_id = id.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new(if archived { "恢复" } else { "归档" }).on_click(
-                            move |_, _, cx| {
-                                let _ = archive_owner
-                                    .update(cx, |view, cx| view.toggle_archived(&archive_id, cx));
-                            },
-                        ),
-                    )
-                    .item(PopupMenuItem::new("删除").on_click(move |_, _, cx| {
-                        let _ = delete_owner
-                            .update(cx, |view, cx| view.delete_superchat(&delete_id, cx));
-                    }))
-            }))
+            .child(superchat_card(
+                sc,
+                index,
+                14.,
+                false,
+                self.opacity,
+                cx,
+                move |menu| {
+                    let archive_owner = owner.clone();
+                    let archive_id = id.clone();
+                    let delete_owner = owner.clone();
+                    let delete_id = id.clone();
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new(if archived { "恢复" } else { "归档" }).on_click(
+                                move |_, _, cx| {
+                                    let _ = archive_owner.update(cx, |view, cx| {
+                                        view.toggle_archived(&archive_id, cx)
+                                    });
+                                },
+                            ),
+                        )
+                        .item(PopupMenuItem::new("删除").on_click(move |_, _, cx| {
+                            let _ = delete_owner
+                                .update(cx, |view, cx| view.delete_superchat(&delete_id, cx));
+                        }))
+                },
+            ))
     }
 }
 
@@ -461,6 +475,36 @@ mod tests {
     use jlivertool_core::{database::Database, messages::SuperChatMessage};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[gpui::test]
+    fn record_card_repaints_both_tier_surfaces_when_opacity_changes(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let view = cx.new(SuperChatView::new);
+        let sc = SuperChatMessage::from_raw(
+            &json!({"data":{
+                "id":1, "uid":42, "user_info":{"uname":"小满"}, "message":"留言",
+                "price":30, "start_time":1, "end_time":60,
+                "background_color":"#EDF5FF", "background_bottom_color":"#2A60B2"
+            }}),
+            7,
+        )
+        .unwrap();
+        view.update(cx, |v, cx| v.add_superchat(sc, cx));
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        for opacity in [0.4, 1.] {
+            view.update(window, |v, cx| v.set_opacity(opacity, cx));
+            window.run_until_parked();
+            window.update(|w, _| {
+                let quads = w.painted_quads();
+                for tier in [0xedf5ff, 0x2a60b2] {
+                    let color = gpui::rgb(tier).alpha(opacity).into();
+                    // Exclude the small avatar placeholder, which stays opaque.
+                    assert!(quads.iter().any(|q| q.background == color
+                        && q.bounds.size.width > gpui::px(100.).scale(w.scale_factor())));
+                }
+            });
+        }
+    }
 
     #[gpui::test]
     fn record_menu_manages_the_selected_sc_after_filtering_and_sorting(cx: &mut TestAppContext) {

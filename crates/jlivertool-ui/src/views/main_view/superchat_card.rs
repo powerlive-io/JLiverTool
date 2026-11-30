@@ -1,5 +1,6 @@
 //! Bilibili supplies the header and message colors for each Super Chat tier.
 use super::{content_rendering::linked_text, username::username_label};
+use crate::theme::Colors;
 use gpui::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
@@ -42,13 +43,17 @@ pub(in crate::views) fn superchat_card(
     index: usize,
     font_size: f32,
     lite: bool,
+    opacity: f32,
     cx: &App,
     extend_menu: impl Fn(PopupMenu) -> PopupMenu + 'static,
 ) -> Div {
     let header = surface(&sc.background_color, 0xedf5ff);
     let body = surface(&sc.background_bottom_color, 0x2a60b2);
-    let primary = ink(header);
-    let body_ink = ink(body);
+    let backdrop = Rgba::from(Colors::bg_primary());
+    let header_fill = header.alpha(opacity);
+    let body_fill = body.alpha(opacity);
+    let primary = ink(backdrop.blend(header_fill));
+    let body_ink = ink(backdrop.blend(body_fill));
     let inset_x = px(if lite { 6. } else { 8. });
     let inset_y = px(if lite { 3. } else { 5. });
     let side = px(font_size * if lite { 1.6 } else { 2. });
@@ -63,7 +68,7 @@ pub(in crate::views) fn superchat_card(
             .size(side)
             .rounded_full()
             .bg(body)
-            .text_color(body_ink)
+            .text_color(ink(body))
             .flex()
             .items_center()
             .justify_center()
@@ -119,7 +124,7 @@ pub(in crate::views) fn superchat_card(
         h_flex().rounded_t(inner_radius)
     }
     .w_full()
-    .bg(header)
+    .bg(header_fill)
     .px(inset_x)
     .py(inset_y)
     .gap(px(6.))
@@ -164,8 +169,7 @@ pub(in crate::views) fn superchat_card(
         .rounded(px(CARD_RADIUS))
         .overflow_hidden()
         .border(px(BORDER_WIDTH))
-        .border_color(body)
-        .bg(body)
+        .border_color(body_fill)
         .child(header_row);
     if !sc.message.is_empty() {
         card = card.child(
@@ -183,6 +187,8 @@ pub(in crate::views) fn superchat_card(
                 },
             )
             .w_full()
+            .bg(body_fill)
+            .rounded_b(inner_radius)
             .px(inset_x)
             .py(inset_y)
             .line_height(px(font_size * 1.3)),

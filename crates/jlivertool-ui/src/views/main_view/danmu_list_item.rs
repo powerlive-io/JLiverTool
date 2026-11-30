@@ -310,11 +310,15 @@ impl<'a> DanmuListItemView<'a> {
             DisplayMessage::EntryEffect(m) => self.render_entry_effect(m),
             DisplayMessage::Gift(m) => self.render_receipt(GiftRecord::Gift(m)),
             DisplayMessage::Guard(m) => self.render_receipt(GiftRecord::Guard(m)),
-            DisplayMessage::SuperChat(m) => {
-                super::superchat_card(m, self.index, self.font_size, self.lite_mode, cx, |menu| {
-                    menu
-                })
-            }
+            DisplayMessage::SuperChat(m) => super::superchat_card(
+                m,
+                self.index,
+                self.font_size,
+                self.lite_mode,
+                self.opacity,
+                cx,
+                |menu| menu,
+            ),
         }
     }
 }
