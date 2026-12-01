@@ -1,5 +1,6 @@
 //! Settings view
 
+mod tts_source;
 use crate::components::{draggable_area, render_window_controls, QrCodeView};
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
@@ -107,6 +108,7 @@ pub struct SettingView {
     on_tts_enabled_change: Option<TtsEnabledCallback>,
     on_tts_volume_change: Option<FloatCallback>,
     on_tts_test: Option<SimpleCallback>,
+    tts_source: tts_source::TtsSource,
     // Plugin management
     plugins: Arc<RwLock<Vec<PluginInfo>>>,
     on_plugin_open: Option<PluginOpenCallback>,
@@ -318,6 +320,7 @@ impl SettingView {
             on_tts_enabled_change: None,
             on_tts_volume_change: None,
             on_tts_test: None,
+            tts_source: Default::default(),
             plugins: Arc::new(RwLock::new(Vec::new())),
             on_plugin_open: None,
             on_open_plugins_folder: None,
@@ -2274,7 +2277,7 @@ impl SettingView {
         )
     }
 
-    fn render_tts_tab(&self, cx: &mut Context<Self>, window: &mut Window) -> impl IntoElement {
+    fn render_tts_tab(&mut self, cx: &mut Context<Self>, window: &mut Window) -> impl IntoElement {
         let settings = self.settings.clone();
         let tts_enabled = settings.read().tts_enabled;
         let gift_tts = settings.read().gift_tts;
@@ -2284,11 +2287,8 @@ impl SettingView {
         let entity2 = cx.entity().clone();
         let entity3 = cx.entity().clone();
 
-        let providers = vec![
-            ("system", "系统"),
-            ("aliyun", "阿里云"),
-            ("custom", "自定义"),
-        ];
+        let source_controls = self.render_tts_source(window, cx);
+        let can_test = self.tts_source.ready();
 
         // Clone callbacks for use in closures
         let on_tts_test = self.on_tts_test.clone();
@@ -2410,6 +2410,7 @@ impl SettingView {
                                             div().w_full().child(Slider::new(&slider_state)),
                                         ),
                                 )
+                                .child(source_controls)
                                 .child(
                                     div()
                                         .id("tts-test-btn")
@@ -2426,53 +2427,13 @@ impl SettingView {
                                         .items_center()
                                         .justify_center()
                                         .child("测试 TTS")
-                                        .on_click(move |_event, window, cx| {
+                                        .when(!can_test, |btn| btn.opacity(0.5).cursor_default())
+                                        .when(can_test, |btn| btn.on_click(move |_event, window, cx| {
                                             tracing::info!("TTS test clicked");
                                             if let Some(ref callback) = on_tts_test {
                                                 callback(window, cx);
                                             }
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .text_color(Colors::text_primary())
-                                                .child("TTS 声源"),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .children(providers.into_iter().map(|(id, name)| {
-                                                    let is_selected = id == "system";
-                                                    div()
-                                                        .id(SharedString::from(format!("tts-provider-{}", id)))
-                                                        .px_3()
-                                                        .py_2()
-                                                        .rounded(px(6.0))
-                                                        .cursor_pointer()
-                                                        .border_1()
-                                                        .when(is_selected, |this| {
-                                                            this.border_color(Colors::accent())
-                                                                .bg(Colors::accent().opacity(0.1))
-                                                        })
-                                                        .when(!is_selected, |this| {
-                                                            this.border_color(Colors::bg_hover())
-                                                                .hover(|s| s.bg(Colors::bg_hover()))
-                                                        })
-                                                        .text_size(px(12.0))
-                                                        .text_color(Colors::text_primary())
-                                                        .child(name)
-                                                        .on_click(cx.listener(move |_this, _event, _window, cx| {
-                                                            tracing::info!("TTS provider selected: {}", id);
-                                                            cx.notify();
-                                                        }))
-                                                })),
-                                        ),
+                                        })),
                                 ),
                         ),
                 ),

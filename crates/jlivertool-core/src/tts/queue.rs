@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::TtsMessage;
+use super::{TtsMessage, TtsMessageType};
 
 /// Maximum queue size
 const MAX_QUEUE_SIZE: usize = 50;
@@ -23,6 +23,10 @@ impl TtsQueue {
     /// Add a message to the queue
     /// If queue is full, drops the lowest priority message
     pub fn push(&mut self, message: TtsMessage) {
+        if message.message_type == TtsMessageType::Danmu {
+            self.queue
+                .retain(|pending| pending.message_type != TtsMessageType::Danmu);
+        }
         if self.queue.len() >= MAX_QUEUE_SIZE {
             // Find and remove the lowest priority message
             if let Some(lowest_idx) = self.find_lowest_priority_index() {
@@ -87,7 +91,6 @@ impl Default for TtsQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tts::TtsMessageType;
 
     #[test]
     fn test_queue_priority_order() {
@@ -122,13 +125,10 @@ mod tests {
 
         // Fill queue with low priority messages
         for i in 0..60 {
-            queue.push(TtsMessage::new(
-                TtsMessageType::Danmu,
-                format!("danmu {}", i),
-            ));
+            queue.push(TtsMessage::new(TtsMessageType::Gift, format!("gift {}", i)));
         }
 
         // Queue should not exceed max size
-        assert!(queue.len() <= 50);
+        assert_eq!(queue.len(), MAX_QUEUE_SIZE);
     }
 }

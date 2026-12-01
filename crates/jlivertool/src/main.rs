@@ -458,6 +458,8 @@ fn main() -> Result<()> {
     {
         let config_read = config.read();
         let cfg = config_read.get_config();
+        let profile = cfg.tts_provider.profile_key().and_then(|k| config_read.get(k));
+        tts_manager.set_source(cfg.tts_provider, profile.unwrap_or_default());
         tts_manager.set_enabled(TtsEnabled {
             danmu: cfg.tts_enabled,
             gift: cfg.tts_gift_enabled,
@@ -1145,9 +1147,35 @@ async fn handle_commands(
                 }
             }
             UiCommand::UpdateTtsProvider(provider) => {
-                info!("Updating TTS provider to {}", provider);
-                if let Err(e) = config.write().set("tts_provider", &provider) {
+                let store = config.read();
+                let profile = provider.profile_key().and_then(|k| store.get(k));
+                tts_manager.set_source(provider, profile.unwrap_or_default());
+                if let Err(e) = store.set("tts_provider", provider) {
                     error!("Failed to save tts_provider: {}", e);
+                }
+            }
+            UiCommand::UpdateTtsProfile(provider, profile) => {
+                let Some(key) = provider.profile_key() else { continue };
+                let store = config.read();
+                if let Err(e) = store.set(key, &profile) {
+                    error!("Failed to save TTS profile: {e}");
+                }
+                if store.get("tts_provider") == Some(provider) {
+                    tts_manager.set_source(provider, profile);
+                }
+            }
+            UiCommand::FetchTtsModels { provider, mut reply } => {
+                let profile: Option<jlivertool_core::config::TtsProfile> =
+                    provider.profile_key().and_then(|k| config.read().get(k));
+                if let Some(profile) = profile {
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = reply.closed() => {}
+                            result = jlivertool_core::tts::list_models(provider, &profile.api_key) => {
+                                let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+                            }
+                        }
+                    });
                 }
             }
             UiCommand::TestTts => {

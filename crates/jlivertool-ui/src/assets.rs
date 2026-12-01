@@ -8,6 +8,10 @@ pub struct UiAssets;
 gpui::assets::icon_assets!(MainMenuIcons, [Users, ChartColumn, Smartphone, Settings, LogOut]);
 
 const ICONS: &[(&str, &[u8])] = &[
+    ("icons/speaker.svg", include_bytes!("../assets/icons/speaker.svg")),
+    ("icons/aliyun.svg", include_bytes!("../assets/icons/aliyun.svg")),
+    ("icons/volcengine.svg", include_bytes!("../assets/icons/volcengine.svg")),
+    ("icons/openrouter.svg", include_bytes!("../assets/icons/openrouter.svg")),
     (
         "icons/calendar.svg",
         include_bytes!("../assets/icons/calendar.svg"),

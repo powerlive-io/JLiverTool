@@ -1,16 +1,20 @@
 //! TTS Manager - orchestrates TTS functionality
 
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
-use tokio::sync::mpsc;
-use tracing::{error, info};
+use tokio::sync::Notify;
+use tracing::error;
 
 use super::queue::TtsQueue;
+use crate::config::{TtsProfile, TtsProvider};
 
 /// TTS message type with priority
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TtsMessageType {
+    /// Explicit preview, not a live danmu to be replaced.
+    Preview,
     /// Danmu message (lowest priority)
     Danmu,
     /// Gift message (medium priority)
@@ -23,7 +27,7 @@ impl TtsMessageType {
     /// Get the priority value (higher = more important)
     pub fn priority(&self) -> u8 {
         match self {
-            TtsMessageType::Danmu => 1,
+            TtsMessageType::Danmu | TtsMessageType::Preview => 1,
             TtsMessageType::Gift => 2,
             TtsMessageType::SuperChat => 3,
         }
@@ -86,14 +90,49 @@ pub struct TtsEnabled {
 /// Internal command for the TTS worker thread
 enum TtsCommand {
     Speak(TtsMessage),
-    SetVolume(f32),
+    SetSource(TtsProvider, TtsProfile),
     Stop,
     Shutdown,
 }
 
+/// Coalesce messages at ingress, even while a native synthesizer is blocking
+/// the worker thread. Control commands take effect before the next utterance.
+#[derive(Default)]
+struct Inbox {
+    pending: Mutex<(VecDeque<TtsCommand>, TtsQueue)>,
+    ready: Notify,
+}
+
+impl Inbox {
+    fn send(&self, command: TtsCommand) {
+        let mut pending = self.pending.lock();
+        let (control, queue) = &mut *pending;
+        match command {
+            TtsCommand::Speak(message) => queue.push(message),
+            command => {
+                queue.clear();
+                control.push_back(command);
+            }
+        }
+        self.ready.notify_one();
+    }
+
+    fn next(&self, idle: bool) -> Option<TtsCommand> {
+        let mut pending = self.pending.lock();
+        let (control, queue) = &mut *pending;
+        control.pop_front().or_else(|| {
+            if idle {
+                queue.pop().map(TtsCommand::Speak)
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// TTS Manager - main interface for TTS functionality
 pub struct TtsManager {
-    command_tx: mpsc::UnboundedSender<TtsCommand>,
+    inbox: Arc<Inbox>,
     enabled: Arc<Mutex<TtsEnabled>>,
     volume: Arc<Mutex<f32>>,
 }
@@ -101,38 +140,31 @@ pub struct TtsManager {
 impl TtsManager {
     /// Create a new TTS manager
     pub fn new() -> Self {
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let inbox = Arc::new(Inbox::default());
         let enabled = Arc::new(Mutex::new(TtsEnabled::default()));
         let volume = Arc::new(Mutex::new(1.0f32));
 
         // Spawn worker thread
         let volume_clone = volume.clone();
+        let worker_inbox = inbox.clone();
         thread::spawn(move || {
-            Self::worker_thread(command_rx, volume_clone);
+            Self::worker_thread(worker_inbox, volume_clone);
         });
 
         Self {
-            command_tx,
+            inbox,
             enabled,
             volume,
         }
     }
 
     /// Worker thread that processes TTS commands
-    fn worker_thread(
-        mut command_rx: mpsc::UnboundedReceiver<TtsCommand>,
-        volume: Arc<Mutex<f32>>,
-    ) {
-        let mut queue = TtsQueue::new();
-
+    fn worker_thread(inbox: Arc<Inbox>, volume: Arc<Mutex<f32>>) {
         #[cfg(target_os = "macos")]
         let synthesizer = super::system_macos::SystemTts::new();
 
         #[cfg(target_os = "windows")]
         let synthesizer = super::system_windows::SystemTts::new();
-
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let synthesizer: Option<()> = None;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -140,63 +172,78 @@ impl TtsManager {
             .expect("Failed to create TTS runtime");
 
         runtime.block_on(async {
+            let mut source = TtsProvider::System;
+            let mut profile = Arc::new(TtsProfile::default());
+            let mut client = None;
+            let mut playback: Option<futures::future::LocalBoxFuture<'_, anyhow::Result<()>>> =
+                None;
             loop {
-                // Try to receive a command with a short timeout
-                let cmd = if queue.is_empty() {
-                    // If queue is empty, wait for a command
-                    command_rx.recv().await
-                } else {
-                    // If queue has items, try to receive without blocking
-                    match command_rx.try_recv() {
-                        Ok(cmd) => Some(cmd),
-                        Err(_) => None,
+                match inbox.next(playback.is_none()) {
+                    Some(TtsCommand::SetSource(provider, settings)) => {
+                        source = provider;
+                        profile = Arc::new(settings);
+                        playback = None;
                     }
-                };
-
-                if let Some(cmd) = cmd {
-                    match cmd {
-                        TtsCommand::Speak(message) => {
-                            queue.push(message);
+                    Some(TtsCommand::Stop) => {
+                        playback = None;
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if let Some(ref synth) = synthesizer {
+                            synth.stop();
                         }
-                        TtsCommand::SetVolume(v) => {
-                            *volume.lock() = v;
-                        }
-                        TtsCommand::Stop => {
-                            queue.clear();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ref synth) = synthesizer {
-                                synth.stop();
+                    }
+                    Some(TtsCommand::Shutdown) => break,
+                    None => {
+                        if let Some(active) = playback.as_mut() {
+                            tokio::select! {
+                                _ = inbox.ready.notified() => {}
+                                result = active => {
+                                    if let Err(err) = result {
+                                        error!("TTS synthesis failed: {err:#}");
+                                    }
+                                    playback = None;
+                                }
                             }
-                            #[cfg(target_os = "windows")]
-                            if let Some(ref synth) = synthesizer {
-                                synth.stop();
+                        } else {
+                            inbox.ready.notified().await;
+                        }
+                    }
+                    Some(TtsCommand::Speak(message)) => {
+                        let current_volume = *volume.lock();
+                        if source != TtsProvider::System {
+                            if profile.api_key.is_empty() || profile.model.is_none() {
+                                continue;
                             }
+                            if client.is_none() {
+                                match super::cloud::client() {
+                                    Ok(c) => client = Some(c),
+                                    Err(err) => {
+                                        error!("TTS client: {err}");
+                                        continue;
+                                    }
+                                }
+                            }
+                            let client = client.as_ref().unwrap().clone();
+                            let profile = profile.clone();
+                            playback = Some(Box::pin(async move {
+                                super::cloud::speak(
+                                    &client,
+                                    source,
+                                    &profile,
+                                    &message.text,
+                                    current_volume,
+                                )
+                                .await
+                            }));
+                            continue;
                         }
-                        TtsCommand::Shutdown => {
-                            info!("TTS worker shutting down");
-                            break;
+
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if let Some(ref synth) = synthesizer {
+                            synth.speak(&message.text, current_volume);
                         }
-                    }
-                }
 
-                // Process queue
-                if let Some(message) = queue.pop() {
-                    let current_volume = *volume.lock();
-
-                    #[cfg(target_os = "macos")]
-                    if let Some(ref synth) = synthesizer {
-                        synth.speak(&message.text, current_volume);
-                    }
-
-                    #[cfg(target_os = "windows")]
-                    if let Some(ref synth) = synthesizer {
-                        synth.speak(&message.text, current_volume);
-                    }
-
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    {
-                        let _ = current_volume;
-                        info!("TTS (not implemented): {}", message.text);
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        tracing::info!("TTS (not implemented): {}", message.text);
                     }
                 }
             }
@@ -208,6 +255,7 @@ impl TtsManager {
         // Check if this message type is enabled
         let enabled = self.enabled.lock();
         let should_speak = match message.message_type {
+            TtsMessageType::Preview => true,
             TtsMessageType::Danmu => enabled.danmu,
             TtsMessageType::Gift => enabled.gift,
             TtsMessageType::SuperChat => enabled.superchat,
@@ -215,9 +263,7 @@ impl TtsManager {
         drop(enabled);
 
         if should_speak {
-            if let Err(e) = self.command_tx.send(TtsCommand::Speak(message)) {
-                error!("Failed to send TTS command: {}", e);
-            }
+            self.inbox.send(TtsCommand::Speak(message));
         }
     }
 
@@ -230,22 +276,23 @@ impl TtsManager {
     pub fn set_volume(&self, volume: f32) {
         let volume = volume.clamp(0.0, 1.0);
         *self.volume.lock() = volume;
-        let _ = self.command_tx.send(TtsCommand::SetVolume(volume));
+    }
+
+    pub fn set_source(&self, provider: TtsProvider, profile: TtsProfile) {
+        self.inbox.send(TtsCommand::SetSource(provider, profile));
     }
 
     /// Stop current speech and clear the queue
     pub fn stop(&self) {
-        let _ = self.command_tx.send(TtsCommand::Stop);
+        self.inbox.send(TtsCommand::Stop);
     }
 
     /// Speak a test message
     pub fn test(&self) {
-        let _ = self
-            .command_tx
-            .send(TtsCommand::Speak(TtsMessage::new(
-                TtsMessageType::Danmu,
-                "这是一条测试语音".to_string(),
-            )));
+        self.inbox.send(TtsCommand::Speak(TtsMessage::new(
+            TtsMessageType::Preview,
+            "这是一条测试语音".to_string(),
+        )));
     }
 }
 
@@ -257,6 +304,37 @@ impl Default for TtsManager {
 
 impl Drop for TtsManager {
     fn drop(&mut self) {
-        let _ = self.command_tx.send(TtsCommand::Shutdown);
+        self.inbox.send(TtsCommand::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_danmu_survives_active_playback() {
+        let inbox = Inbox::default();
+        let take = || match inbox.next(true).unwrap() {
+            TtsCommand::Speak(message) => message.text,
+            _ => panic!("expected speech"),
+        };
+        let send =
+            |kind, text: &str| inbox.send(TtsCommand::Speak(TtsMessage::new(kind, text.into())));
+        send(TtsMessageType::Danmu, "already playing");
+        assert_eq!(take(), "already playing");
+        send(TtsMessageType::Gift, "gift 1");
+        for n in 0..1000 {
+            send(TtsMessageType::Danmu, &n.to_string());
+            assert!(inbox.next(false).is_none());
+        }
+        send(TtsMessageType::Preview, "preview");
+        send(TtsMessageType::Gift, "gift 2");
+        send(TtsMessageType::SuperChat, "SC");
+        send(TtsMessageType::Danmu, "latest");
+        for expected in ["SC", "gift 1", "gift 2", "preview", "latest"] {
+            assert_eq!(take(), expected);
+        }
+        assert!(inbox.next(true).is_none());
     }
 }
