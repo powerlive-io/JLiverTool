@@ -130,6 +130,8 @@ bash scripts/build-mobile-panel.sh
 
 网页使用单线程 GPUI，无需 HTTPS、云服务或安装手机应用。生成文件位于 `target/mobile-panel/`，下次编译桌面程序时嵌入，不提交到 Git。
 
+桌面构建会预先生成 WASM 的 gzip 版本。JS 和 WASM 使用按内容区分的缓存地址，同一浏览器再次扫码时可以复用；分享入口和直播数据不缓存。礼物与 SC 首次加载完整列表，之后按游标同步变化，断线过久时自动重新获取完整列表。
+
 ```bash
 cargo run --locked
 ```

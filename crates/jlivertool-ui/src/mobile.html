@@ -18,9 +18,10 @@ new MutationObserver(records => {
   }
 }).observe(document.body,{childList:true});
 try {
-  const panel = await import('./assets/panel.js');
+  const panel = await import('/assets/__BUNDLE__/panel.js');
   await panel.default();
   panel.start();
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
   let cursor = '';
   for (;;) {
     let data, next;
@@ -36,7 +37,7 @@ try {
     }
     if (data !== undefined) {
       const deadline = performance.now() + 20000;
-      while (!panel.update_panel(data)) {
+      while (!panel.update_panel(data, motion.matches)) {
         if (performance.now() > deadline) throw Error('无法初始化浏览器图形后端');
         await wait(100);
       }

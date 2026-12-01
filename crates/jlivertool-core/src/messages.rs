@@ -37,7 +37,7 @@ static DYNAMIC_EMOJI_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLo
 });
 
 /// Danmaku message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DanmuMessage {
     pub sender: Sender,
     pub content: String,
@@ -179,7 +179,7 @@ impl DanmuMessage {
 }
 
 /// Gift information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GiftInfo {
     pub id: u64,
     pub name: String,
@@ -192,7 +192,7 @@ pub struct GiftInfo {
 }
 
 /// Gift message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GiftMessage {
     pub id: String,
     pub room: u64,
@@ -523,7 +523,7 @@ mod gift_v2_tests {
 }
 
 /// Guard (舰长/提督/总督) message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GuardMessage {
     pub id: String,
     pub room: u64,
@@ -578,7 +578,7 @@ impl GuardMessage {
 }
 
 /// SuperChat message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperChatMessage {
     pub id: String,
     pub room: u64,
@@ -671,7 +671,7 @@ impl SuperChatMessage {
 }
 
 /// Interact (enter/follow) message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InteractMessage {
     pub sender: Sender,
     pub action: i32,
@@ -719,7 +719,7 @@ impl InteractMessage {
 }
 
 /// Entry effect message (guard/level entry)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryEffectMessage {
     pub sender: Sender,
     pub privilege_type: u8,

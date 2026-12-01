@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, Response, StatusCode},
+    http::{header, HeaderMap, Response, StatusCode},
     routing::get,
     Router,
 };
@@ -17,8 +17,14 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::oneshot;
+mod records;
+use records::Records;
 
 const MOBILE_SHARE_PORT: u16 = 8082;
+const ASSET_ID: &str = match option_env!("MOBILE_ASSET_ID") {
+    Some(id) => id,
+    None => "unavailable",
+};
 
 #[derive(Clone)]
 struct ViewerState {
@@ -26,8 +32,8 @@ struct ViewerState {
     feed: Arc<PanelSnapshot>,
     room_title: String,
     connected: bool,
-    gifts: (u64, Arc<Vec<DisplayMessage>>),
-    sc: (u64, Arc<Vec<DisplayMessage>>),
+    gifts: Records,
+    sc: Records,
 }
 
 type Latest = Arc<RwLock<ViewerState>>;
@@ -63,16 +69,21 @@ impl MobileShare {
             feed: Arc::new(initial),
             room_title: String::new(),
             connected: false,
-            gifts: (1, Default::default()),
-            sc: (1, Default::default()),
+            gifts: Default::default(),
+            sc: Default::default(),
         }));
         let routes = Router::new()
             .route(
                 &format!("{prefix}/"),
-                get(|| async { response("text/html; charset=utf-8", include_str!("mobile.html")) }),
+                get(|| async {
+                    response(
+                        "text/html; charset=utf-8",
+                        include_str!("mobile.html").replace("__BUNDLE__", ASSET_ID),
+                    )
+                }),
             )
             .route(&format!("{prefix}/state"), get(state))
-            .route(&format!("{prefix}/assets/{{*path}}"), get(asset))
+            .route(&format!("/assets/{ASSET_ID}/{{path}}"), get(asset))
             .with_state(latest.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -116,14 +127,18 @@ impl MobileShare {
 
     pub fn set_gifts(&self, records: Vec<DisplayMessage>) {
         let mut latest = self.latest.write();
-        latest.revision += 1;
-        latest.gifts = (latest.revision, Arc::new(records));
+        let rev = latest.revision + 1;
+        if latest.gifts.replace(records, rev) {
+            latest.revision = rev;
+        }
     }
 
     pub fn set_sc(&self, records: Vec<DisplayMessage>) {
         let mut latest = self.latest.write();
-        latest.revision += 1;
-        latest.sc = (latest.revision, Arc::new(records));
+        let rev = latest.revision + 1;
+        if latest.sc.replace(records, rev) {
+            latest.revision = rev;
+        }
     }
 }
 
@@ -167,29 +182,71 @@ fn response(kind: &'static str, body: impl Into<Body>) -> Response<Body> {
         .unwrap()
 }
 
-async fn asset(Path(path): Path<String>) -> Result<Response<Body>, StatusCode> {
-    if path == "OFL.txt" {
-        return Ok(response(
-            "text/plain; charset=utf-8",
-            include_str!("../fonts/OFL.txt"),
-        ));
-    }
+async fn asset(Path(path): Path<String>, headers: HeaderMap) -> Result<Response<Body>, StatusCode> {
     #[cfg(mobile_assets)]
     {
-        static ASSETS: include_dir::Dir =
-            include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../target/mobile-panel");
-        let kind = if path.ends_with(".js") {
-            "text/javascript"
-        } else if path.ends_with(".wasm") {
-            "application/wasm"
-        } else {
-            return Err(StatusCode::NOT_FOUND);
+        let mut res = match path.as_str() {
+            "panel.js" => response(
+                "text/javascript",
+                &include_bytes!("../../../target/mobile-panel/panel.js")[..],
+            ),
+            "panel_bg.wasm" => {
+                let mut res = if accepts_gzip(&headers) {
+                    let mut res = response(
+                        "application/wasm",
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/panel.wasm.gz"))[..],
+                    );
+                    res.headers_mut()
+                        .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+                    res
+                } else {
+                    response(
+                        "application/wasm",
+                        &include_bytes!("../../../target/mobile-panel/panel_bg.wasm")[..],
+                    )
+                };
+                res.headers_mut()
+                    .insert(header::VARY, "Accept-Encoding".parse().unwrap());
+                res
+            }
+            "OFL.txt" => response(
+                "text/plain; charset=utf-8",
+                include_str!("../fonts/OFL.txt"),
+            ),
+            _ => return Err(StatusCode::NOT_FOUND),
         };
-        if let Some(file) = ASSETS.get_file(path) {
-            return Ok(response(kind, file.contents()));
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable".parse().unwrap(),
+        );
+        Ok(res)
+    }
+    #[cfg(not(mobile_assets))]
+    {
+        let _ = (headers, path);
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut wildcard = false;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        for item in value.to_str().unwrap_or_default().split(',') {
+            let (coding, quality) = item.trim().split_once(';').unwrap_or((item.trim(), "q=1"));
+            let allowed = quality
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .is_some_and(|q| q > 0.0 && q <= 1.0);
+            if coding.trim().eq_ignore_ascii_case("gzip") {
+                return allowed;
+            }
+            if coding.trim() == "*" {
+                wildcard = allowed;
+            }
         }
     }
-    Err(StatusCode::NOT_FOUND)
+    wildcard
 }
 
 #[derive(serde::Deserialize)]
@@ -201,19 +258,22 @@ async fn state(
     State(latest): State<Latest>,
     Query(request): Query<Request>,
 ) -> Result<Response<Body>, StatusCode> {
-    let latest = latest.read().clone();
     let mut cursor = request.cursor.as_deref().unwrap_or_default().split(':');
     let previous = cursor
         .next()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    if previous == latest.revision {
-        return Ok(Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .unwrap());
-    }
+    let latest = {
+        let latest = latest.read();
+        if previous == latest.revision {
+            return Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap());
+        }
+        latest.clone()
+    };
     let next = latest.feed.cursor(latest.revision);
     let mut delta = (*latest.feed).clone();
     if let (Some(epoch), Some(last)) = (
@@ -228,8 +288,8 @@ async fn state(
             feed: delta,
             room_title: latest.room_title,
             connected: latest.connected,
-            gifts: (latest.gifts.0 > previous).then_some(latest.gifts.1),
-            sc: (latest.sc.0 > previous).then_some(latest.sc.1),
+            gifts: latest.gifts.since(previous),
+            sc: latest.sc.since(previous),
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
@@ -277,7 +337,9 @@ mod tests {
             .unwrap()
             .to_owned();
         let update = first.json::<ViewerUpdate>().await.unwrap();
-        assert!(update.gifts.unwrap().is_empty() && update.sc.unwrap().is_empty());
+        use crate::views::main_view::RecordUpdate;
+        assert!(matches!(update.gifts, Some(RecordUpdate::Reset(rows)) if rows.is_empty()));
+        assert!(matches!(update.sc, Some(RecordUpdate::Reset(rows)) if rows.is_empty()));
         assert!(!update.connected);
         share.set_room("新的房间标题", true);
         let gift = jlivertool_core::messages::GiftMessage::from_raw(
@@ -294,10 +356,8 @@ mod tests {
         let update = changed.json::<ViewerUpdate>().await.unwrap();
         assert_eq!(update.room_title, "新的房间标题");
         assert!(update.connected && update.sc.is_none());
-        assert!(matches!(
-            &update.gifts.unwrap()[..],
-            [DisplayMessage::Gift(_)]
-        ));
+        assert!(matches!(update.gifts, Some(RecordUpdate::Edits(edits)) if
+            edits.len() == 1 && matches!(edits[0].insert[0].as_ref(), DisplayMessage::Gift(_))));
         assert_eq!(
             serde_json::to_value(update.feed).unwrap()["rows"],
             json!([])
@@ -319,7 +379,9 @@ mod tests {
             .json::<ViewerUpdate>()
             .await
             .unwrap();
-        assert!(update.gifts.unwrap().is_empty());
+        assert!(
+            matches!(update.gifts, Some(RecordUpdate::Edits(edits)) if edits.len() == 1 && edits[0].remove == 1)
+        );
     }
 
     #[tokio::test]
@@ -371,13 +433,54 @@ mod tests {
         );
         #[cfg(mobile_assets)]
         {
-            let wasm = client
-                .get(base.join("assets/panel_bg.wasm").unwrap())
+            use std::io::Read;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .no_gzip()
+                .build()
+                .unwrap();
+            let page = client.get(base.clone()).send().await.unwrap();
+            assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+            let asset_path = format!("/assets/{ASSET_ID}/");
+            assert!(page
+                .text()
+                .await
+                .unwrap()
+                .contains(&format!("{asset_path}panel.js")));
+            let asset = base.join(&format!("{asset_path}panel_bg.wasm")).unwrap();
+            let raw = client
+                .get(asset.clone())
+                .header(header::ACCEPT_ENCODING, "gzip;q=0, *;q=1")
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
-            assert!(wasm.bytes().await.unwrap().starts_with(b"\0asm"));
+            assert!(raw.headers().get(header::CONTENT_ENCODING).is_none());
+            let raw = raw.bytes().await.unwrap();
+            assert!(raw.starts_with(b"\0asm"));
+            let gzip = client
+                .get(asset)
+                .header(header::ACCEPT_ENCODING, "br, gzip")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(gzip.headers()[header::CONTENT_TYPE], "application/wasm");
+            assert_eq!(gzip.headers()[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(gzip.headers()[header::VARY], "Accept-Encoding");
+            assert!(gzip.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("immutable"));
+            let gzip = gzip.bytes().await.unwrap();
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(gzip.as_ref())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded[..], raw[..]);
+            assert!(gzip.len() < raw.len());
+            assert_eq!(
+                get("").await.unwrap().headers()[header::CACHE_CONTROL],
+                "no-store"
+            );
         }
         drop(share);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {

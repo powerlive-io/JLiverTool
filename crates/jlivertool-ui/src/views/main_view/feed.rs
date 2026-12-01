@@ -55,26 +55,33 @@ impl DanmuFeed {
         self.options.gift_display || !matches!(message, DisplayMessage::Gift(_))
     }
 
+    /// Decide against the *old* viewport, before appending or evicting rows.
+    /// Only the tail anchor moves the list; these rows gradually gain height.
+    fn reveal_tail(&mut self, ids: impl DoubleEndedIterator<Item = usize>, cx: &App) {
+        let scroll = self.scroll.read(cx);
+        let top = scroll.logical_scroll_top();
+        if cx.reduce_motion()
+            || !scroll.is_following_tail()
+            || top.item_ix >= self.visible.len()
+            || (top.item_ix == 0 && top.offset_in_item <= px(0.))
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        self.sliding
+            .extend(ids.rev().take(MAX_SLIDING_MESSAGES).map(|id| (id, now)));
+        while self.sliding.len() > MAX_SLIDING_MESSAGES {
+            self.sliding.pop_first();
+        }
+    }
+
     pub(super) fn push(&mut self, message: DisplayMessage, cx: &mut Context<Self>) {
         let entry = (self.next_id, Arc::new(message));
         self.next_id += 1;
         let show = self.shows(&entry.1);
-        let scroll = self.scroll.read(cx);
-        let following = scroll.is_following_tail();
+        let following = self.scroll.read(cx).is_following_tail();
         if show {
-            let top = scroll.logical_scroll_top();
-            // Before the first layout (including restored history) the tail
-            // anchor is past the last item. A feed that still fits needn't move.
-            if following
-                && !cx.reduce_motion()
-                && top.item_ix < self.visible.len()
-                && (top.item_ix > 0 || top.offset_in_item > px(0.))
-            {
-                self.sliding.insert(entry.0, cx.background_executor().now());
-                if self.sliding.len() > MAX_SLIDING_MESSAGES {
-                    self.sliding.pop_first();
-                }
-            }
+            self.reveal_tail(std::iter::once(entry.0), cx);
             self.visible.push_back(entry.clone());
         }
         self.history.push_back(entry);
@@ -193,7 +200,12 @@ impl DanmuFeed {
     }
 
     #[cfg(any(test, target_family = "wasm"))]
-    pub(super) fn mirror(&mut self, snapshot: super::PanelSnapshot, cx: &mut Context<Self>) {
+    pub(super) fn mirror(
+        &mut self,
+        snapshot: super::PanelSnapshot,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
         let remeasure = self.options != snapshot.options;
         self.options = snapshot.options;
         self.opacity = snapshot.opacity;
@@ -201,8 +213,11 @@ impl DanmuFeed {
             let removed = self
                 .visible
                 .partition_point(|(id, _)| snapshot.first.is_none_or(|first| *id < first));
-            self.visible.drain(..removed);
             let added = snapshot.rows.len();
+            if active && added > 0 && removed < self.visible.len() {
+                self.reveal_tail(snapshot.rows.iter().map(|(id, _)| *id), cx);
+            }
+            self.visible.drain(..removed);
             self.visible.extend(snapshot.rows);
             self.scroll.update(cx, |s, cx| {
                 if removed > 0 {
@@ -234,7 +249,7 @@ impl DanmuFeed {
     #[cfg(any(test, target_family = "wasm"))]
     pub(super) fn mirror_records(
         &mut self,
-        records: Option<Arc<Vec<DisplayMessage>>>,
+        records: Option<super::RecordUpdate>,
         options: DanmuRowOptions,
         opacity: f32,
         cx: &mut Context<Self>,
@@ -248,28 +263,43 @@ impl DanmuFeed {
         self.options = options;
         self.opacity = opacity;
         if let Some(records) = records {
-            fn record_id(msg: &DisplayMessage) -> &str {
-                match msg {
-                    DisplayMessage::Gift(g) => &g.id,
-                    DisplayMessage::Guard(g) => &g.id,
-                    DisplayMessage::SuperChat(sc) => &sc.id,
-                    _ => unreachable!("record panels only contain gifts, guards, and SC"),
-                }
-            }
-            let old = self.visible.len();
-            let common = self
-                .visible
-                .iter()
-                .zip(records.iter())
-                .take_while(|((_, a), b)| record_id(a) == record_id(b))
-                .count();
-            self.visible = Arc::unwrap_or_clone(records)
-                .into_iter()
-                .enumerate()
-                .map(|(i, msg)| (i, Arc::new(msg)))
-                .collect();
             self.scroll.update(cx, |s, cx| {
-                s.splice(common..old, self.visible.len() - common, cx);
+                let mut new_row = |msg| {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    (id, msg)
+                };
+                match records {
+                    super::RecordUpdate::Reset(rows) => {
+                        self.visible = Arc::unwrap_or_clone(rows)
+                            .into_iter()
+                            .map(new_row)
+                            .collect();
+                        s.reset(self.visible.len(), cx);
+                    }
+                    super::RecordUpdate::Edits(edits) => {
+                        for edit in edits {
+                            let super::RecordEdit {
+                                trim,
+                                at,
+                                remove,
+                                insert,
+                            } = Arc::unwrap_or_clone(edit);
+                            if trim > 0 {
+                                self.visible.drain(..trim);
+                                s.splice(0..trim, 0, cx);
+                            }
+                            if remove != 0 || !insert.is_empty() {
+                                self.visible.drain(at..at + remove);
+                                let mut tail = self.visible.split_off(at);
+                                let count = insert.len();
+                                self.visible.extend(insert.into_iter().map(&mut new_row));
+                                self.visible.append(&mut tail);
+                                s.splice(at..at + remove, count, cx);
+                            }
+                        }
+                    }
+                }
                 if restyle {
                     s.remeasure(cx);
                 }
@@ -357,23 +387,67 @@ mod tests {
         };
         let gifts = cx.new(|cx| DanmuFeed::with_options(Default::default(), options, cx));
         let sc = cx.new(|cx| DanmuFeed::with_options(Default::default(), options, cx));
-        let record = |kind| super::super::MainView::debug_message(kind, "测试内容").unwrap();
+        use super::super::{RecordEdit, RecordUpdate};
+        let record =
+            |kind| Arc::new(super::super::MainView::debug_message(kind, "测试内容").unwrap());
         gifts.update(cx, |view, cx| {
             view.mirror_records(
-                Some(Arc::new(vec![record("gift"), record("guard")])),
+                Some(RecordUpdate::Reset(Arc::new(vec![
+                    record("gift"),
+                    record("guard"),
+                ]))),
                 options,
                 1.,
                 cx,
             )
         });
         sc.update(cx, |view, cx| {
-            view.mirror_records(Some(Arc::new(vec![record("sc")])), options, 1., cx)
+            view.mirror_records(
+                Some(RecordUpdate::Reset(Arc::new(vec![record("sc")]))),
+                options,
+                1.,
+                cx,
+            )
         });
         gifts.update(cx, |view, cx| {
             view.mirror_records(None, options, 0.5, cx);
             assert_eq!(view.visible_messages().count(), 2);
             assert!(view.options.gift_display);
-            view.mirror_records(Some(Default::default()), options, 0.5, cx);
+            let survivor = view.visible[1].0;
+            view.mirror_records(
+                Some(RecordUpdate::Edits(vec![
+                    Arc::new(RecordEdit {
+                        trim: 1,
+                        at: 1,
+                        remove: 0,
+                        insert: vec![record("gift")],
+                    }),
+                    Arc::new(RecordEdit {
+                        trim: 0,
+                        at: 1,
+                        remove: 1,
+                        insert: vec![record("guard")],
+                    }),
+                ])),
+                options,
+                0.5,
+                cx,
+            );
+            assert_eq!(view.visible[0].0, survivor);
+            assert!(view
+                .visible_messages()
+                .all(|msg| matches!(msg, DisplayMessage::Guard(_))));
+            view.mirror_records(
+                Some(RecordUpdate::Edits(vec![Arc::new(RecordEdit {
+                    trim: 2,
+                    at: 0,
+                    remove: 0,
+                    insert: vec![],
+                })])),
+                options,
+                0.5,
+                cx,
+            );
             assert_eq!(view.scroll.read(cx).item_count(), 0);
         });
         sc.read_with(cx, |view, _| {
@@ -398,7 +472,7 @@ mod tests {
                 }
                 snapshot
             });
-            phone.update(cx, |f, cx| f.mirror(snapshot, cx));
+            phone.update(cx, |f, cx| f.mirror(snapshot, true, cx));
         }
         let reset = desktop.update(cx, |f, cx| {
             let options = DanmuRowOptions {
@@ -414,7 +488,7 @@ mod tests {
         });
         phone.update(cx, |f, cx| {
             assert_eq!(f.visible.len(), 3);
-            f.mirror(reset, cx);
+            f.mirror(reset, true, cx);
             assert_eq!(
                 f.visible.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                 [0, 2]
@@ -426,7 +500,7 @@ mod tests {
             f.snapshot("light".into())
         });
         phone.update(cx, |f, cx| {
-            f.mirror(empty, cx);
+            f.mirror(empty, true, cx);
             assert!(f.visible.is_empty());
             assert_eq!(f.scroll.read(cx).item_count(), 0);
         });
@@ -533,6 +607,76 @@ mod tests {
         let narrow = v.debug_bounds("feed-emoji-0").unwrap();
         assert_eq!(wide.size, narrow.size);
         assert!(narrow.top() >= v.debug_bounds("user-0").unwrap().bottom());
+    }
+
+    #[gpui::test]
+    fn mirrored_tail_reveals_batched_live_rows_but_not_history(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let feed = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        let sync = |epoch, first, ids: std::ops::Range<usize>, active, cx: &mut TestAppContext| {
+            feed.update(cx, |f, cx| {
+                f.mirror(
+                    super::super::PanelSnapshot {
+                        epoch,
+                        first: Some(first),
+                        options: f.options,
+                        opacity: 1.,
+                        theme: "dark".into(),
+                        rows: ids.map(|id| (id, Arc::new(danmu("hello")))).collect(),
+                    },
+                    active,
+                    cx,
+                )
+            });
+        };
+        sync(0, 0, 0..40, true, cx);
+        let win = cx.open_window(size(px(320.), px(220.)), |w, cx| {
+            Root::new(feed.clone(), w, cx)
+        });
+        let mut v = VisualTestContext::from_window(win.into(), cx);
+        v.run_until_parked();
+        assert!(feed.read_with(cx, |f, _| f.sliding.is_empty()));
+        let top = |v: &mut VisualTestContext| v.debug_bounds("feed-message-39").unwrap().top();
+        let before = top(&mut v);
+        sync(0, 2, 40..42, true, cx); // Also evict two rows at the front.
+        v.run_until_parked();
+        assert_eq!(top(&mut v), before);
+        let frame = |v: &mut VisualTestContext, elapsed| {
+            v.dispatcher.advance_clock(elapsed);
+            v.update(|w, cx| w.simulate_next_frame(cx));
+            v.run_until_parked();
+        };
+        frame(&mut v, TAIL_SLIDE / 3);
+        let midway = top(&mut v);
+        frame(&mut v, TAIL_SLIDE);
+        assert!(before > midway && midway > top(&mut v));
+
+        sync(0, 2, 42..60, true, cx);
+        assert_eq!(
+            feed.read_with(cx, |f, _| f.sliding.keys().copied().collect::<Vec<_>>()),
+            (52..60).collect::<Vec<_>>()
+        );
+        sync(1, 2, 2..60, true, cx); // A refilter/reset isn't a live arrival.
+        v.run_until_parked();
+        sync(1, 2, 60..61, false, cx);
+        assert!(feed.read_with(cx, |f, _| f.sliding.is_empty()));
+        cx.update(|cx| cx.set_reduce_motion(true));
+        sync(1, 2, 61..62, true, cx);
+        assert!(feed.read_with(cx, |f, _| f.sliding.is_empty()));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        v.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(110.))),
+            ..Default::default()
+        });
+        v.run_until_parked();
+        let anchor = feed.read_with(cx, |f, cx| f.scroll.read(cx).logical_scroll_top());
+        sync(1, 2, 62..64, true, cx);
+        v.run_until_parked();
+        feed.read_with(cx, |f, cx| {
+            assert!(f.sliding.is_empty());
+            assert_eq!(f.scroll.read(cx).logical_scroll_top(), anchor);
+        });
     }
 
     #[gpui::test]

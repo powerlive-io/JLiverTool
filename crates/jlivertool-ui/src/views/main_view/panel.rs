@@ -1,8 +1,23 @@
 use super::{DanmuRowOptions, DisplayMessage};
 use std::sync::Arc;
 
-/// Record lists are complete replacements when present, and unchanged when
-/// omitted. The live feed keeps its existing append/eviction cursor.
+/// One ordered edit: evict a prefix, then splice the remaining list at `at`.
+/// In particular, appending to a full 500-row window sends just one new row.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordEdit {
+    pub trim: usize,
+    pub at: usize,
+    pub remove: usize,
+    pub insert: Vec<Arc<DisplayMessage>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecordUpdate {
+    Reset(Arc<Vec<Arc<DisplayMessage>>>),
+    Edits(Vec<Arc<RecordEdit>>),
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ViewerUpdate {
     #[serde(flatten)]
@@ -10,9 +25,9 @@ pub(crate) struct ViewerUpdate {
     pub room_title: String,
     pub connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gifts: Option<Arc<Vec<DisplayMessage>>>,
+    pub gifts: Option<RecordUpdate>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sc: Option<Arc<Vec<DisplayMessage>>>,
+    pub sc: Option<RecordUpdate>,
 }
 
 pub(super) fn room_status_row(title: &str, connected: bool) -> gpui::Div {

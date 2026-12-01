@@ -11,7 +11,7 @@ pub(super) use superchat_card::superchat_card;
 pub(super) use gift_card::GiftRecord;
 pub use content_rendering::{render_content_with_links, DisplayMessage};
 pub(crate) use feed::DanmuFeed;
-pub(crate) use panel::{PanelSnapshot, ViewerUpdate};
+pub(crate) use panel::{PanelSnapshot, RecordEdit, RecordUpdate, ViewerUpdate};
 use content_rendering::DanmuRowOptions;
 use danmu_list_item::DanmuListItemView;
 #[cfg(target_family = "wasm")]

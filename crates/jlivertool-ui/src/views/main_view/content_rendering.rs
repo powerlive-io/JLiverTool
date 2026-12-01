@@ -113,7 +113,7 @@ pub(super) fn linked_text(
 }
 
 /// Unified display message type for the danmu list
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DisplayMessage {
     Danmu(DanmuMessage),
     Interact(InteractMessage),

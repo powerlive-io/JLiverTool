@@ -33,7 +33,7 @@ impl PhonePanel {
                 f.mirror_records(records, snapshot.options, snapshot.opacity, cx)
             });
         }
-        self.panels[0].update(cx, |f, cx| f.mirror(snapshot, cx));
+        self.panels[0].update(cx, |f, cx| f.mirror(snapshot, self.selected == 0, cx));
         cx.notify();
     }
 }
@@ -118,12 +118,13 @@ pub fn start() {
 }
 
 #[wasm_bindgen]
-pub fn update_panel(json: &str) -> Result<bool, JsValue> {
+pub fn update_panel(json: &str, reduce_motion: bool) -> Result<bool, JsValue> {
     let Some(app) = READY.with(|app| app.borrow().clone()) else {
         return Ok(false);
     };
     let update: ViewerUpdate = serde_json::from_str(json).map_err(|e| e.to_string())?;
     app.update(|cx| {
+        cx.set_reduce_motion(reduce_motion);
         PANEL.with_borrow_mut(|panel| {
             if let Some(panel) = panel {
                 panel.update(cx, |v, cx| v.apply(update, cx));

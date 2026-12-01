@@ -158,7 +158,7 @@ pub struct MergeUserInfo {
 }
 
 /// User/Sender information
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sender {
     pub uid: u64,
     pub uname: String,
@@ -168,7 +168,7 @@ pub struct Sender {
 }
 
 /// Fan medal information
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MedalInfo {
     pub anchor_roomid: u64,
     pub anchor_uname: String,
@@ -200,7 +200,7 @@ impl MedalInfo {
 }
 
 /// Emoji content in danmaku
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmojiContent {
     pub bulge_display: i32,
     pub emoticon_unique: String,
