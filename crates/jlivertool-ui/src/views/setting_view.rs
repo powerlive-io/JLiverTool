@@ -1,15 +1,17 @@
 //! Settings view
 
+mod theme_picker;
 mod tts_source;
 use crate::components::{draggable_area, render_window_controls, QrCodeView};
 use crate::theme::Colors;
+use gpui::assets::IconName;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui::component::{
     h_flex,
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
-    v_flex,
+    v_flex, Icon,
 };
 use jlivertool_core::bilibili::api::{QrCodeStatus, UserInfoData};
 use parking_lot::RwLock;
@@ -166,6 +168,18 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
+    fn icon(self) -> IconName {
+        match self {
+            Self::Basic => IconName::Settings,
+            Self::Window => IconName::PanelTop,
+            Self::Appearance => IconName::Palette,
+            Self::Tts => IconName::AudioLines,
+            Self::Plugin => IconName::Blocks,
+            Self::Advanced => IconName::SlidersHorizontal,
+            Self::About => IconName::Info,
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Basic => "基础设置",
@@ -794,19 +808,25 @@ impl SettingView {
         self.settings.read().clone()
     }
 
-    fn render_section_title(&self, title: &str) -> impl IntoElement {
-        div()
-            .w_full()
-            .pb_3()
-            .mb_4()
-            .border_b_1()
-            .border_color(Colors::bg_hover())
+    fn render_section_title(&self, icon: IconName, title: &'static str) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .mb_2()
+            .child(
+                h_flex()
+                    .size(px(26.0))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(Colors::accent().opacity(0.14))
+                    .child(Icon::new(icon).size(px(16.0)).text_color(Colors::accent())),
+            )
             .child(
                 div()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Colors::text_primary())
-                    .child(title.to_string()),
+                    .child(title),
             )
     }
 
@@ -817,12 +837,13 @@ impl SettingView {
             .rounded(px(8.0))
             .bg(Colors::bg_secondary())
             .border_1()
-            .border_color(Colors::bg_hover())
+            .border_color(Colors::border().opacity(0.35))
             .child(content)
     }
 
     fn render_setting_row(
         &self,
+        icon: IconName,
         label: &str,
         description: &str,
         control: impl IntoElement,
@@ -830,11 +851,13 @@ impl SettingView {
         h_flex()
             .w_full()
             .py_2()
+            .gap_3()
             .items_center()
-            .justify_between()
+            .child(Icon::new(icon).size(px(16.0)).text_color(Colors::text_secondary()))
             .child(
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .gap_1()
                     .child(
                         div()
@@ -846,7 +869,7 @@ impl SettingView {
                         this.child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(Colors::text_muted())
+                                .text_color(Colors::text_secondary())
                                 .child(description.to_string()),
                         )
                     }),
@@ -861,7 +884,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("账号设置"))
+                .child(self.render_section_title(IconName::CircleUser, "账号设置"))
                 .child(if account.logged_in {
                 // Logged in state
                 let user_info = account.user_info.clone();
@@ -1151,7 +1174,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("直播间设置"))
+                .child(self.render_section_title(IconName::RadioTower, "直播间设置"))
             .child(
                 v_flex()
                     .w_full()
@@ -1284,7 +1307,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("直播控制"))
+                .child(self.render_section_title(IconName::SquarePlay, "直播控制"))
                 .child(
                     v_flex()
                         .w_full()
@@ -1705,12 +1728,13 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("弹幕聚合"))
+                .child(self.render_section_title(IconName::MessagesSquare, "弹幕聚合"))
                 .child(
                     v_flex()
                         .w_full()
                         .gap_3()
                         .child(self.render_setting_row(
+                            IconName::Layers,
                             "启用弹幕聚合",
                             "聚合多个直播间的弹幕到主窗口",
                             Switch::new("merge_enabled").checked(merge_enabled).on_click({
@@ -1859,8 +1883,9 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("弹幕窗口设置"))
+                        .child(self.render_section_title(IconName::PanelTop, "弹幕窗口设置"))
                         .child(self.render_setting_row(
+                            IconName::Minimize2,
                             "精简模式",
                             "简化弹幕窗口显示",
                             Switch::new("lite_mode").checked(lite_mode).on_click({
@@ -1875,6 +1900,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::Medal,
                             "勋章显示",
                             "显示用户的粉丝勋章",
                             Switch::new("medal_display").checked(medal_display).on_click({
@@ -1889,6 +1915,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::UserRoundPlus,
                             "交互信息",
                             "显示普通用户进入和关注通知",
                             Switch::new("interact_display").checked(interact_display).on_click({
@@ -1903,6 +1930,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::Gift,
                             "礼物显示",
                             "关闭后弹幕窗口不再显示礼物",
                             div().debug_selector(|| "gift-display-switch".into()).child(
@@ -1922,8 +1950,9 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("入场特效"))
+                        .child(self.render_section_title(IconName::Sparkles, "入场特效"))
                         .child(self.render_setting_row(
+                            IconName::Ship,
                             "舰长特效",
                             "显示大航海入场特效",
                             Switch::new("guard_effect").checked(guard_effect).on_click({
@@ -1938,6 +1967,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::Star,
                             "荣耀等级特效",
                             "显示荣耀等级入场特效",
                             Switch::new("level_effect").checked(level_effect).on_click({
@@ -2044,7 +2074,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("弹幕设置"))
+                .child(self.render_section_title(IconName::Type, "弹幕设置"))
                 .child(
                     v_flex()
                         .w_full()
@@ -2093,21 +2123,7 @@ impl SettingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let settings = self.settings.clone();
-        let current_theme = settings.read().theme.clone();
-        let current_opacity = settings.read().opacity;
-        let entity = cx.entity().clone();
-        let on_theme_change = self.on_theme_change.clone();
-
-        let themes = vec![
-            ("light", "浅色"),
-            ("dark", "深色"),
-            ("dracula", "Dracula"),
-            ("catppuccin", "Catppuccin"),
-            ("blueberry", "蓝莓"),
-            ("ayu-light", "Ayu 浅色"),
-            ("ayu-dark", "Ayu 深色"),
-        ];
+        let current_opacity = self.settings.read().opacity;
 
         // Create opacity slider state
         struct OpacitySliderWrapper {
@@ -2177,7 +2193,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("窗口设置"))
+                .child(self.render_section_title(IconName::Palette, "窗口设置"))
                 // Theme selection
                 .child(
                     v_flex()
@@ -2190,54 +2206,7 @@ impl SettingView {
                                 .text_color(Colors::text_primary())
                                 .child("主题"),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(Colors::text_muted())
-                                .child("选择窗口主题颜色"),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .flex_wrap()
-                                .children(themes.into_iter().map(|(id, name)| {
-                                    let is_selected = id == current_theme;
-                                    let settings = settings.clone();
-                                    let entity = entity.clone();
-                                    let theme_id = id.to_string();
-                                    let on_theme_change = on_theme_change.clone();
-
-                                    div()
-                                        .id(SharedString::from(format!("theme-{}", id)))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .when(is_selected, |this| {
-                                            this.border_color(Colors::accent())
-                                                .bg(Colors::accent().opacity(0.1))
-                                        })
-                                        .when(!is_selected, |this| {
-                                            this.border_color(Colors::bg_hover())
-                                                .hover(|s| s.bg(Colors::bg_hover()))
-                                        })
-                                        .text_size(px(12.0))
-                                        .text_color(Colors::text_primary())
-                                        .child(name)
-                                        .on_click(move |_event, _window, cx| {
-                                            settings.write().theme = theme_id.clone();
-                                            // Apply theme immediately
-                                            crate::theme::set_theme(&theme_id);
-                                            crate::theme::update_gpui_component_theme(cx);
-                                            if let Some(ref callback) = on_theme_change {
-                                                callback(theme_id.clone(), _window, cx);
-                                            }
-                                            entity.update(cx, |_, cx| cx.notify());
-                                        })
-                                })),
-                        ),
+                        .child(self.render_theme_picker(cx)),
                 )
                 // Opacity slider
                 .child(
@@ -2368,7 +2337,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("TTS 配置"))
+                        .child(self.render_section_title(IconName::Volume2, "TTS 配置"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -2442,8 +2411,9 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("语音合成"))
+                        .child(self.render_section_title(IconName::Speech, "语音合成"))
                         .child(self.render_setting_row(
+                            IconName::MessageSquare,
                             "弹幕语音",
                             "朗读弹幕内容",
                             Switch::new("tts_enabled").checked(tts_enabled).on_click({
@@ -2458,6 +2428,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::Gift,
                             "礼物语音",
                             "朗读礼物通知",
                             Switch::new("gift_tts").checked(gift_tts).on_click({
@@ -2472,6 +2443,7 @@ impl SettingView {
                             }),
                         ))
                         .child(self.render_setting_row(
+                            IconName::MessageSquareQuote,
                             "醒目留言语音",
                             "朗读醒目留言内容",
                             Switch::new("sc_tts").checked(sc_tts).on_click({
@@ -2519,7 +2491,7 @@ impl SettingView {
         self.render_section_card(
             v_flex()
                 .w_full()
-                .child(self.render_section_title("从 GitHub 导入插件"))
+                .child(self.render_section_title(IconName::Download, "从 GitHub 导入插件"))
                 .child(
                     v_flex()
                         .w_full()
@@ -2619,7 +2591,7 @@ impl SettingView {
                                 .w_full()
                                 .justify_between()
                                 .items_center()
-                                .child(self.render_section_title("已安装插件"))
+                                .child(self.render_section_title(IconName::Package, "已安装插件"))
                                 .child(
                                     div()
                                         .id("refresh-plugins-btn")
@@ -2790,7 +2762,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("插件说明"))
+                        .child(self.render_section_title(IconName::BookOpen, "插件说明"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -2884,7 +2856,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("服务端口"))
+                        .child(self.render_section_title(IconName::Cable, "服务端口"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3021,7 +2993,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("弹幕数量限制"))
+                        .child(self.render_section_title(IconName::ListFilter, "弹幕数量限制"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3093,7 +3065,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("日志设置"))
+                        .child(self.render_section_title(IconName::FileText, "日志设置"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3154,7 +3126,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("数据管理"))
+                        .child(self.render_section_title(IconName::Database, "数据管理"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3335,7 +3307,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("关于"))
+                        .child(self.render_section_title(IconName::Info, "关于"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3348,17 +3320,10 @@ impl SettingView {
                                         .gap_4()
                                         .items_center()
                                         .child(
-                                            div()
+                                            img(crate::assets::APP_LOGO)
                                                 .size(px(64.0))
-                                                .rounded(px(12.0))
-                                                .bg(Colors::accent())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(28.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(Colors::text_primary())
-                                                .child("J"),
+                                                .flex_shrink_0()
+                                                .object_fit(ObjectFit::Contain),
                                         )
                                         .child(
                                             v_flex()
@@ -3426,7 +3391,7 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("链接"))
+                        .child(self.render_section_title(IconName::Link, "链接"))
                         .child(
                             v_flex()
                                 .w_full()
@@ -3510,13 +3475,14 @@ impl SettingView {
                 self.render_section_card(
                     v_flex()
                         .w_full()
-                        .child(self.render_section_title("更新"))
+                        .child(self.render_section_title(IconName::RefreshCw, "更新"))
                         .child(
                             v_flex()
                                 .w_full()
                                 .py_2()
                                 .gap_3()
                                 .child(self.render_setting_row(
+                                    IconName::Bell,
                                     "自动检查更新",
                                     "启动时检查新版本",
                                     Switch::new("auto_update")
@@ -3671,23 +3637,31 @@ impl Render for SettingView {
                             .children(
                                 SettingsTab::all().into_iter().enumerate().map(|(idx, tab)| {
                                     let is_active = idx == active_tab;
-                                    div()
+                                    let icon_color = if is_active {
+                                        Colors::accent()
+                                    } else {
+                                        Colors::text_secondary()
+                                    };
+                                    h_flex()
                                         .id(SharedString::from(format!("tab-{}", idx)))
                                         .debug_selector(move || tab.name().into())
                                         .w_full()
+                                        .gap_2()
                                         .px_3()
                                         .py_2()
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .when(is_active, |this| {
-                                            this.bg(Colors::accent())
-                                                .text_color(Colors::button_text())
+                                            this.bg(Colors::accent().opacity(0.18))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Colors::text_primary())
                                         })
                                         .when(!is_active, |this| {
                                             this.text_color(Colors::text_secondary())
                                                 .hover(|s| s.bg(Colors::bg_hover()))
                                         })
                                         .text_size(px(13.0))
+                                        .child(Icon::new(tab.icon()).size(px(16.0)).text_color(icon_color))
                                         .child(tab.name())
                                         .on_click(cx.listener(move |this, _event, _window, cx| {
                                             this.active_tab = idx;

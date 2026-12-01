@@ -5,9 +5,19 @@ use std::borrow::Cow;
 
 pub struct UiAssets;
 
-gpui::assets::icon_assets!(MainMenuIcons, [Users, ChartColumn, Smartphone, Settings, LogOut]);
+pub(crate) const APP_LOGO: &str = "icons/icon.png";
+
+gpui::assets::icon_assets!(AppIcons, [
+    Users, ChartColumn, Smartphone, Settings, LogOut,
+    PanelTop, Palette, AudioLines, Blocks, SlidersHorizontal, Info,
+    RadioTower, SquarePlay, MessagesSquare, Sparkles, Type, Volume2,
+    Speech, Download, Package, BookOpen, Cable, ListFilter, FileText,
+    Database, Link, RefreshCw, Layers, Minimize2, Medal, UserRoundPlus,
+    Gift, Ship, Star, MessageSquare, MessageSquareQuote, Bell,
+]);
 
 const ICONS: &[(&str, &[u8])] = &[
+    (APP_LOGO, include_bytes!("../../../icons/icon.png")),
     ("icons/speaker.svg", include_bytes!("../assets/icons/speaker.svg")),
     ("icons/aliyun.svg", include_bytes!("../assets/icons/aliyun.svg")),
     ("icons/volcengine.svg", include_bytes!("../assets/icons/volcengine.svg")),
@@ -60,7 +70,7 @@ const ICONS: &[(&str, &[u8])] = &[
 
 impl AssetSource for UiAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        if let Some(icon) = MainMenuIcons.load(path)? {
+        if let Some(icon) = AppIcons.load(path)? {
             return Ok(Some(icon));
         }
         Ok(ICONS
@@ -70,7 +80,7 @@ impl AssetSource for UiAssets {
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        let mut icons = MainMenuIcons.list(path)?;
+        let mut icons = AppIcons.list(path)?;
         icons.extend(
             ICONS
                 .iter()

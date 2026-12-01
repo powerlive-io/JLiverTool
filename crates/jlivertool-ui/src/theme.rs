@@ -12,19 +12,41 @@ fn current_theme() -> &'static RwLock<ThemeColors> {
     CURRENT_THEME.get_or_init(|| RwLock::new(ThemeColors::dark()))
 }
 
-/// Set the current theme by name
+pub(crate) struct ThemePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub colors: fn() -> ThemeColors,
+}
+
+impl ThemePreset {
+    const fn new(id: &'static str, label: &'static str, colors: fn() -> ThemeColors) -> Self {
+        Self { id, label, colors }
+    }
+}
+
+const DARK: ThemePreset = ThemePreset::new("dark", "深色", ThemeColors::dark);
+pub(crate) const THEMES: &[ThemePreset] = &[
+    ThemePreset::new("light", "浅色", ThemeColors::light),
+    DARK,
+    ThemePreset::new("dracula", "Dracula", ThemeColors::dracula),
+    ThemePreset::new("catppuccin", "Catppuccin", ThemeColors::catppuccin),
+    ThemePreset::new("blueberry", "蓝莓", ThemeColors::blueberry),
+    ThemePreset::new("ayu-light", "Ayu 浅色", ThemeColors::ayu_light),
+    ThemePreset::new("ayu-dark", "Ayu 深色", ThemeColors::ayu_dark),
+    ThemePreset::new("sea-salt", "海盐", ThemeColors::sea_salt),
+    ThemePreset::new("sakura", "樱雾", ThemeColors::sakura),
+    ThemePreset::new("night-pine", "松夜", ThemeColors::night_pine),
+];
+
+pub(crate) fn theme_preset(id: &str) -> &'static ThemePreset {
+    THEMES
+        .iter()
+        .find(|preset| preset.id == id)
+        .unwrap_or(&DARK)
+}
+
 pub fn set_theme(name: &str) {
-    let theme = match name {
-        "light" => ThemeColors::light(),
-        "dark" => ThemeColors::dark(),
-        "dracula" => ThemeColors::dracula(),
-        "catppuccin" => ThemeColors::catppuccin(),
-        "blueberry" => ThemeColors::blueberry(),
-        "ayu-light" => ThemeColors::ayu_light(),
-        "ayu-dark" => ThemeColors::ayu_dark(),
-        _ => ThemeColors::dark(),
-    };
-    *current_theme().write() = theme;
+    *current_theme().write() = (theme_preset(name).colors)();
 }
 
 /// Update gpui_component theme colors based on current theme
@@ -289,10 +311,61 @@ impl ThemeColors {
             button_text: rgb_to_hsla(255, 255, 255),      // white text on orange buttons
         }
     }
+
+    fn sea_salt() -> Self {
+        Self {
+            titlebar_bg: rgb(0xc8e8e5).into(),
+            titlebar_text: rgb(0x244c52).into(),
+            statusbar_bg: rgb(0xe1f1ee).into(),
+            statusbar_text: rgb(0x34585c).into(),
+            main_bg: (240, 249, 247),
+            gift_bg: (250, 253, 252),
+            live_color: rgb(0xbb475e).into(),
+            border: rgb(0xb3ceca).into(),
+            uname_color: rgb(0x116d74).into(),
+            font_color: rgb(0x243f43).into(),
+            danmu_special_bg: (219, 239, 235),
+            button_text: white(),
+        }
+    }
+
+    fn sakura() -> Self {
+        Self {
+            titlebar_bg: rgb(0xf0ced9).into(),
+            titlebar_text: rgb(0x592d41).into(),
+            statusbar_bg: rgb(0xf7e4eb).into(),
+            statusbar_text: rgb(0x644254).into(),
+            main_bg: (252, 244, 247),
+            gift_bg: (255, 250, 252),
+            live_color: rgb(0xb43151).into(),
+            border: rgb(0xdbc0cb).into(),
+            uname_color: rgb(0x9b3d68).into(),
+            font_color: rgb(0x4f3443).into(),
+            danmu_special_bg: (246, 225, 234),
+            button_text: white(),
+        }
+    }
+
+    fn night_pine() -> Self {
+        Self {
+            titlebar_bg: rgb(0x162822).into(),
+            titlebar_text: rgb(0xe0ece0).into(),
+            statusbar_bg: rgb(0x1d312a).into(),
+            statusbar_text: rgb(0xc5dbcc).into(),
+            main_bg: (27, 46, 39),
+            gift_bg: (36, 58, 49),
+            live_color: rgb(0xf4ac80).into(),
+            border: rgb(0x476455).into(),
+            uname_color: rgb(0xa4d6a3).into(),
+            font_color: rgb(0xdeebdb).into(),
+            danmu_special_bg: (45, 73, 60),
+            button_text: rgb(0x15281e).into(),
+        }
+    }
 }
 
 /// Convert RGB values to Hsla
-fn rgb_to_hsla(r: u8, g: u8, b: u8) -> Hsla {
+pub(crate) fn rgb_to_hsla(r: u8, g: u8, b: u8) -> Hsla {
     let r = r as f32 / 255.0;
     let g = g as f32 / 255.0;
     let b = b as f32 / 255.0;
