@@ -37,6 +37,8 @@ pub fn update_gpui_component_theme(cx: &mut App) {
         gpui_theme.colors.background = gpui::transparent_black();
 
         gpui_theme.colors.foreground = theme_colors.font_color;
+        gpui_theme.colors.tab_foreground = theme_colors.font_color.opacity(0.85);
+        gpui_theme.colors.tab_active_foreground = theme_colors.font_color;
         gpui_theme.colors.border = theme_colors.border;
         gpui_theme.colors.primary = theme_colors.uname_color;
         gpui_theme.colors.primary_foreground = theme_colors.button_text;

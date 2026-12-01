@@ -8,10 +8,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  mobile-panel:
+    uses: ./.github/workflows/mobile-panel.yml
   build-macos:
+    needs: mobile-panel
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-panel
+          path: target/mobile-panel
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.99.0
@@ -99,9 +106,14 @@ jobs:
             target/release/*.dmg
 
   build-windows:
+    needs: mobile-panel
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-panel
+          path: target/mobile-panel
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.99.0
@@ -126,9 +138,14 @@ jobs:
             target/release/*.exe
 
   build-linux:
+    needs: mobile-panel
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-panel
+          path: target/mobile-panel
 
       - name: Install system dependencies
         run: sudo bash linux/install-build-deps.sh

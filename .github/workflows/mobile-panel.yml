@@ -1,0 +1,23 @@
+name: Build mobile panel
+on: workflow_call
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-31
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the matching WebAssembly bindings generator
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+          cargo +nightly-2026-10-31 install wasm-bindgen-cli --version "=$version" --locked
+      - run: bash scripts/build-mobile-panel.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-panel
+          path: target/mobile-panel/
+          if-no-files-found: error

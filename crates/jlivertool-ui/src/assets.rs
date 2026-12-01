@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 pub struct UiAssets;
 
-gpui::assets::icon_assets!(MainMenuIcons, [Users, ChartColumn, Settings, LogOut]);
+gpui::assets::icon_assets!(MainMenuIcons, [Users, ChartColumn, Smartphone, Settings, LogOut]);
 
 const ICONS: &[(&str, &[u8])] = &[
     (

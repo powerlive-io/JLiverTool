@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>手机上查看 · JLiverTool</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#181818;color:white;font:16px system-ui}
+body>canvas{position:fixed;inset:0;display:block;width:100%;height:100%}
+#status{position:fixed;z-index:1;top:8px;left:8px;right:8px;text-align:center;background:#262626;padding:8px;pointer-events:none}
+</style><body><div id="status" role="status">正在载入弹幕面板…</div>
+<script type="module">
+const status = document.querySelector('#status');
+const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+// The GPUI input proxy is not an editor on this read-only screen.
+new MutationObserver(records => {
+  for (const r of records) for (const n of r.addedNodes) if(n.tagName === 'INPUT'){
+    n.readOnly = true; n.inputMode = 'none';
+  }
+}).observe(document.body,{childList:true});
+try {
+  const panel = await import('/assets/__BUNDLE__/panel.js');
+  await panel.default();
+  panel.start();
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  let cursor = '';
+  for (;;) {
+    let data, next;
+    try {
+      const res = await fetch(`state?cursor=${encodeURIComponent(cursor)}`,{cache:'no-store'});
+      if(!res.ok) throw Error(res.status);
+      if(res.status !== 204) data = await res.text();
+      next = res.headers.get('x-panel-cursor');
+    } catch {
+      status.hidden = false; status.textContent = '连接已中断，正在重连。若分享已停止，请重新扫码。';
+      await wait(2000);
+      continue;
+    }
+    if (data !== undefined) {
+      const deadline = performance.now() + 20000;
+      while (!panel.update_panel(data, motion.matches)) {
+        if (performance.now() > deadline) throw Error('无法初始化浏览器图形后端');
+        await wait(100);
+      }
+      cursor = next || '';
+    }
+    status.hidden = true;
+    await wait(document.hidden ? 2000 : 350);
+  }
+} catch(e) {
+  status.hidden = false;
+  status.textContent = `弹幕面板加载失败：${e.message}。请使用支持 WebGL 2 的浏览器。`;
+}
+</script></body></html>
