@@ -75,14 +75,49 @@ pub struct WindowConfig {
 }
 
 /// TTS provider type
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TtsProvider {
+    // Both legacy placeholder selections used the native synthesizer.
     #[default]
-    None,
+    #[serde(alias = "none", alias = "custom")]
     System,
     Aliyun,
-    Custom,
+    OpenRouter,
+    Volcengine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechModel {
+    pub id: String,
+    pub voice: Option<String>,
+    pub format: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsProfile {
+    pub api_key: String,
+    pub model: Option<SpeechModel>,
+}
+
+impl std::fmt::Debug for TtsProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TtsProfile")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TtsProvider {
+    pub fn profile_key(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Aliyun => Some("tts_aliyun"),
+            Self::OpenRouter => Some("tts_openrouter"),
+            Self::Volcengine => Some("tts_volcengine"),
+        }
+    }
 }
 
 /// Application configuration
@@ -157,6 +192,13 @@ pub struct Config {
 
     #[serde(default)]
     pub tts_provider: TtsProvider,
+
+    #[serde(default)]
+    pub tts_aliyun: TtsProfile,
+    #[serde(default)]
+    pub tts_openrouter: TtsProfile,
+    #[serde(default)]
+    pub tts_volcengine: TtsProfile,
 
     #[serde(default)]
     pub tts_aliyun_app_key: String,
@@ -269,7 +311,10 @@ impl Default for Config {
             dashboard_layout: None,
             log_level: default_log_level(),
             max_danmu_count: default_max_danmu_count(),
-            tts_provider: TtsProvider::None,
+            tts_provider: TtsProvider::System,
+            tts_aliyun: TtsProfile::default(),
+            tts_openrouter: TtsProfile::default(),
+            tts_volcengine: TtsProfile::default(),
             tts_aliyun_app_key: String::new(),
             tts_aliyun_access_key_id: String::new(),
             tts_aliyun_access_key_secret: String::new(),
@@ -445,9 +490,15 @@ impl ConfigStore {
 
     /// Save config to file
     pub fn save(&self) -> Result<()> {
+        use std::io::Write;
+
         let config = self.inner.config.read();
         let content = serde_json::to_string_pretty(&*config)?;
-        std::fs::write(&self.inner.config_path, content)?;
+        // The config contains provider keys. Replace it with a private file
+        // (0600 on Unix), including when upgrading an existing installation.
+        let mut file = tempfile::NamedTempFile::new_in(self.data_dir())?;
+        file.write_all(content.as_bytes())?;
+        file.persist(&self.inner.config_path)?;
         debug!("Config saved to {:?}", self.inner.config_path);
         Ok(())
     }
@@ -609,6 +660,45 @@ impl Default for ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_tts_selections_keep_native_speech_and_unrelated_settings() {
+        for old in ["none", "custom", "system"] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "tts_provider": old, "tts_enabled": true, "tts_volume": 0.4
+            })).unwrap();
+            assert_eq!(config.tts_provider, TtsProvider::System);
+            assert!(config.tts_enabled);
+            assert_eq!(config.tts_volume, 0.4);
+        }
+    }
+
+    #[test]
+    fn tts_profile_roundtrips_privately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILENAME);
+        std::fs::write(&path, "{}").unwrap();
+        let store = ConfigStore::with_path(path.clone()).unwrap();
+        let profile = TtsProfile {
+            api_key: "fixture".into(),
+            model: Some(SpeechModel {
+                id: "example/speech".into(), format: "mp3".into(), voice: None,
+            }),
+        };
+        store.set("tts_openrouter", &profile).unwrap();
+        store.set("tts_provider", TtsProvider::OpenRouter).unwrap();
+        let saved = ConfigStore::with_path(path.clone()).unwrap().get_config();
+        assert_eq!(saved.tts_provider, TtsProvider::OpenRouter);
+        assert_eq!(saved.tts_openrouter.api_key, profile.api_key);
+        assert_eq!(saved.tts_openrouter.model, profile.model);
+        assert!(saved.tts_aliyun.api_key.is_empty());
+        assert!(!format!("{:?}", saved.tts_openrouter).contains("fixture"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
 
     #[test]
     fn gift_display_defaults_on_and_remembers_an_explicit_opt_out() {

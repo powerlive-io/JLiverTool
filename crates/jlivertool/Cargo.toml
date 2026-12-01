@@ -62,8 +62,8 @@ display-language-selector = true
 installer-icon = "../../icons/icon.ico"
 
 [package.metadata.packager.deb]
-depends = ["libvulkan1", "libxkbcommon0", "libwayland-client0", "libfontconfig1"]
+depends = ["libvulkan1", "libxkbcommon0", "libwayland-client0", "libfontconfig1", "libasound2"]
 section = "utils"
 
 [package.metadata.packager.pacman]
-depends = ["vulkan-icd-loader", "libxkbcommon", "wayland", "fontconfig", "xdotool"]
+depends = ["vulkan-icd-loader", "libxkbcommon", "wayland", "fontconfig", "xdotool", "alsa-lib"]

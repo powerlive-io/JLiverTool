@@ -17,6 +17,7 @@ apt-get install -y \
   libfreetype6-dev \
   libssl-dev \
   libgtk-3-dev \
+  libasound2-dev \
   libgdk-pixbuf2.0-dev \
   libatk1.0-dev \
   libcairo2-dev \

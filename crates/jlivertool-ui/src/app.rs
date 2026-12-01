@@ -7,7 +7,8 @@ use crate::views::MainView;
 use gpui::*;
 use gpui::component::init;
 use gpui::component::Root;
-use jlivertool_core::config::{ConfigStore, WindowConfig};
+use jlivertool_core::config::{ConfigStore, TtsProfile, TtsProvider, WindowConfig};
+use jlivertool_core::tts::CatalogModel;
 use jlivertool_core::database::Database;
 use jlivertool_core::events::Event;
 use jlivertool_core::types::WindowType;
@@ -17,7 +18,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 /// UI command that can be sent from UI to backend
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum UiCommand {
     /// Request QR code login
     RequestQrLogin,
@@ -88,7 +89,12 @@ pub enum UiCommand {
     /// Update TTS volume
     UpdateTtsVolume(f32),
     /// Update TTS provider
-    UpdateTtsProvider(String),
+    UpdateTtsProvider(TtsProvider),
+    UpdateTtsProfile(TtsProvider, TtsProfile),
+    FetchTtsModels {
+        provider: TtsProvider,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<CatalogModel>, String>>,
+    },
     /// Test TTS
     TestTts,
     /// Refresh plugins list
@@ -203,7 +209,7 @@ pub fn run_app_with_plugins(
                         view.set_database(db);
                     }
                     if let Some(cfg) = config {
-                        view.set_config(cfg);
+                        view.set_config(cfg, cx);
                     }
                     // Set plugins if any
                     if !plugins.is_empty() {
@@ -310,7 +316,7 @@ pub fn run_app_with_tray(
                             view.set_database(db);
                         }
                         if let Some(cfg) = config {
-                            view.set_config(cfg);
+                            view.set_config(cfg, cx);
                         }
                         // Set plugins if any
                         if !plugins.is_empty() {

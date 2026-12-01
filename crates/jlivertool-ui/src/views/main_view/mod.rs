@@ -593,7 +593,19 @@ impl MainView {
     pub fn set_config(
         &mut self,
         config: Arc<parking_lot::RwLock<jlivertool_core::config::ConfigStore>>,
+        cx: &mut Context<Self>,
     ) {
+        let cfg = config.read().get_config();
+        self.setting_view.update(cx, |view, cx| {
+            view.set_tts_source(
+                cfg.tts_provider,
+                cfg.tts_aliyun,
+                cfg.tts_openrouter,
+                cfg.tts_volcengine,
+                self.command_tx.clone(),
+                cx,
+            );
+        });
         self.config = Some(config);
     }
 
