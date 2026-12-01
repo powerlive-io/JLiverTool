@@ -120,6 +120,16 @@ npm run docs:preview
 
 使用 `rust-toolchain.toml` 指定的 Rust 1.99.0。GPUI 的升级说明和新功能评估见 [GPUI 升级评估](crates/gpui-upgrade.md)。
 
+发行包已内置「手机上查看」的 WASM 弹幕面板。开发时，首次使用该功能、修改面板后或打包前，先从仓库根目录构建网页资源：
+
+```bash
+rustup toolchain install nightly-2026-10-31 --profile minimal --target wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version =0.2.129 --locked
+bash scripts/build-mobile-panel.sh
+```
+
+网页使用单线程 GPUI，无需 HTTPS、云服务或安装手机应用。生成文件位于 `target/mobile-panel/`，下次编译桌面程序时嵌入，不提交到 Git。
+
 ```bash
 cargo run --locked
 ```

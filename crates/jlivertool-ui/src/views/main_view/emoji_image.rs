@@ -2,7 +2,7 @@
 
 use gpui::*;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 static PLAYBACK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 

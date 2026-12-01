@@ -6,6 +6,14 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["js"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Async runtime
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -17,28 +25,18 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # WebSocket
 tokio-tungstenite = { workspace = true }
 
-# Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
-
 # Compression
 flate2 = { workspace = true }
 brotli = { workspace = true }
 
 # Crypto
 md-5 = { workspace = true }
-base64 = { workspace = true }
-
-# Logging
-tracing = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 
 # Utilities
-chrono = { workspace = true }
-uuid = { workspace = true }
 directories = { workspace = true }
 parking_lot = { workspace = true }
 urlencoding = { workspace = true }

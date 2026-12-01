@@ -5,7 +5,7 @@ mod layout;
 mod tests;
 
 use crate::app::UiCommand;
-use crate::views::main_view::GiftRecord;
+use crate::views::main_view::{DisplayMessage, GiftRecord};
 use crate::views::online_gift_view::OnlineGiftView;
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::*;
@@ -284,31 +284,33 @@ impl GiftView {
         }
 
         // Rebuild the filtered list
-        let filtered: Vec<GiftEntry> = self
-            .gift_list
-            .iter()
-            .filter(|entry| {
-                // Filter out archived entries if not showing them
-                if !self.show_archived && entry.archived() {
-                    return false;
-                }
-                // Filter to only guards if enabled
-                if self.only_guards && !matches!(entry, GiftEntry::Guard(_)) {
-                    return false;
-                }
-                let value = entry.value_cny();
-                let min_ok = value >= self.min_value;
-                let max_ok = self.max_value <= 0.0 || value <= self.max_value;
-                min_ok && max_ok
-            })
-            .cloned()
-            .collect();
+        let filtered: Vec<GiftEntry> = self.visible_entries().cloned().collect();
 
-        // Update cache
         self.filtered_cache = Some(filtered.clone());
         self.cached_list_version = self.list_version;
-
         filtered
+    }
+
+    fn visible_entries(&self) -> impl Iterator<Item = &GiftEntry> {
+        self.gift_list.iter().filter(|entry| {
+            if !self.show_archived && entry.archived() {
+                return false;
+            }
+            if self.only_guards && !matches!(entry, GiftEntry::Guard(_)) {
+                return false;
+            }
+            let value = entry.value_cny();
+            value >= self.min_value && (self.max_value <= 0.0 || value <= self.max_value)
+        })
+    }
+
+    pub(crate) fn mobile_records(&self) -> Vec<DisplayMessage> {
+        self.visible_entries()
+            .map(|entry| match entry {
+                GiftEntry::Gift(g) => DisplayMessage::Gift(g.clone()),
+                GiftEntry::Guard(g) => DisplayMessage::Guard(g.clone()),
+            })
+            .collect()
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {

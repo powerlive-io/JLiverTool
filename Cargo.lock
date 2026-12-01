@@ -4152,6 +4152,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4218,6 +4228,25 @@ name = "imgref"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c5cedc30da3a610cac6b4ba17597bdf7152cf974e8aab3afb3d54455e371c8"
+
+[[package]]
+name = "include_dir"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
+dependencies = [
+ "include_dir_macros",
+]
+
+[[package]]
+name = "include_dir_macros"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "indexmap"
@@ -4497,6 +4526,7 @@ name = "jlivertool-ui"
 version = "3.3.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "chrono",
  "cocoa 0.26.0",
@@ -4505,7 +4535,9 @@ dependencies = [
  "gpui-kit",
  "gtk",
  "http-body-util",
+ "if-addrs",
  "image",
+ "include_dir",
  "jiff",
  "jlivertool-core",
  "log",
@@ -4523,6 +4555,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
+ "uuid",
+ "wasm-bindgen",
+ "web-time",
  "windows 0.58.0",
 ]
 

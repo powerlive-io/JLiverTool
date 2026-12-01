@@ -1,7 +1,7 @@
 //! Superchat window view
 
 use crate::theme::Colors;
-use crate::views::main_view::superchat_card;
+use crate::views::main_view::{superchat_card, DisplayMessage};
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::component::h_flex;
 use gpui::component::menu::PopupMenuItem;
@@ -171,6 +171,14 @@ impl SuperChatView {
                 }
                 true
             })
+            .collect()
+    }
+
+    pub(crate) fn mobile_records(&self) -> Vec<DisplayMessage> {
+        self.filtered_sc_list()
+            .into_iter()
+            .cloned()
+            .map(DisplayMessage::SuperChat)
             .collect()
     }
 

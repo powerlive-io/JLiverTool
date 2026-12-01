@@ -355,5 +355,8 @@ impl MainView {
                 _ => {}
             }
         }
+        if let Some((share, _)) = &self.mobile_share {
+            share.set_room(&self.room_title, self.connected);
+        }
     }
 }

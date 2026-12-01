@@ -1,68 +1,69 @@
-//! Main window view
-//!
-//! This module contains the main window view and its components:
-//! - `content_rendering` - BV link rendering, guard icons, DisplayMessage
-//! - `user_info_card` - User info card popup component
-//! - `danmu_list_item` - Unified danmu list item rendering
-//! - `event_processing` - Event handling logic
-//! - `render` - Render methods and Render trait implementation
-
+//! The regular window, dashboard and mobile viewer share these panel renderers.
 mod content_rendering;
 mod danmu_list_item;
 mod emoji_image;
-mod event_processing;
 mod feed;
 mod gift_card;
-mod render;
+mod panel;
 mod superchat_card;
-#[cfg(test)]
-mod tests;
-mod user_info_card;
 mod username;
-
 pub(super) use superchat_card::superchat_card;
 pub(super) use gift_card::GiftRecord;
 pub use content_rendering::{render_content_with_links, DisplayMessage};
 pub(crate) use feed::DanmuFeed;
+pub(crate) use panel::{PanelSnapshot, ViewerUpdate};
 use content_rendering::DanmuRowOptions;
 use danmu_list_item::DanmuListItemView;
+#[cfg(target_family = "wasm")]
+type SelectedUserState = ();
+#[cfg(target_family = "wasm")]
+mod web;
+
+#[cfg(not(target_family = "wasm"))]
+mod event_processing;
+#[cfg(not(target_family = "wasm"))]
+mod mobile_window;
+#[cfg(not(target_family = "wasm"))]
+mod render;
+#[cfg(test)]
+mod tests;
+#[cfg(not(target_family = "wasm"))]
+mod user_info_card;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use user_info_card::SelectedUserState;
+#[cfg(not(target_family = "wasm"))]
 use user_info_card::UserInfoCard;
 
-use crate::app::UiCommand;
-use crate::components::update_dialog::UpdateDialog;
-use crate::tray::{TrayManager, TrayState};
-use crate::views::setting_view::SettingsData;
-use crate::views::AudienceView;
-use crate::views::{DashboardView, DashboardViews};
-use crate::views::GiftView;
-use crate::views::SettingView;
-use crate::views::StatisticsView;
-use crate::views::SuperChatView;
+#[cfg(not(target_family = "wasm"))]
+use crate::{
+    app::UiCommand, components::update_dialog::UpdateDialog, tray::{TrayManager, TrayState},
+    views::{setting_view::SettingsData, AudienceView, DashboardView, DashboardViews, GiftView,
+        SettingView, StatisticsView, SuperChatView},
+};
+#[cfg(not(target_family = "wasm"))]
 use gpui::*;
-use jlivertool_core::database::Database;
-use jlivertool_core::events::Event;
-use jlivertool_core::types::RoomId;
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use jlivertool_core::{database::Database, events::Event, types::RoomId};
+#[cfg(not(target_family = "wasm"))]
+use std::{
+    cell::{Cell, RefCell}, path::PathBuf, rc::Rc,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::Duration,
+};
 
 /// Available commands for the command autocomplete
+#[cfg(not(target_family = "wasm"))]
 pub const AVAILABLE_COMMANDS: &[(&str, &str)] = &[
     ("/title", "修改直播间标题"),
     ("/bye", "关闭直播"),
     ("/debug", "sc/gift/guard/danmu [条数] [内容]"),
 ];
 
+#[cfg(not(target_family = "wasm"))]
 fn command_matches(prefix: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     AVAILABLE_COMMANDS.iter().copied().filter(move |(name, _)| name.starts_with(prefix))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn complete_command(name: &str) -> String {
     match name {
         "/title" | "/debug" => format!("{name} "),
@@ -72,6 +73,7 @@ fn complete_command(name: &str) -> String {
 
 /// An optional integer token after the type counts independent previews, not
 /// the quantity or price of an individual event.
+#[cfg(not(target_family = "wasm"))]
 fn debug_batch(args: &str) -> Option<(usize, &str)> {
     let args = args.trim();
     let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
@@ -85,6 +87,7 @@ fn debug_batch(args: &str) -> Option<(usize, &str)> {
 }
 
 /// Main window view state
+#[cfg(not(target_family = "wasm"))]
 pub struct MainView {
     event_rx: mpsc::Receiver<Event>,
     command_tx: mpsc::Sender<UiCommand>,
@@ -106,6 +109,8 @@ pub struct MainView {
     audience_view: Entity<AudienceView>,
     // Shared by the regular and dashboard layouts
     feed: Entity<DanmuFeed>,
+    mobile_share: Option<(crate::mobile_share::MobileShare, [Subscription; 3])>,
+    mobile_window: Option<AnyWindowHandle>,
     // Database reference for statistics
     database: Option<Arc<Database>>,
     // Config store reference for window bounds
@@ -165,6 +170,7 @@ pub struct MainView {
     pending_open_settings: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl MainView {
     pub fn new(
         event_rx: mpsc::Receiver<Event>,
@@ -320,8 +326,10 @@ impl MainView {
 
             view.on_theme_change({
                 let tx = command_tx.clone();
-                move |theme, _window, _cx| {
+                let feed = feed.clone();
+                move |theme, _window, cx| {
                     let _ = tx.send(UiCommand::UpdateTheme(theme));
+                    feed.update(cx, |_, cx| cx.notify());
                 }
             });
 
@@ -474,6 +482,8 @@ impl MainView {
             statistics_view,
             audience_view,
             feed,
+            mobile_share: None,
+            mobile_window: None,
             database: None,
             config: None,
             opacity: 1.0,
@@ -915,6 +925,75 @@ impl MainView {
         self.feed.update(cx, |view, cx| {
             view.set_style(self.row_options, self.opacity, cx);
         });
+    }
+
+    fn ensure_mobile_share(
+        &mut self,
+        start: impl FnOnce(PanelSnapshot) -> anyhow::Result<crate::mobile_share::MobileShare>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<&str> {
+        let snapshot = |view: &Self, cx: &App| {
+            view.feed.read(cx).snapshot(view.setting_view.read(cx).get_settings().theme)
+        };
+        if self.mobile_share.is_none() {
+            let share = start(snapshot(self, cx))?;
+            share.set_room(&self.room_title, self.connected);
+            share.set_gifts(self.gift_view.read(cx).mobile_records());
+            share.set_sc(self.superchat_view.read(cx).mobile_records());
+            let sub = cx.observe(&self.feed, move |this, _, cx| {
+                if let Some((share, _)) = &this.mobile_share {
+                    share.publish(snapshot(this, cx));
+                }
+            });
+            let gifts = cx.observe(&self.gift_view, |this, view, cx| {
+                if let Some((share, _)) = &this.mobile_share {
+                    share.set_gifts(view.read(cx).mobile_records());
+                }
+            });
+            let sc = cx.observe(&self.superchat_view, |this, view, cx| {
+                if let Some((share, _)) = &this.mobile_share {
+                    share.set_sc(view.read(cx).mobile_records());
+                }
+            });
+            self.mobile_share = Some((share, [sub, gifts, sc]));
+        }
+        Ok(&self.mobile_share.as_ref().unwrap().0.url)
+    }
+
+    fn open_mobile_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mobile_window {
+            if cx.update_window(handle, |_, w, _| w.activate_window()).is_ok() {
+                return;
+            }
+            self.mobile_window = None;
+        }
+        let already_sharing = self.mobile_share.is_some();
+        let url = self.ensure_mobile_share(crate::mobile_share::MobileShare::start, cx)
+            .map(str::to_owned);
+        let main = cx.weak_entity();
+        let display = window.display(cx).map(|display| display.id());
+        let bounds = Bounds::centered(display, size(px(320.), px(360.)), cx);
+        let pinned = self.always_on_top;
+        match gpui::open_window(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("手机上查看".into()), ..Default::default() }),
+            is_resizable: false,
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
+        }, cx, |window, cx| {
+            if pinned {
+                crate::platform::set_window_always_on_top(window, true);
+            }
+            cx.new(|cx| mobile_window::MobileWindow::new(url, main, cx))
+        }) {
+            Ok((handle, _)) => self.mobile_window = Some(handle),
+            Err(err) => {
+                if !already_sharing {
+                    self.mobile_share = None;
+                }
+                tracing::warn!(%err, "Could not open mobile sharing window");
+            }
+        }
     }
 
     fn close_dashboard_secondary_windows(&mut self, cx: &mut Context<Self>) {

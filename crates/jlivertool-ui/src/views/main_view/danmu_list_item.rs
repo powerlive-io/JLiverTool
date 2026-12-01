@@ -8,8 +8,10 @@ use super::content_rendering::{
     DisplayMessage,
 };
 use super::emoji_image::emoji_image;
-use super::user_info_card::{SelectedUser, SelectedUserState};
+#[cfg(not(target_family = "wasm"))]
+use super::user_info_card::SelectedUser;
 use super::username::username_label;
+use super::SelectedUserState;
 use super::{gift_card::medal_badge, GiftRecord};
 use crate::theme::Colors;
 use gpui::component::h_flex;
@@ -94,9 +96,12 @@ impl<'a> DanmuListItemView<'a> {
             (!lite_mode).then(|| format!("{}:", sender.uname)),
             font_size,
         );
-        let selected_user = self.selected_user.clone();
-        let sender = sender.clone();
-        el = el.child(
+        #[cfg(target_family = "wasm")]
+        let name = name.text_color(username_color);
+        #[cfg(not(target_family = "wasm"))]
+        let name = {
+            let selected_user = self.selected_user.clone();
+            let sender = sender.clone();
             name.text_color(username_color)
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -106,8 +111,9 @@ impl<'a> DanmuListItemView<'a> {
                         fetch_requested: false,
                     });
                     cx.refresh_windows();
-                }),
-        );
+                })
+        };
+        el = el.child(name);
         if lite_mode {
             el = el.child(
                 div()

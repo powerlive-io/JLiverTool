@@ -116,7 +116,7 @@ fn main_menu_opens_only_the_selected_window(cx: &mut TestAppContext) {
         ("escape", (false, false, false)),
         ("down enter", (true, false, false)),
         ("down down enter", (true, true, false)),
-        ("down down down enter", (true, true, true)),
+        ("down down down down enter", (true, true, true)),
     ] {
         click(window, "main-menu");
         window.simulate_keystrokes(keys);
@@ -126,6 +126,43 @@ fn main_menu_opens_only_the_selected_window(cx: &mut TestAppContext) {
                 expected,
             );
         });
+    }
+}
+
+#[gpui::test]
+fn mobile_menu_reopens_the_live_qr_and_stops_sharing(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (_events, rx) = mpsc::channel();
+    let (tx, _commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    // Exercise the real listener without requiring (or exposing) a LAN on CI.
+    main.update(cx, |view, cx| {
+        view.ensure_mobile_share(|initial| crate::mobile_share::MobileShare::listen(
+            std::net::Ipv4Addr::LOCALHOST, initial,
+        ), cx).unwrap();
+    });
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    for pass in 0..2 {
+        click(window, "main-menu");
+        window.simulate_keystrokes("down down down enter");
+        let handle = main.read_with(window, |v, _| v.mobile_window.unwrap());
+        let mut qr_window = VisualTestContext::from_window(handle, window);
+        qr_window.run_until_parked();
+        assert!(qr_window.debug_bounds("mobile-share-qr").is_some());
+        assert!(window.debug_bounds("mobile-share-qr").is_none());
+        if pass == 0 {
+            // The original toolbar remains interactive. Opening the menu item
+            // again focuses the existing QR window instead of stacking overlays.
+            click(window, "main-menu");
+            window.simulate_keystrokes("down down down enter");
+            assert_eq!(main.read_with(window, |v, _| v.mobile_window), Some(handle));
+            qr_window.update(|w, _| w.remove_window());
+            assert!(main.read_with(window, |v, _| v.mobile_share.is_some()));
+        } else {
+            click(&mut qr_window, "stop-mobile-share");
+            assert!(main.read_with(window, |v, _| v.mobile_share.is_none()));
+        }
+        assert!(!window.windows().contains(&handle));
     }
 }
 

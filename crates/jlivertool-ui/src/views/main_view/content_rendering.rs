@@ -113,7 +113,7 @@ pub(super) fn linked_text(
 }
 
 /// Unified display message type for the danmu list
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum DisplayMessage {
     Danmu(DanmuMessage),
     Interact(InteractMessage),
@@ -124,7 +124,7 @@ pub enum DisplayMessage {
 }
 
 /// Settings that affect which rows a danmu message occupies in either feed.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DanmuRowOptions {
     pub font_size: f32,
     pub lite_mode: bool,
@@ -132,6 +132,7 @@ pub(crate) struct DanmuRowOptions {
     pub gift_display: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Default for DanmuRowOptions {
     fn default() -> Self {
         let config = jlivertool_core::config::Config::default();

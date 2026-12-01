@@ -375,6 +375,13 @@ impl MainView {
                         })),
                 )
                 .item(
+                    PopupMenuItem::new("手机上查看")
+                        .icon(IconName::Smartphone)
+                        .on_click(window.listener_for(&view, |this, _, window, cx| {
+                            this.open_mobile_share(window, cx)
+                        })),
+                )
+                .item(
                     PopupMenuItem::new("设置")
                         .icon(IconName::Settings)
                         .on_click(window.listener_for(&view, |this, _, window, cx| {
@@ -530,33 +537,7 @@ impl MainView {
             .relative()
             .w_full()
             .child(backdrop)
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(32.0))
-                    .px(footer_inset)
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(Colors::text_secondary())
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(if self.room_title.is_empty() {
-                                "未连接房间".to_string()
-                            } else {
-                                self.room_title.clone()
-                            }),
-                    )
-                    .child(h_flex().gap_1().items_center().child(
-                        div().size(px(6.0)).rounded_full().bg(if self.connected {
-                            Colors::success()
-                        } else {
-                            Colors::error()
-                        }),
-                    )),
-            )
+            .child(super::panel::room_status_row(&self.room_title, self.connected))
             .when(!self.row_options.lite_mode, |el| el.child(
                 div()
                     .relative()

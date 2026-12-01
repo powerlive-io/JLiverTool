@@ -4,9 +4,9 @@ use gpui::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui::*;
 use std::{
     collections::{BTreeMap, VecDeque},
-    rc::Rc,
-    time::{Duration, Instant},
+    sync::Arc,
 };
+use web_time::{Duration, Instant};
 
 const MAX_DANMU_COUNT: usize = 200;
 const TAIL_SLIDE: Duration = Duration::from_millis(160);
@@ -16,9 +16,10 @@ const MAX_SLIDING_MESSAGES: usize = 8;
 /// The regular window and the dashboard mount the same feed (never both at once).
 /// History retains filtered gifts; the scroller only indexes visible messages.
 pub(crate) struct DanmuFeed {
-    history: VecDeque<(usize, Rc<DisplayMessage>)>,
-    visible: VecDeque<(usize, Rc<DisplayMessage>)>,
+    history: VecDeque<(usize, Arc<DisplayMessage>)>,
+    visible: VecDeque<(usize, Arc<DisplayMessage>)>,
     next_id: usize,
+    epoch: u64,
     scroll: Entity<MessageScrollerState>,
     sliding: BTreeMap<usize, Instant>,
     options: DanmuRowOptions,
@@ -27,14 +28,24 @@ pub(crate) struct DanmuFeed {
 }
 
 impl DanmuFeed {
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn new(selected_user: SelectedUserState, cx: &mut Context<Self>) -> Self {
+        Self::with_options(selected_user, Default::default(), cx)
+    }
+
+    pub(super) fn with_options(
+        selected_user: SelectedUserState,
+        options: DanmuRowOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             history: VecDeque::new(),
             visible: VecDeque::new(),
             next_id: 0,
+            epoch: 0,
             scroll: cx.new(|cx| MessageScrollerState::new(0, cx)),
             sliding: BTreeMap::new(),
-            options: Default::default(),
+            options,
             opacity: 1.,
             selected_user,
         }
@@ -45,7 +56,7 @@ impl DanmuFeed {
     }
 
     pub(super) fn push(&mut self, message: DisplayMessage, cx: &mut Context<Self>) {
-        let entry = (self.next_id, Rc::new(message));
+        let entry = (self.next_id, Arc::new(message));
         self.next_id += 1;
         let show = self.shows(&entry.1);
         let scroll = self.scroll.read(cx);
@@ -89,6 +100,7 @@ impl DanmuFeed {
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
         self.sliding.clear();
         self.history.clear();
         self.visible.clear();
@@ -115,6 +127,7 @@ impl DanmuFeed {
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
         self.sliding.clear();
         let state = self.scroll.read(cx);
         let offset = state.logical_scroll_top();
@@ -167,9 +180,110 @@ impl DanmuFeed {
         cx.notify();
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn snapshot(&self, theme: String) -> super::PanelSnapshot {
+        super::PanelSnapshot {
+            epoch: self.epoch,
+            first: self.visible.front().map(|(id, _)| *id),
+            options: self.options,
+            opacity: self.opacity,
+            theme,
+            rows: self.visible.iter().cloned().collect(),
+        }
+    }
+
+    #[cfg(any(test, target_family = "wasm"))]
+    pub(super) fn mirror(&mut self, snapshot: super::PanelSnapshot, cx: &mut Context<Self>) {
+        let remeasure = self.options != snapshot.options;
+        self.options = snapshot.options;
+        self.opacity = snapshot.opacity;
+        if self.epoch == snapshot.epoch {
+            let removed = self
+                .visible
+                .partition_point(|(id, _)| snapshot.first.is_none_or(|first| *id < first));
+            self.visible.drain(..removed);
+            let added = snapshot.rows.len();
+            self.visible.extend(snapshot.rows);
+            self.scroll.update(cx, |s, cx| {
+                if removed > 0 {
+                    s.splice(0..removed, 0, cx);
+                }
+                if added > 0 {
+                    s.append(added, cx);
+                }
+                if remeasure {
+                    s.remeasure(cx);
+                }
+            });
+        } else {
+            // A reset carries every visible row. Re-anchor by row ID just
+            // as a desktop filter change would, not by the old list index.
+            self.history = snapshot.rows.into();
+            self.refilter(cx);
+            self.history.clear();
+            self.epoch = snapshot.epoch;
+        }
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub(super) fn visible_messages(&self) -> impl Iterator<Item = &DisplayMessage> {
         self.visible.iter().map(|(_, msg)| msg.as_ref())
+    }
+
+    #[cfg(any(test, target_family = "wasm"))]
+    pub(super) fn mirror_records(
+        &mut self,
+        records: Option<Arc<Vec<DisplayMessage>>>,
+        options: DanmuRowOptions,
+        opacity: f32,
+        cx: &mut Context<Self>,
+    ) {
+        // The gift-display switch belongs to the mixed chat feed, not the records panel.
+        let options = DanmuRowOptions {
+            gift_display: true,
+            ..options
+        };
+        let restyle = options != self.options || opacity != self.opacity;
+        self.options = options;
+        self.opacity = opacity;
+        if let Some(records) = records {
+            fn record_id(msg: &DisplayMessage) -> &str {
+                match msg {
+                    DisplayMessage::Gift(g) => &g.id,
+                    DisplayMessage::Guard(g) => &g.id,
+                    DisplayMessage::SuperChat(sc) => &sc.id,
+                    _ => unreachable!("record panels only contain gifts, guards, and SC"),
+                }
+            }
+            let old = self.visible.len();
+            let common = self
+                .visible
+                .iter()
+                .zip(records.iter())
+                .take_while(|((_, a), b)| record_id(a) == record_id(b))
+                .count();
+            self.visible = Arc::unwrap_or_clone(records)
+                .into_iter()
+                .enumerate()
+                .map(|(i, msg)| (i, Arc::new(msg)))
+                .collect();
+            self.scroll.update(cx, |s, cx| {
+                s.splice(common..old, self.visible.len() - common, cx);
+                if restyle {
+                    s.remeasure(cx);
+                }
+            });
+            cx.notify();
+        } else if restyle {
+            self.scroll.update(cx, |s, cx| s.remeasure(cx));
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.visible.is_empty()
     }
 }
 
@@ -232,6 +346,90 @@ mod tests {
         message.sender.medal_info.is_lighted = true;
         message.sender.medal_info.medal_name = "粉丝".into();
         DisplayMessage::Danmu(message)
+    }
+
+    #[gpui::test]
+    fn record_tabs_keep_independent_history_when_chat_hides_gifts(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let options = DanmuRowOptions {
+            gift_display: false,
+            ..Default::default()
+        };
+        let gifts = cx.new(|cx| DanmuFeed::with_options(Default::default(), options, cx));
+        let sc = cx.new(|cx| DanmuFeed::with_options(Default::default(), options, cx));
+        let record = |kind| super::super::MainView::debug_message(kind, "测试内容").unwrap();
+        gifts.update(cx, |view, cx| {
+            view.mirror_records(
+                Some(Arc::new(vec![record("gift"), record("guard")])),
+                options,
+                1.,
+                cx,
+            )
+        });
+        sc.update(cx, |view, cx| {
+            view.mirror_records(Some(Arc::new(vec![record("sc")])), options, 1., cx)
+        });
+        gifts.update(cx, |view, cx| {
+            view.mirror_records(None, options, 0.5, cx);
+            assert_eq!(view.visible_messages().count(), 2);
+            assert!(view.options.gift_display);
+            view.mirror_records(Some(Default::default()), options, 0.5, cx);
+            assert_eq!(view.scroll.read(cx).item_count(), 0);
+        });
+        sc.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.visible_messages().next(),
+                Some(DisplayMessage::SuperChat(_))
+            ))
+        });
+    }
+
+    #[gpui::test]
+    fn phone_applies_append_style_reset_and_clear_from_the_same_feed(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let desktop = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        let phone = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
+            let snapshot = desktop.update(cx, |f, cx| {
+                f.push(danmu(text), cx);
+                let mut snapshot = f.snapshot("dark".into());
+                if index > 0 {
+                    snapshot.after(0, index - 1);
+                }
+                snapshot
+            });
+            phone.update(cx, |f, cx| f.mirror(snapshot, cx));
+        }
+        let reset = desktop.update(cx, |f, cx| {
+            let options = DanmuRowOptions {
+                font_size: 27.,
+                ..f.options
+            };
+            f.set_style(options, 0.6, cx);
+            f.retain(
+                |m| matches!(m, DisplayMessage::Danmu(d) if d.content != "second"),
+                cx,
+            );
+            f.snapshot("light".into())
+        });
+        phone.update(cx, |f, cx| {
+            assert_eq!(f.visible.len(), 3);
+            f.mirror(reset, cx);
+            assert_eq!(
+                f.visible.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [0, 2]
+            );
+            assert_eq!((f.options.font_size, f.opacity), (27., 0.6));
+        });
+        let empty = desktop.update(cx, |f, cx| {
+            f.clear(cx);
+            f.snapshot("light".into())
+        });
+        phone.update(cx, |f, cx| {
+            f.mirror(empty, cx);
+            assert!(f.visible.is_empty());
+            assert_eq!(f.scroll.read(cx).item_count(), 0);
+        });
     }
 
     #[gpui::test]
