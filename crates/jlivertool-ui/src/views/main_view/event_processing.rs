@@ -1,6 +1,6 @@
 //! Event processing for MainView
 
-use super::{DanmuRowOptions, DisplayMessage, MainView};
+use super::{feed::MAX_DANMU_COUNT, DanmuRowOptions, DisplayMessage, MainView};
 use gpui::Context;
 use jlivertool_core::events::Event;
 
@@ -41,7 +41,10 @@ impl MainView {
                                 view.load_from_database(&db_clone, real_id, cx);
                             });
 
-                            if let Ok(recent_danmus) = db.get_danmus_since(real_id, 30) {
+                            let since = chrono::Utc::now().timestamp() - 30 * 60;
+                            if let Ok(recent_danmus) =
+                                db.get_recent_danmus_since(real_id, since, MAX_DANMU_COUNT)
+                            {
                                 self.feed.update(cx, |feed, cx| {
                                     feed.follow_tail(cx);
                                     for danmu in recent_danmus {

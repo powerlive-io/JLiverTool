@@ -36,7 +36,11 @@ fn live_history(c: &mut Criterion) {
     let mut g = c.benchmark_group("live_history");
 
     g.bench_function("restore_30min", |b| {
-        b.iter(|| db.get_danmus_since(black_box(ROOM), 30).unwrap())
+        b.iter(|| {
+            let since = chrono::Utc::now().timestamp() - 30 * 60;
+            db.get_recent_danmus_since(black_box(ROOM), since, 200)
+                .unwrap()
+        })
     });
     for (label, uid) in [("viewer_hit_50", 7), ("viewer_miss", 2000)] {
         g.bench_function(label, |b| {
