@@ -140,6 +140,12 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_danmus_room_timestamp ON danmus(room_id, timestamp DESC)",
             [],
         )?;
+        // The user card asks for the newest 50 rows of one speaker, not the room.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_danmus_room_sender_timestamp
+             ON danmus(room_id, sender_uid, timestamp DESC)",
+            [],
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gifts_room_timestamp ON gifts(room_id, timestamp DESC)",
             [],
@@ -1102,5 +1108,33 @@ mod tests {
     fn test_database_creation() {
         let db = Database::in_memory().unwrap();
         assert!(db.get_recent_gifts(12345, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn viewer_history_is_indexed_on_reopening_an_existing_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite");
+        {
+            let db = Database::new(&path)?;
+            db.conn.lock().execute_batch(
+                "DROP INDEX idx_danmus_room_sender_timestamp;
+                 INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp) VALUES
+                     (1, 7, 'A', 'first', 10), (1, 7, 'A', 'second', 20),
+                     (2, 7, 'A', 'other room', 40), (1, 8, 'B', 'other user', 40),
+                     (1, 7, 'A', 'last', 30);",
+            )?;
+        }
+        let db = Database::new(&path)?;
+        assert!(db.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_danmus_room_sender_timestamp')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            db.get_danmus_by_user(1, 7, 2)?,
+            [("last".into(), 30), ("second".into(), 20)]
+        );
+        assert!(db.get_danmus_by_user(1, 9, 50)?.is_empty());
+        Ok(())
     }
 }
