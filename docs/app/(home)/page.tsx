@@ -23,7 +23,7 @@ export default function HomePage() {
           </div>
           <p className="platforms">适用于 Windows、macOS 和 Linux</p>
         </div>
-        <LiveDemo />
+        <LiveDemo home />
       </section>
 
       <section className="guide-section" aria-labelledby="guide-heading">

@@ -7,16 +7,6 @@ description: 安装、直播间连接、软件更新与插件使用中的常见�
 
 前往 [GitHub Releases](https://github.com/powerlive-io/JLiverTool/releases)，根据操作系统和处理器选择安装包。初次连接直播间的步骤见[开始使用](/setup)。
 
-## macOS 提示“文件已损坏”怎么办？
-
-应用尚未经过 Apple 签名。如果你从项目发布页下载了应用，并已将其放入“应用程序”目录，可以在终端执行：
-
-```bash
-xattr -cr /Applications/JLiverTool.app
-```
-
-然后重新打开 JLiverTool。
-
 ## 为什么不能修改直播间标题或开关播？
 
 这些操作需要登录账号与直播间匹配。请在设置中检查当前登录账号和填写的直播间号。
