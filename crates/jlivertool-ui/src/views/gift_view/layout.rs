@@ -1,4 +1,4 @@
-use super::{GiftEntry, GiftView};
+use super::{GiftEntry, GiftRows, GiftView};
 use crate::theme::Colors;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -311,7 +311,7 @@ impl GiftView {
 
     fn render_list(
         &self,
-        entries: Vec<GiftEntry>,
+        entries: GiftRows,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {

@@ -13,6 +13,7 @@ use jlivertool_core::database::Database;
 use jlivertool_core::messages::{GiftMessage, GuardMessage};
 use layout::AmountInputs;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 const MAX_GIFT_COUNT: usize = 500;
@@ -71,12 +72,16 @@ impl GiftEntry {
     }
 }
 
+// A virtual list keeps its snapshot until the frame finishes. Unchanged
+// records can be shared even when a filter or a new gift changes the list.
+type GiftRows = Rc<[Rc<GiftEntry>]>;
+
 pub struct GiftView {
     online_query: Option<Entity<OnlineGiftView>>,
     online_window: Option<AnyWindowHandle>,
     online_always_on_top: bool,
     online_account: Option<(u64, String)>,
-    gift_list: VecDeque<GiftEntry>,
+    gift_list: VecDeque<Rc<GiftEntry>>,
     only_guards: bool,   // Whether to show only guard entries
     show_archived: bool, // Whether to show archived entries
     min_value: f64,      // Minimum value filter in CNY
@@ -87,11 +92,7 @@ pub struct GiftView {
     opacity: f32,
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
-    // Cached filtered list to avoid O(n) filter on every render
-    filtered_cache: Option<Vec<GiftEntry>>,
-    // Version counter to track when cache needs invalidation
-    list_version: u64,
-    cached_list_version: u64,
+    filtered_cache: Option<GiftRows>,
 }
 
 impl GiftView {
@@ -113,8 +114,6 @@ impl GiftView {
             database: None,
             room_id: None,
             filtered_cache: None,
-            list_version: 0,
-            cached_list_version: 0,
         }
     }
 
@@ -223,7 +222,7 @@ impl GiftView {
 
     /// Invalidate the filtered cache (call when list or filters change)
     fn invalidate_cache(&mut self) {
-        self.list_version = self.list_version.wrapping_add(1);
+        self.filtered_cache = None;
     }
 
     pub fn add_gift(&mut self, gift: GiftMessage, cx: &mut Context<Self>) {
@@ -234,7 +233,7 @@ impl GiftView {
 
         let should_auto_scroll = self.is_at_bottom();
 
-        self.gift_list.push_back(GiftEntry::Gift(gift));
+        self.gift_list.push_back(Rc::new(GiftEntry::Gift(gift)));
         while self.gift_list.len() > MAX_GIFT_COUNT {
             self.gift_list.pop_front();
         }
@@ -258,7 +257,7 @@ impl GiftView {
 
         let should_auto_scroll = self.is_at_bottom();
 
-        self.gift_list.push_back(GiftEntry::Guard(guard));
+        self.gift_list.push_back(Rc::new(GiftEntry::Guard(guard)));
         while self.gift_list.len() > MAX_GIFT_COUNT {
             self.gift_list.pop_front();
         }
@@ -275,28 +274,22 @@ impl GiftView {
     }
 
     /// Filter gift list based on current filters (with caching)
-    fn filtered_gift_list(&mut self) -> Vec<GiftEntry> {
-        // Return cached result if still valid
-        if self.cached_list_version == self.list_version {
-            if let Some(ref cached) = self.filtered_cache {
-                return cached.clone();
-            }
+    fn filtered_gift_list(&mut self) -> GiftRows {
+        if let Some(cached) = &self.filtered_cache {
+            return Rc::clone(cached);
         }
 
-        // Rebuild the filtered list
-        let filtered: Vec<GiftEntry> = self.visible_entries().cloned().collect();
-
-        self.filtered_cache = Some(filtered.clone());
-        self.cached_list_version = self.list_version;
-        filtered
+        let rows: GiftRows = self.visible_entries().cloned().collect();
+        self.filtered_cache = Some(Rc::clone(&rows));
+        rows
     }
 
-    fn visible_entries(&self) -> impl Iterator<Item = &GiftEntry> {
+    fn visible_entries(&self) -> impl Iterator<Item = &Rc<GiftEntry>> {
         self.gift_list.iter().filter(|entry| {
             if !self.show_archived && entry.archived() {
                 return false;
             }
-            if self.only_guards && !matches!(entry, GiftEntry::Guard(_)) {
+            if self.only_guards && !matches!(entry.as_ref(), GiftEntry::Guard(_)) {
                 return false;
             }
             let value = entry.value_cny();
@@ -306,7 +299,7 @@ impl GiftView {
 
     pub(crate) fn mobile_records(&self) -> Vec<DisplayMessage> {
         self.visible_entries()
-            .map(|entry| match entry {
+            .map(|entry| match entry.as_ref() {
                 GiftEntry::Gift(g) => DisplayMessage::Gift(g.clone()),
                 GiftEntry::Guard(g) => DisplayMessage::Guard(g.clone()),
             })
@@ -333,19 +326,19 @@ impl GiftView {
         // Load recent gifts
         if let Ok(gifts) = db.get_recent_gifts(room_id, MAX_GIFT_COUNT / 2) {
             for gift in gifts {
-                self.gift_list.push_back(GiftEntry::Gift(gift));
+                self.gift_list.push_back(Rc::new(GiftEntry::Gift(gift)));
             }
         }
 
         // Load recent guards
         if let Ok(guards) = db.get_recent_guards(room_id, MAX_GIFT_COUNT / 2) {
             for guard in guards {
-                self.gift_list.push_back(GiftEntry::Guard(guard));
+                self.gift_list.push_back(Rc::new(GiftEntry::Guard(guard)));
             }
         }
 
         // Sort by archived status first (archived at front), then by timestamp
-        let mut sorted: Vec<GiftEntry> = self.gift_list.drain(..).collect();
+        let mut sorted: Vec<_> = self.gift_list.drain(..).collect();
         sorted.sort_by(|a, b| {
             // Archived items come first (at the top/front of the list)
             match (a.archived(), b.archived()) {
@@ -384,11 +377,11 @@ impl GiftView {
         for entry in self.gift_list.iter_mut() {
             if entry.id() == id {
                 let new_archived = !entry.archived();
-                entry.set_archived(new_archived);
+                Rc::make_mut(entry).set_archived(new_archived);
 
                 // Update in database
                 if let Some(db) = &self.database {
-                    match entry {
+                    match entry.as_ref() {
                         GiftEntry::Gift(_) => {
                             let _ = db.set_gift_archived(id, new_archived);
                         }
@@ -402,7 +395,7 @@ impl GiftView {
         }
 
         // Re-sort the list (archived items at front)
-        let mut sorted: Vec<GiftEntry> = self.gift_list.drain(..).collect();
+        let mut sorted: Vec<_> = self.gift_list.drain(..).collect();
         sorted.sort_by(|a, b| match (a.archived(), b.archived()) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
@@ -420,7 +413,7 @@ impl GiftView {
         let mut entry_type = None;
         self.gift_list.retain(|entry| {
             if entry.id() == id {
-                entry_type = Some(match entry {
+                entry_type = Some(match entry.as_ref() {
                     GiftEntry::Gift(_) => "gift",
                     GiftEntry::Guard(_) => "guard",
                 });
