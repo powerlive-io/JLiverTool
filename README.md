@@ -7,28 +7,18 @@
 
 ## 使用说明
 
-### 1. 主界面（弹幕界面）
+打开[功能文档](https://powerlive-io.github.io/JLiverTool/user-document.html)，可以直接在浏览器里试用各个窗口。演示只操作本地示例数据，无需登录，也不会向直播间发送消息。
 
-<table>
-  <tr>
-    <td>
-      <img src="docs/public/mainwindow.png" alt="screenshot" width="500">
-    </td>
-    <td>
-      <img src="docs/public/command.png" alt="screenshot" width="500">
-    </td>
-  </tr>
-</table>
+### 1. 主界面（弹幕界面）
 
 主界面分为三个大的部分：顶部菜单栏、弹幕列表、底部状态栏。
 顶部菜单栏从左到右分别为：
 
 - 置顶
+- 大屏模式（仪表盘）
 - 礼物窗口
 - 醒目留言窗口
-- 统计窗口
-- 观众列表窗口
-- 设置窗口
+- 主菜单（观众列表、数据统计、手机上查看、设置和退出）
 
 底部状态栏显示当前的直播间标题，且提供了弹幕命令输入。输入普通内容后点击发送按钮即可发送弹幕。如果输入特殊命令，则会执行特殊功能。
 目前支持的指令有：
@@ -41,19 +31,15 @@
 
 ### 2. 礼物窗口
 
-![giftwindow](docs/public/giftwindow.png)
-
-礼物窗口用于单独显示礼物和舰长记录。
+在[礼物窗口演示](https://powerlive-io.github.io/JLiverTool/window-gifts.html)中可按金额筛选礼物、只看舰长，或试用归档和恢复。
 
 ### 3. 醒目留言界面
 
-![superchatwindow](docs/public/superchatwindow.png)
+在[醒目留言演示](https://powerlive-io.github.io/JLiverTool/window-superchat.html)中可按用户名或正文搜索，并打开卡片菜单处理留言。
 
 ### 4. 设置界面
 
-![设置窗口](docs/public/settings.png)
-
-当登录账号与直播间号匹配时，直播间标题设置和开/关播按钮才可使用。
+在[设置窗口演示](https://powerlive-io.github.io/JLiverTool/window-settings.html)中可切换主题，观察勋章、礼物和字号的变化。实际应用中，只有登录账号与直播间匹配时，才可修改标题或开关播。
 
 ## 插件
 
@@ -74,14 +60,6 @@ npx skills add powerlive-io/JLiverTool --skill jlivertool-plugin -g -y
 在「设置 → 关于 → 更新」点击「检查更新」可手动检查新版本。发现更新后，可以选择「稍后」「下载并更新」或「查看更新内容」；查看更新内容会打开 GitHub 发布页。
 
 「下载并更新」会下载当前系统和处理器对应的安装包，校验完成后安装并自动重启。支持 macOS 应用、Windows 安装版和便携版，以及 Linux AppImage/DEB；需要安装权限时，系统会请求授权。macOS 应用和 AppImage/便携版所在目录需可写，开发构建和 Arch 软件包请手动更新。
-
-### macOS
-
-由于应用未经 Apple 签名，首次运行时可能提示"文件已损坏"。请在终端中执行以下命令：
-
-```bash
-xattr -cr /Applications/JLiverTool.app
-```
 
 ### Arch Linux
 
@@ -104,7 +82,7 @@ npm run docs:dev
 
 打开 `http://localhost:3000` 预览。文档正文位于 `docs/*.md` 和 `docs/*.mdx`，需要交互组件的页面使用 MDX；通过 frontmatter 设置 `title` 和 `description`；侧栏顺序在 `docs/meta.json` 中配置，首页位于 `docs/app/(home)/page.tsx`。图片继续存放在 `docs/public/`。
 
-首页的界面展示位于 `docs/components/live-demo.tsx`，按 GPUI 主窗口布局用 HTML/CSS 复刻，仅使用本地模拟数据。
+首页和窗口指南共用 `docs/components/live-demo.tsx` 的主窗口。其余交互演示、示例数据和窗口样式在 `docs/components/window-demos/`，通过 `docs/mdx-components.tsx` 在 MDX 中使用。演示按 GPUI 布局用 HTML/CSS 复刻，状态仅保存在当前页面，不访问应用或直播接口。
 
 更新笔记在 `docs/changelog.mdx` 中人工维护，不从提交记录自动生成。发布新版本时，根据对应标签和 GitHub Release 整理中文功能说明，使用北京时间的发布日期，并将已发布条目从「尚未发布」移入对应版本。发布工作流仅创建带安装包的草稿，发布前需手动填写该版本的发布说明。
 

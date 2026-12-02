@@ -1,7 +1,6 @@
 /* GPUI main_view: 32px header, 24px message rows, 32px status + 40px input.
    Dracula theme values match crates/jlivertool-ui/src/theme.rs. */
 .hero-demo { min-width: 0; }
-.native-window-viewport { overflow-x: auto; padding: 1px; border-radius: 15px; }
 .native-window {
   --native-bg: #191a21;
   --native-secondary: #212229;
@@ -9,7 +8,7 @@
   --native-text: #eaece9;
   --native-border: #5d6d98;
   display: flex; flex-direction: column; position: relative;
-  width: 100%; min-width: 388px; height: 568px;
+  width: 100%; min-width: 0; height: 568px;
   overflow: hidden; border-radius: 14px; border: 1px solid #ffffff38;
   background: var(--native-bg); color: var(--native-text);
   box-shadow: 0 16px 48px -20px #18191f66, 0 0 0 1px #00000025;
@@ -27,10 +26,8 @@
 .native-live-status strong { font-weight: 700; }
 .native-toolbar { display: flex; gap: 8px; padding-right: 8px; align-items: center; }
 .native-tool { display: flex; justify-content: center; align-items: center; flex: 0 0 24px; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
-.native-tool:not(.native-tool-static):hover { background: #ffffff33; }
+.native-tool:hover { background: #ffffff33; }
 .native-tool[aria-pressed='true'] { background: #ffffff1a; color: var(--native-accent); }
-.native-tool[aria-pressed='true'] .native-pin-head { fill: currentColor; }
-.native-tool-static { cursor: default; }
 .native-feed { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #ffffff30 transparent; padding-top: 2px; }
 .native-message { min-height: 24px; padding-inline: 8px; border-radius: 2px; line-height: 0; overflow-wrap: anywhere; }
 .native-message:hover { background: #1e1f28; }
@@ -58,10 +55,8 @@
 .native-commands button[aria-selected='true'], .native-commands button:hover { background: #1e1f28; }
 .native-commands button > span { font-size: 13px; font-weight: 500; color: var(--native-accent); }
 .native-window :is(button,a):focus-visible { outline: 2px solid var(--native-accent); outline-offset: 2px; }
-.hero-demo figcaption { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 14px; color: var(--color-fd-muted-foreground); font-size: 11px; line-height: 1.8; }
-.hero-demo figcaption button { padding: 0; background: transparent; border: 0; cursor: pointer; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 @media (max-width: 600px) {
-  .native-window { min-width: 0; height: 540px; }
+  .native-window { height: 540px; }
   .native-toolbar { gap: 2px; padding-right: 5px; }
   .native-tool { flex-basis: 22px; width: 22px; }
   .native-live-status { padding-left: 68px; gap: 5px; }
