@@ -75,6 +75,18 @@ open = "5"
 # Notifications
 notify-rust = "4"
 
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
+
+# Optimized desktop benchmarks without the release packaging requirement
+# for a prebuilt mobile WASM bundle.
+[profile.perf]
+inherits = "dev"
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false

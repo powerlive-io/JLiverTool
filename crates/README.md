@@ -110,6 +110,21 @@ cargo run --release --locked
 cargo test
 ```
 
+### 性能基准
+
+以下 Criterion 基准只使用临时数据库和 GPUI 无头窗口，不连接直播间、不读取应用数据，也不需要构建手机面板。`perf` 使用优化编译。比较两个版本时，在同一台机器上依次运行，避免同时编译或运行其他基准：
+
+```bash
+cargo bench --locked --profile perf --bench live_history --bench gift_panel -- --save-baseline before
+# 切换到待对比的版本，保留同一个 target 目录
+cargo bench --locked --profile perf --bench live_history --bench gift_panel -- --baseline before
+```
+
+- `live_history`：在含 12 万条弹幕、2,000 名发言人的房间中，测量进房恢复所需的读取、单用户最近 50 条记录（命中与未命中），以及真实文件上逐条提交的写入开销。近 30 分钟有 2 万条弹幕。建库和填充不计时。
+- `gift_panel`：在 400 × 300 的礼物窗口中保留 500 条记录，分别测量数据不变时重绘、追加一条并淘汰最早一条后重绘。包含 GPUI 的布局和绘制准备，不代表 GPU 帧率。
+
+原始样本与估计值在 `target/criterion/`。两次运行应使用相同的采样参数；可在 `--` 后加 `--warm-up-time 1 --measurement-time 3 --sample-size 30` 进行较短的本机对比。
+
 ### 检查代码
 
 ```bash
