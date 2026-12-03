@@ -2,6 +2,20 @@
 
 #![allow(unexpected_cfgs)]
 
+pub(crate) mod overlay;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn native_window_handle(
+    window: &gpui::Window,
+) -> anyhow::Result<Option<raw_window_handle::WindowHandle<'_>>> {
+    match raw_window_handle::HasWindowHandle::window_handle(window) {
+        Ok(handle) => Ok(Some(handle)),
+        // GPUI headless windows have no native input or decoration to configure.
+        Err(raw_window_handle::HandleError::NotSupported) => Ok(None),
+        Err(e) => anyhow::bail!("could not get window handle: {e}"),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use gpui::Window;
@@ -189,7 +203,7 @@ mod windows_impl {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE,
-        SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE,
     };
 
     /// Set the window to always on top or normal level
@@ -290,35 +304,45 @@ mod windows_impl {
         unsafe { IsWindowVisible(hwnd).as_bool() }
     }
 
+    pub(super) fn update_extended_style(
+        window: &Window,
+        update: impl FnOnce(WINDOW_EX_STYLE) -> WINDOW_EX_STYLE,
+    ) -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::{GetLastError, SetLastError, ERROR_SUCCESS},
+            UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE},
+        };
+
+        let Some(handle) = super::native_window_handle(window)? else {
+            return Ok(());
+        };
+        let raw_window_handle::RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
+            anyhow::bail!("not a Win32 window handle");
+        };
+        let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
+        unsafe {
+            let style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+            // A zero return can also mean the previous style was zero.
+            SetLastError(ERROR_SUCCESS);
+            if SetWindowLongW(hwnd, GWL_EXSTYLE, update(style).0 as i32) == 0 {
+                GetLastError().to_hresult().ok()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Set window click-through (ignores mouse events)
     pub fn set_window_click_through(window: &Window, click_through: bool) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_TRANSPARENT, WS_EX_LAYERED,
-        };
-
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("Failed to get window handle: {:?}", e);
-                return;
-            }
-        };
-
-        let raw_window_handle::RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
-            tracing::warn!("Not a Win32 window handle");
-            return;
-        };
-
-        let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
-
-        unsafe {
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            let new_style = if click_through {
-                ex_style | WS_EX_TRANSPARENT.0 as i32 | WS_EX_LAYERED.0 as i32
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+        if let Err(error) = update_extended_style(window, |style| {
+            if click_through {
+                style | WS_EX_TRANSPARENT | WS_EX_LAYERED
             } else {
-                ex_style & !(WS_EX_TRANSPARENT.0 as i32)
-            };
-            SetWindowLongW(hwnd, GWL_EXSTYLE, new_style);
+                style & !WS_EX_TRANSPARENT
+            }
+        }) {
+            tracing::warn!(%error, "Could not set window click-through");
+        } else {
             tracing::info!("Set window click-through: {}", click_through);
         }
     }

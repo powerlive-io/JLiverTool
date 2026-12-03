@@ -6,6 +6,7 @@ use jlivertool_core::events::Event;
 
 impl MainView {
     pub(super) fn process_events(&mut self, cx: &mut Context<Self>) {
+        let mut obs_updated = false;
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 Event::UpdateRoom {
@@ -115,6 +116,7 @@ impl MainView {
                 }
                 Event::ObsState(state) => {
                     self.setting_view.update(cx, |view, cx| view.set_obs_state(state, cx));
+                    obs_updated = true;
                 }
                 Event::LiveStart => {
                     self.live_status = 1;
@@ -360,6 +362,14 @@ impl MainView {
                 }
                 _ => {}
             }
+        }
+        if obs_updated {
+            // This drain also runs during render. Reconcile native windows afterwards,
+            // using the last confirmed state even when several OBS events arrived together.
+            let main = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, Self::sync_mute_indicator);
+            });
         }
         if let Some((share, _)) = &self.mobile_share {
             share.set_room(&self.room_title, self.connected);
