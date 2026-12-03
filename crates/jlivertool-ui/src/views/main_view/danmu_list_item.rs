@@ -170,7 +170,7 @@ impl<'a> DanmuListItemView<'a> {
                         .debug_selector(|| format!("feed-emoji-{}", self.index))
                         .flex_shrink_0()
                         .py(px(1.))
-                        .child(emoji_image(emoji.url.clone(), self.row_height() - 2.)),
+                        .child(emoji_image(emoji.url.clone(), self.row_height() - 2., self.index)),
                 ),
             );
         }

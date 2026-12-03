@@ -6,32 +6,31 @@ use web_time::{Duration, Instant};
 
 static PLAYBACK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-fn frame_at(delays: impl IntoIterator<Item = Duration>, elapsed: Duration) -> usize {
-    let delays: Vec<_> = delays
-        .into_iter()
-        .map(|delay| delay.max(Duration::from_millis(10)))
-        .collect();
-    let total: Duration = delays.iter().copied().sum();
-    if total.is_zero() {
-        return 0;
-    }
-    let mut position = elapsed.as_nanos() % total.as_nanos();
-    for (index, delay) in delays.iter().enumerate() {
+/// Return the current frame and the time left before the pixels change.
+fn frame_at(
+    delays: impl Iterator<Item = Duration> + Clone,
+    elapsed: Duration,
+) -> Option<(usize, Duration)> {
+    let delays = delays.map(|delay| delay.max(Duration::from_millis(10)));
+    let total: Duration = delays.clone().sum();
+    let mut position = elapsed.as_nanos().checked_rem(total.as_nanos())?;
+    for (index, delay) in delays.enumerate() {
         if position < delay.as_nanos() {
-            return index;
+            // An image::Delay stores its numerator in u32 milliseconds.
+            return Some((index, delay - Duration::from_nanos(position as u64)));
         }
         position -= delay.as_nanos();
     }
-    0
+    unreachable!("position is inside the cycle")
 }
 
-pub(super) fn emoji_image(url: String, side: f32) -> impl IntoElement {
+pub(super) fn emoji_image(url: String, side: f32, row_id: usize) -> impl IntoElement {
     let resource = Resource::Uri(url.into());
     canvas(
         move |_, window, cx| window.use_asset::<ImgResourceLoader>(&resource, cx),
-        |bounds, image, window, cx| {
+        move |bounds, image, window, cx| {
             let Some(Ok(image)) = image else { return };
-            paint_emoji(bounds, image, PLAYBACK_START.elapsed(), window, cx);
+            paint_emoji(bounds, image, PLAYBACK_START.elapsed(), row_id, window, cx);
         },
     )
     .size(px(side))
@@ -42,21 +41,34 @@ fn paint_emoji(
     bounds: Bounds<Pixels>,
     image: std::sync::Arc<RenderImage>,
     elapsed: Duration,
+    row_id: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<usize> {
     if image.frame_count() == 0 || !bounds.intersects(&window.content_mask().bounds) {
         return None;
     }
-    let animate = image.frame_count() > 1 && !cx.reduce_motion();
-    let frame = if animate {
-        frame_at(
-            (0..image.frame_count()).map(|index| Duration::from(image.delay(index))),
-            elapsed,
-        )
-    } else {
-        0
-    };
+    let mut frame = 0;
+    if image.frame_count() > 1 && !cx.reduce_motion() {
+        let delays = (0..image.frame_count()).map(|index| Duration::from(image.delay(index)));
+        let (index, remaining) = frame_at(delays, elapsed)?;
+        frame = index;
+        // Key the timer to the *painted* row: an unrelated redraw doesn't
+        // enqueue another wakeup, and scrolling it away drops the task.
+        let wake = window.use_keyed_state(("emoji-wake", row_id), cx, |_, _| None::<Task<()>>);
+        if wake.read(cx).is_none() {
+            wake.update(cx, |pending, cx| {
+                let delay = cx.background_executor().timer(remaining);
+                *pending = Some(cx.spawn(async move |state, cx| {
+                    delay.await;
+                    let _ = state.update(cx, |pending, cx| {
+                        *pending = None;
+                        cx.notify();
+                    });
+                }));
+            });
+        }
+    }
     let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(frame));
     if let Err(error) = window.paint_image(
         bounds,
@@ -67,9 +79,6 @@ fn paint_emoji(
         false,
     ) {
         tracing::debug!(%error, "Failed to paint danmu emoji");
-    }
-    if animate {
-        window.request_animation_frame();
     }
     Some(frame)
 }
@@ -85,15 +94,85 @@ mod tests {
     #[test]
     fn playback_keeps_frame_delays_and_loops() {
         let delays = [Duration::from_millis(30), Duration::from_millis(70)];
-        for (elapsed, expected) in [(0, 0), (29, 0), (30, 1), (99, 1), (100, 0), (130, 1)] {
-            assert_eq!(frame_at(delays, Duration::from_millis(elapsed)), expected);
+        for (elapsed, frame, left) in [
+            (0, 0, 30),
+            (29, 0, 1),
+            (30, 1, 70),
+            (99, 1, 1),
+            (100, 0, 30),
+            (130, 1, 70),
+        ] {
+            assert_eq!(
+                frame_at(delays.into_iter(), Duration::from_millis(elapsed)),
+                Some((frame, Duration::from_millis(left)))
+            );
         }
     }
 
     #[test]
     fn playback_handles_empty_and_zero_delay_images() {
-        assert_eq!(frame_at([], Duration::from_secs(1)), 0);
-        assert_eq!(frame_at([Duration::ZERO; 2], Duration::from_millis(10)), 1);
+        assert_eq!(frame_at([].into_iter(), Duration::from_secs(1)), None);
+        assert_eq!(
+            frame_at([Duration::ZERO; 2].into_iter(), Duration::from_millis(10)),
+            Some((1, Duration::from_millis(10)))
+        );
+    }
+
+    #[gpui::test]
+    fn redraws_only_at_frame_boundaries_and_stops_with_reduced_motion(cx: &mut TestAppContext) {
+        struct Row {
+            image: Arc<RenderImage>,
+            start: web_time::Instant,
+            painted: Rc<Cell<(usize, usize)>>,
+        }
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (image, start, painted) =
+                    (self.image.clone(), self.start, self.painted.clone());
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let elapsed = cx.background_executor().now() - start;
+                        let frame = paint_emoji(bounds, image, elapsed, 0, window, cx).unwrap();
+                        painted.set((painted.get().0 + 1, frame));
+                    },
+                )
+                .size(px(20.))
+            }
+        }
+        let frame = image::Frame::from_parts(
+            image::RgbaImage::new(2, 2),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        );
+        let painted = Rc::new(Cell::new((0, 0)));
+        let (row, w) = cx.add_window_view(|_, cx| Row {
+            image: Arc::new(RenderImage::new(vec![frame.clone(), frame])),
+            start: cx.background_executor().now(),
+            painted: painted.clone(),
+        });
+        w.deactivate_window();
+        w.run_until_parked();
+        let count = painted.get().0;
+        assert!(count > 0);
+        w.dispatcher.advance_clock(Duration::from_millis(99));
+        w.run_until_parked();
+        assert_eq!(painted.get(), (count, 0));
+        w.dispatcher.advance_clock(Duration::from_millis(1));
+        w.run_until_parked();
+        assert_eq!(painted.get(), (count + 1, 1));
+        w.dispatcher.advance_clock(Duration::from_millis(100));
+        w.run_until_parked();
+        assert_eq!(painted.get(), (count + 2, 0));
+
+        w.update(|_, cx| cx.set_reduce_motion(true));
+        row.update(w, |_, cx| cx.notify());
+        w.run_until_parked();
+        let resting = painted.get();
+        w.dispatcher.advance_clock(Duration::from_secs(1));
+        w.run_until_parked();
+        assert_eq!(painted.get(), resting);
     }
 
     #[gpui::test]
@@ -131,6 +210,7 @@ mod tests {
                                     bounds,
                                     image,
                                     Duration::from_millis(30),
+                                    0,
                                     window,
                                     cx,
                                 ));
