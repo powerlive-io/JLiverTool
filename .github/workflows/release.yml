@@ -157,7 +157,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
 
       - name: Build release
         run: cargo build --release --locked -p jlivertool
@@ -166,7 +166,22 @@ jobs:
         run: cargo packager --release -p jlivertool --formats deb
 
       - name: Package AppImage
-        run: cargo packager --release -p jlivertool --formats appimage
+        run: |
+          # cargo-packager 0.11.8 copies its cached AppRun without fixing its 0764 mode.
+          # Seed the same upstream launcher with execute permission for every user.
+          launcher="$RUNNER_TEMP/AppRun-x86_64"
+          curl -fLsS --retry 3 -o "$launcher" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $launcher" | sha256sum --check
+          install -Dm755 "$launcher" "${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/AppRun-x86_64"
+          umask 022
+          cargo packager --release -p jlivertool --formats appimage
+
+      - name: Verify the packaged AppImage launcher
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$GITHUB_WORKSPACE"/target/release/*.AppImage --appimage-extract AppRun
+          test "$(stat -c %a squashfs-root/AppRun)" = 755
 
       - name: Generate PKGBUILD for Arch Linux
         run: cargo packager --release -p jlivertool --formats pacman
@@ -200,11 +215,19 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
-      - name: Create Release
+      - name: Create or refresh draft release
         uses: ncipollo/release-action@v1
         with:
           artifacts: "artifacts/**/*.dmg,artifacts/**/*.exe,artifacts/**/*.deb,artifacts/**/*.AppImage,artifacts/**/PKGBUILD,artifacts/**/*_x86_64.tar.gz"
           token: ${{ secrets.GITHUB_TOKEN }}
           draft: true
+          commit: ${{ github.sha }}
+          # Replace assets on a matching draft, but leave published releases alone.
+          allowUpdates: true
+          skipIfReleaseExists: true
+          updateOnlyUnreleased: true
+          artifactErrorsFailBuild: true
           # Release notes are curated manually alongside docs/changelog.mdx.
+          omitBodyDuringUpdate: true
+          omitNameDuringUpdate: true
           generateReleaseNotes: false
