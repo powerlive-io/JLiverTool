@@ -4656,7 +4656,7 @@ dependencies = [
 
 [[package]]
 name = "jlivertool"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "core-text",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "jlivertool-core"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4736,7 +4736,7 @@ dependencies = [
 
 [[package]]
 name = "jlivertool-ui"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "axum",
