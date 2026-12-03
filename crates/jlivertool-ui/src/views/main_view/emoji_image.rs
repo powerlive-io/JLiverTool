@@ -55,7 +55,9 @@ fn paint_emoji(
         frame = index;
         // Key the timer to the *painted* row: an unrelated redraw doesn't
         // enqueue another wakeup, and scrolling it away drops the task.
-        let wake = window.use_keyed_state(("emoji-wake", row_id), cx, |_, _| None::<Task<()>>);
+        let wake = window.with_id(("emoji", row_id), |window| {
+            window.use_keyed_state(("emoji-wake", image.id.0), cx, |_, _| None::<Task<()>>)
+        });
         if wake.read(cx).is_none() {
             wake.update(cx, |pending, cx| {
                 let delay = cx.background_executor().timer(remaining);
@@ -165,6 +167,25 @@ mod tests {
         w.dispatcher.advance_clock(Duration::from_millis(100));
         w.run_until_parked();
         assert_eq!(painted.get(), (count + 2, 0));
+
+        // A mobile reset can reuse the row ID for a faster animation while
+        // the old image still has 100 ms left on its timer.
+        row.update(w, |row, cx| {
+            let fast = image::Frame::from_parts(
+                image::RgbaImage::new(2, 2),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(20, 1),
+            );
+            row.image = Arc::new(RenderImage::new(vec![fast.clone(), fast]));
+            row.start = cx.background_executor().now();
+            cx.notify();
+        });
+        w.run_until_parked();
+        let count = painted.get().0;
+        w.dispatcher.advance_clock(Duration::from_millis(20));
+        w.run_until_parked();
+        assert_eq!(painted.get(), (count + 1, 1));
 
         w.update(|_, cx| cx.set_reduce_motion(true));
         row.update(w, |_, cx| cx.notify());
