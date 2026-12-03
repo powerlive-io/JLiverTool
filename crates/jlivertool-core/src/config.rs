@@ -224,6 +224,9 @@ pub struct Config {
     #[serde(default = "default_tts_volume")]
     pub tts_volume: f32,
 
+    #[serde(default)]
+    pub obs: crate::obs::ObsConfig,
+
     #[serde(default = "default_auto_update_check")]
     pub auto_update_check: bool,
 
@@ -323,6 +326,7 @@ impl Default for Config {
             tts_gift_enabled: false,
             tts_sc_enabled: false,
             tts_volume: default_tts_volume(),
+            obs: Default::default(),
             auto_update_check: default_auto_update_check(),
             plugin_ws_port: default_plugin_ws_port(),
             plugin_http_port: default_plugin_http_port(),
@@ -413,6 +417,12 @@ impl ConfigStore {
     /// Get the entire config
     pub fn get_config(&self) -> Config {
         self.inner.config.read().clone()
+    }
+
+    /// Keep the OBS password in the private config, not in change notifications.
+    pub fn set_obs(&self, obs: &crate::obs::ObsConfig) -> Result<()> {
+        self.inner.config.write().obs = obs.clone();
+        self.save()
     }
 
     /// Get a specific value by key (supports dot notation)

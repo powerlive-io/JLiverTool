@@ -113,6 +113,9 @@ impl MainView {
                     self.connected = connected;
                     self.update_tray_state();
                 }
+                Event::ObsState(state) => {
+                    self.setting_view.update(cx, |view, cx| view.set_obs_state(state, cx));
+                }
                 Event::LiveStart => {
                     self.live_status = 1;
                     self.update_tray_state();

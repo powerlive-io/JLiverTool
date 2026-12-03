@@ -124,7 +124,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let view = cx.new(|cx| {
             let mut view = SettingView::new(cx);
-            view.active_tab = SettingsTab::Appearance as usize;
+            view.active_tab = SettingsTab::Appearance;
             view.on_theme_change(move |id, _, _| tx.send(id).unwrap());
             view
         });

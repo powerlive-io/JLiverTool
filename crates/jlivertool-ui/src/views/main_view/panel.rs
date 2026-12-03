@@ -30,7 +30,11 @@ pub(crate) struct ViewerUpdate {
     pub sc: Option<RecordUpdate>,
 }
 
-pub(super) fn room_status_row(title: &str, connected: bool) -> gpui::Div {
+pub(super) fn room_status_row(
+    title: &str,
+    connected: bool,
+    control: Option<gpui::AnyElement>,
+) -> gpui::Div {
     use crate::theme::Colors;
     use gpui::{component::h_flex, *};
     h_flex()
@@ -42,24 +46,8 @@ pub(super) fn room_status_row(title: &str, connected: bool) -> gpui::Div {
         .items_center()
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(12.))
-                .text_color(Colors::text_secondary())
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(
-                    if title.is_empty() {
-                        "未连接房间"
-                    } else {
-                        title
-                    }
-                    .to_owned(),
-                ),
-        )
-        .child(
-            div()
                 .id("room-connection")
+                .debug_selector(|| "room-connection".into())
                 .role(Role::Status)
                 .size(px(6.))
                 .flex_shrink_0()
@@ -75,6 +63,17 @@ pub(super) fn room_status_row(title: &str, connected: bool) -> gpui::Div {
                     Colors::error()
                 }),
         )
+        .child(
+            div()
+                .debug_selector(|| "room-title".into())
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(Colors::text_secondary())
+                .truncate()
+                .child(if title.is_empty() { "未连接房间" } else { title }.to_owned()),
+        )
+        .children(control)
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

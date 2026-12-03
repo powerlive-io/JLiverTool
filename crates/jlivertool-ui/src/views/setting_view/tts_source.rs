@@ -410,7 +410,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let settings = cx.new(SettingView::new);
         settings.update(cx, |view, cx| {
-            view.active_tab = 3;
+            view.active_tab = super::SettingsTab::Tts;
             view.set_tts_source(
                 TtsProvider::System,
                 Default::default(),

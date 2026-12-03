@@ -706,8 +706,18 @@ async fn handle_commands(
     let mut gift_query_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut gift_types_task: Option<tokio::task::JoinHandle<()>> = None;
     let update_running = Arc::new(AtomicBool::new(false));
+    let (obs_tx, obs_rx) = tokio_mpsc::unbounded_channel();
+    let obs_events = event_tx.clone();
+    tokio::spawn(jlivertool_core::obs::run(
+        config.read().clone(),
+        obs_rx,
+        move |state| { let _ = obs_events.send(Event::ObsState(state)); },
+    ));
     while let Ok(command) = command_rx.recv() {
         match command {
+            UiCommand::Obs(command) => {
+                let _ = obs_tx.send(command);
+            }
             UiCommand::FetchOnlineGiftTypes {
                 request_id,
                 account_uid,

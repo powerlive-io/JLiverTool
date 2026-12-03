@@ -6,7 +6,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent 
 import { ChartColumn, Gift as GiftIcon, Grid2X2, Menu as MenuIcon, MessageSquare, Pin, Settings, Smartphone, Users, X } from 'lucide-react';
 import { ChatRow } from './window-demos/chat';
 import { GiftCard, SuperChatCard } from './window-demos/cards';
-import { Example, Menu, TrafficLights } from './window-demos/frame';
+import { Example, Menu, RoomStatusRow, TrafficLights } from './window-demos/frame';
 import { chat, gifts, roomTitle, superChats, type ChatLine, type Gift, type SuperChat } from './window-demos/sample';
 
 // The home page and the two guides use the same main window. Its five heavier
@@ -124,7 +124,7 @@ function MainWindow({ start }: { start: Mode }) {
           const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
         }}>{renderFeed()}</div>
         <footer className="native-footer">
-          <div className="native-room-status"><span>{title}</span><i title="已连接（模拟）" aria-label="已连接（模拟）" /></div>
+          <RoomStatusRow title={title} />
           {notice && <div className="demo-note" role="status">{notice}</div>}
           <form className="native-composer" onSubmit={send}>
             {showCommands && <div className="native-commands" id={commandId} role="listbox" aria-label="弹幕命令">

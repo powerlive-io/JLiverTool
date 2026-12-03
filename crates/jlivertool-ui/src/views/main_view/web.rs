@@ -83,7 +83,7 @@ impl Render for PhonePanel {
                     .overflow_hidden()
                     .child(content),
             )
-            .child(room_status_row(&self.room_title, self.connected).bg(surface))
+            .child(room_status_row(&self.room_title, self.connected, None).bg(surface))
     }
 }
 

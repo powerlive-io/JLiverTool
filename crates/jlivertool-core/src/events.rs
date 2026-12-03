@@ -84,6 +84,8 @@ pub enum Event {
     /// Connection status changed
     ConnectionStatus { connected: bool },
 
+    ObsState(crate::obs::ObsState),
+
     /// Login status changed
     LoginStatusChanged {
         logged_in: bool,
@@ -297,6 +299,7 @@ impl EventBus {
             Event::LiveStart => "live_start",
             Event::LiveEnd => "live_end",
             Event::ConnectionStatus { .. } => "connection_status",
+            Event::ObsState(_) => "obs_state",
             Event::LoginStatusChanged { .. } => "login_status_changed",
             Event::OnlineGiftsFetched { .. } => "online_gifts_fetched",
             Event::OnlineGiftTypesFetched { .. } => "online_gift_types_fetched",

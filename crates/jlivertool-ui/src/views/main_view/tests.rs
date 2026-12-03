@@ -34,6 +34,73 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn obs_settings_pick_the_source_for_the_footer_toggle(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+    use jlivertool_core::obs::{Mixer, ObsCommand, ObsConnection, ObsState};
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    main.update(cx, |view, _| view.room_title = "窄窗口中的长房间标题".repeat(12));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    assert!(window.debug_bounds("obs-microphone").is_none());
+    click(window, "main-menu");
+    window.simulate_keystrokes("down down down down enter");
+    let handle = main.read_with(window, |m, _| m.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(handle, window);
+    click(&mut settings, "OBS 设置");
+    assert!(settings.debug_bounds("obs-source").is_none());
+    click(&mut settings, "obs-connect");
+    let next_command = || commands.try_iter().find_map(|c| match c { UiCommand::Obs(c) => Some(c), _ => None });
+    assert!(matches!(next_command(), Some(ObsCommand::Connect(addr)) if addr == ObsConnection::default()));
+
+    let mut mixer = Mixer { session: 17, inputs: [("USB Mic".into(), false)].into(), selected: None };
+    let update = |state, window: &mut VisualTestContext| {
+        events.send(Event::ObsState(state)).unwrap();
+        main.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+    };
+    update(ObsState::Unavailable("OBS 4009".into()), window);
+    assert!(window.debug_bounds("obs-microphone").is_none());
+    click(&mut settings, "obs-password");
+    const PASTED: &str = "Fixture+With/Case=";
+    settings.update(|w, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(PASTED.into()));
+        w.dispatch_action(Box::new(gpui::component::input::Paste), cx);
+    });
+    settings.run_until_parked();
+    click(&mut settings, "obs-connect");
+    assert!(matches!(next_command(), Some(ObsCommand::Connect(addr)) if addr.password == PASTED));
+
+    update(ObsState::Connected(mixer.clone()), window);
+    assert!(window.debug_bounds("obs-microphone").is_none());
+    click(&mut settings, "obs-source");
+    settings.simulate_keystrokes("down enter");
+    settings.run_until_parked();
+    assert!(matches!(next_command(), Some(ObsCommand::Select { session:17, input:Some(name) }) if name == "USB Mic"));
+
+    mixer.selected = Some("USB Mic".into());
+    for (width, muted) in [(350., false), (500., true)] {
+        window.simulate_resize(size(px(width), px(360.)));
+        mixer.inputs.insert("USB Mic".into(), muted);
+        update(ObsState::Connected(mixer.clone()), window);
+        let mic = window.debug_bounds("obs-microphone").unwrap();
+        let dot = window.debug_bounds("room-connection").unwrap();
+        let title = window.debug_bounds("room-title").unwrap();
+        assert!(dot.right() < title.left() && title.right() < mic.left());
+        assert_eq!(dot.left(), window.debug_bounds("danmu-composer").unwrap().left());
+        assert_eq!(mic.right(), window.debug_bounds("send-btn").unwrap().right());
+        assert_eq!(mic.center().y, dot.center().y);
+        click(window, "obs-microphone");
+        assert!(matches!(next_command(), Some(ObsCommand::SetMuted { session:17, input, muted: target }) if input == "USB Mic" && target != muted));
+    }
+    update(ObsState::Disconnected, window);
+    assert!(window.debug_bounds("obs-microphone").is_none());
+    assert_eq!(window.debug_bounds("room-title").unwrap().right(), window.debug_bounds("send-btn").unwrap().right());
+    assert!(settings.debug_bounds("obs-source").is_none());
+}
+
+#[gpui::test]
 fn header_buttons_share_hover_fill_and_show_tooltips(cx: &mut TestAppContext) {
     use gpui::{component::tooltip::Tooltip, hsla, px, size};
     use std::{cell::Cell, rc::Rc, time::Duration};

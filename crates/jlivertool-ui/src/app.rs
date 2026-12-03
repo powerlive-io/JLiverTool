@@ -97,6 +97,8 @@ pub enum UiCommand {
     },
     /// Test TTS
     TestTts,
+    /// Desktop-only control of the user's selected OBS input.
+    Obs(jlivertool_core::obs::ObsCommand),
     /// Refresh plugins list
     RefreshPlugins,
     /// Import plugin from GitHub URL

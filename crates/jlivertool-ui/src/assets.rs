@@ -13,7 +13,7 @@ gpui::assets::icon_assets!(AppIcons, [
     RadioTower, SquarePlay, MessagesSquare, Sparkles, Type, Volume2,
     Speech, Download, Package, BookOpen, Cable, ListFilter, FileText,
     Database, Link, RefreshCw, Layers, Minimize2, Medal, UserRoundPlus,
-    Gift, Ship, Star, MessageSquare, MessageSquareQuote, Bell,
+    Gift, Ship, Star, MessageSquare, MessageSquareQuote, Bell, Mic, MicOff,
 ]);
 
 const ICONS: &[(&str, &[u8])] = &[
