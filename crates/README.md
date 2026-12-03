@@ -125,6 +125,21 @@ cargo bench --locked --profile perf --bench live_history --bench gift_panel -- -
 
 原始样本与估计值在 `target/criterion/`。两次运行应使用相同的采样参数；可在 `--` 后加 `--warm-up-time 1 --measurement-time 3 --sample-size 30` 进行较短的本机对比。
 
+### 原生窗口的 CPU / GPU 占用
+
+macOS 上可以用 Xcode Instruments 测真正的 Metal 窗口，而不是把无头基准的耗时当作 GPU 占用率。在已解锁的桌面运行，测试窗口会自动打开和关闭；请保持其可见，前后使用相同的显示器、刷新率和窗口焦点状态。
+
+```bash
+cargo build --locked --profile perf -p jlivertool-ui --example native_load
+python3 scripts/profile-native.py idle chat emoji dashboard-chat dashboard-emoji > /tmp/native-load.jsonl
+```
+
+输入为本地固定数据：主窗口含 200 条弹幕；`chat` 约每秒新增 20 条，`emoji` 只有一个可见的 5 帧/秒动图；大屏另有 120 条历史 SC。只运行桌面视图，不读取用户配置，不启动网络后端、托盘或插件。每个场景预热 3 秒，再采集 3 段各 3 秒的样本；不要同时运行多个测试窗口。
+
+- `cpu_pct_one_core`：用进程 CPU 时间除以墙钟时间，100% 为占满一个逻辑核。
+- `gpu_active_ms_per_s`：目标 PID 每秒在 GPU 上实际执行的毫秒数，取 Metal `Active` 区间的并集，避免重复计算并行的顶点和片元阶段。不含 WindowServer 或其他进程，不等于整机 GPU 利用率。
+- `submissions_per_s`：目标进程每秒提交的 Metal 命令缓冲数，用来判断是否在重复绘制，不代表显示器刷新率。系统 trace 是临时文件，脚本只输出测试进程的结果。
+
 ### 检查代码
 
 ```bash

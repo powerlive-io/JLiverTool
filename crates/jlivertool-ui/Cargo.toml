@@ -62,6 +62,10 @@ criterion.workspace = true
 name = "gift_panel"
 harness = false
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+tempfile = "3"
+
 [build-dependencies]
 flate2.workspace = true
 sha2 = "0.10"
