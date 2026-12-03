@@ -110,6 +110,36 @@ cargo run --release --locked
 cargo test
 ```
 
+### 性能基准
+
+以下 Criterion 基准只使用临时数据库和 GPUI 无头窗口，不连接直播间、不读取应用数据，也不需要构建手机面板。`perf` 使用优化编译。比较两个版本时，在同一台机器上依次运行，避免同时编译或运行其他基准：
+
+```bash
+cargo bench --locked --profile perf --bench live_history --bench gift_panel -- --save-baseline before
+# 切换到待对比的版本，保留同一个 target 目录
+cargo bench --locked --profile perf --bench live_history --bench gift_panel -- --baseline before
+```
+
+- `live_history`：在含 12 万条弹幕、2,000 名发言人的房间中，测量进房恢复所需的读取、单用户最近 50 条记录（命中与未命中），以及真实文件上逐条提交的写入开销。近 30 分钟有 2 万条弹幕。建库和填充不计时。
+- `gift_panel`：在 400 × 300 的礼物窗口中保留 500 条记录，分别测量数据不变时重绘、追加一条并淘汰最早一条后重绘。包含 GPUI 的布局和绘制准备，不代表 GPU 帧率。
+
+原始样本与估计值在 `target/criterion/`。两次运行应使用相同的采样参数；可在 `--` 后加 `--warm-up-time 1 --measurement-time 3 --sample-size 30` 进行较短的本机对比。
+
+### 原生窗口的 CPU / GPU 占用
+
+macOS 上可以用 Xcode Instruments 测真正的 Metal 窗口，而不是把无头基准的耗时当作 GPU 占用率。在已解锁的桌面运行，测试窗口会自动打开和关闭；请保持其可见，前后使用相同的显示器、刷新率和窗口焦点状态。
+
+```bash
+cargo build --locked --profile perf -p jlivertool-ui --example native_load
+python3 scripts/profile-native.py idle chat emoji dashboard-chat dashboard-emoji > /tmp/native-load.jsonl
+```
+
+输入为本地固定数据：主窗口含 200 条弹幕；`chat` 约每秒新增 20 条，`emoji` 只有一个可见的 5 帧/秒动图；大屏另有 120 条历史 SC。只运行桌面视图，不读取用户配置，不启动网络后端、托盘或插件。每个场景预热 3 秒，再采集 3 段各 3 秒的样本；不要同时运行多个测试窗口。
+
+- `cpu_pct_one_core`：用进程 CPU 时间除以墙钟时间，100% 为占满一个逻辑核。
+- `gpu_active_ms_per_s`：目标 PID 每秒在 GPU 上实际执行的毫秒数，取 Metal `Active` 区间的并集，避免重复计算并行的顶点和片元阶段。不含 WindowServer 或其他进程，不等于整机 GPU 利用率。
+- `submissions_per_s`：目标进程每秒提交的 Metal 命令缓冲数，用来判断是否在重复绘制，不代表显示器刷新率。系统 trace 是临时文件，脚本只输出测试进程的结果。
+
 ### 检查代码
 
 ```bash

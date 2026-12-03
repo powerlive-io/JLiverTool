@@ -118,12 +118,29 @@ fn archive_and_restore_are_single_click_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn filtered_frames_share_rows_and_keep_their_archive_state(cx: &mut TestAppContext) {
+    use std::rc::Rc;
+
+    let view = sample_records(cx);
+    view.update(cx, |view, cx| {
+        let before = view.filtered_gift_list();
+        assert!(Rc::ptr_eq(&before, &view.filtered_gift_list()));
+        view.toggle_archived("captain", cx);
+        let after = view.filtered_gift_list();
+        assert_eq!(after.len(), 1);
+        assert!(Rc::ptr_eq(&before[0], &after[0]));
+        assert_eq!(before[1].id(), "captain");
+        assert!(!before[1].archived());
+    });
+}
+
+#[gpui::test]
 fn only_a_second_click_on_the_same_record_deletes_it(cx: &mut TestAppContext) {
     let view = sample_records(cx);
     let db = Arc::new(Database::in_memory().unwrap());
     view.update(cx, |view, cx| {
         for entry in &view.gift_list {
-            match entry {
+            match entry.as_ref() {
                 GiftEntry::Gift(gift) => db.insert_gift(gift).unwrap(),
                 GiftEntry::Guard(guard) => db.insert_guard(guard).unwrap(),
             }

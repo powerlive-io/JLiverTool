@@ -8,7 +8,7 @@ use std::{
 };
 use web_time::{Duration, Instant};
 
-const MAX_DANMU_COUNT: usize = 200;
+pub(super) const MAX_DANMU_COUNT: usize = 200;
 const TAIL_SLIDE: Duration = Duration::from_millis(160);
 // A burst should catch up immediately rather than animate a screenful of rows.
 const MAX_SLIDING_MESSAGES: usize = 8;

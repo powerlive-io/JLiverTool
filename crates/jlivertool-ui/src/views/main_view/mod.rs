@@ -1023,7 +1023,7 @@ impl MainView {
     }
 
     /// Toggle the main window between the regular content and dashboard.
-    fn toggle_dashboard_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_dashboard_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use jlivertool_core::types::WindowType;
 
         let bounds = window.bounds();

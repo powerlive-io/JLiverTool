@@ -140,6 +140,12 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_danmus_room_timestamp ON danmus(room_id, timestamp DESC)",
             [],
         )?;
+        // The user card asks for the newest 50 rows of one speaker, not the room.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_danmus_room_sender_timestamp
+             ON danmus(room_id, sender_uid, timestamp DESC)",
+            [],
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gifts_room_timestamp ON gifts(room_id, timestamp DESC)",
             [],
@@ -484,62 +490,36 @@ impl Database {
 
     /// Get recent danmus for a room
     pub fn get_recent_danmus(&self, room_id: u64, limit: usize) -> Result<Vec<DanmuMessage>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT sender_uid, sender_uname, sender_face,
-                    medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
-                    content, is_special
-             FROM danmus
-             WHERE room_id = ?1
-             ORDER BY timestamp DESC
-             LIMIT ?2",
-        )?;
-
-        let danmus = stmt
-            .query_map(params![room_id as i64, limit as i64], |row| {
-                Ok(DanmuMessage {
-                    sender: Sender {
-                        uid: row.get::<_, i64>(0)? as u64,
-                        uname: row.get(1)?,
-                        face: row.get(2)?,
-                        medal_info: MedalInfo {
-                            medal_level: row.get::<_, i64>(3)? as u8,
-                            medal_name: row.get(4)?,
-                            anchor_uname: row.get(5)?,
-                            anchor_roomid: row.get::<_, i64>(6)? as u64,
-                            guard_level: row.get::<_, i64>(7)? as u8,
-                            ..Default::default()
-                        },
-                    },
-                    content: row.get(8)?,
-                    is_special: row.get::<_, i64>(9)? != 0,
-                    is_mirror: false,
-                    is_generated: false,
-                    emoji_content: None,
-                    side_index: -1,
-                    reply_uname: None,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(danmus.into_iter().rev().collect())
+        self.get_recent_danmus_since(room_id, i64::MIN, limit)
     }
 
-    /// Get danmus from the last N minutes
+    /// Get all danmus from the last N minutes.
     pub fn get_danmus_since(&self, room_id: u64, minutes: i64) -> Result<Vec<DanmuMessage>> {
+        let since = chrono::Utc::now().timestamp() - minutes * 60;
+        self.get_recent_danmus_since(room_id, since, usize::MAX)
+    }
+
+    /// Return at most `limit` messages at or after `since`, oldest first.
+    pub fn get_recent_danmus_since(
+        &self,
+        room_id: u64,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<DanmuMessage>> {
         let conn = self.conn.lock();
-        let since_timestamp = chrono::Utc::now().timestamp() - (minutes * 60);
         let mut stmt = conn.prepare(
             "SELECT sender_uid, sender_uname, sender_face,
                     medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
                     content, is_special
              FROM danmus
              WHERE room_id = ?1 AND timestamp >= ?2
-             ORDER BY timestamp ASC",
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
         )?;
 
-        let danmus = stmt
-            .query_map(params![room_id as i64, since_timestamp], |row| {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut danmus = stmt
+            .query_map(params![room_id as i64, since, limit], |row| {
                 Ok(DanmuMessage {
                     sender: Sender {
                         uid: row.get::<_, i64>(0)? as u64,
@@ -556,8 +536,8 @@ impl Database {
                     },
                     content: row.get(8)?,
                     is_special: row.get::<_, i64>(9)? != 0,
-                    is_generated: false,
                     is_mirror: false,
+                    is_generated: false,
                     emoji_content: None,
                     side_index: -1,
                     reply_uname: None,
@@ -565,6 +545,7 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        danmus.reverse();
         Ok(danmus)
     }
 
@@ -1102,5 +1083,57 @@ mod tests {
     fn test_database_creation() {
         let db = Database::in_memory().unwrap();
         assert!(db.get_recent_gifts(12345, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_the_latest_rows_inside_the_room_and_time_window() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "WITH seed(room, label, ts) AS (VALUES
+                 (1,'expired',9), (1,'cutoff',10), (1,'a',11),
+                 (1,'b',11), (1,'c',11), (2,'other room',12))
+             INSERT INTO danmus (room_id, sender_uid, sender_uname, sender_face,
+                 medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid,
+                 medal_guard_level, content, timestamp)
+             SELECT room, 7, 'viewer', '', 0, '', '', 0, 0, label, ts FROM seed;",
+        )?;
+        let contents = |limit| -> Result<Vec<_>> {
+            Ok(db.get_recent_danmus_since(1, 10, limit)?
+                .into_iter()
+                .map(|row| row.content)
+                .collect())
+        };
+        assert_eq!(contents(10)?, ["cutoff", "a", "b", "c"]);
+        assert_eq!(contents(2)?, ["b", "c"]);
+        assert!(contents(0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_history_is_indexed_on_reopening_an_existing_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite");
+        {
+            let db = Database::new(&path)?;
+            db.conn.lock().execute_batch(
+                "DROP INDEX idx_danmus_room_sender_timestamp;
+                 INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp) VALUES
+                     (1, 7, 'A', 'first', 10), (1, 7, 'A', 'second', 20),
+                     (2, 7, 'A', 'other room', 40), (1, 8, 'B', 'other user', 40),
+                     (1, 7, 'A', 'last', 30);",
+            )?;
+        }
+        let db = Database::new(&path)?;
+        assert!(db.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_danmus_room_sender_timestamp')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            db.get_danmus_by_user(1, 7, 2)?,
+            [("last".into(), 30), ("second".into(), 20)]
+        );
+        assert!(db.get_danmus_by_user(1, 9, 50)?.is_empty());
+        Ok(())
     }
 }
