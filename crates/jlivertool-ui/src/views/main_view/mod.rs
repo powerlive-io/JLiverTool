@@ -24,6 +24,8 @@ mod event_processing;
 #[cfg(not(target_family = "wasm"))]
 mod mobile_window;
 #[cfg(not(target_family = "wasm"))]
+mod mute_indicator;
+#[cfg(not(target_family = "wasm"))]
 mod render;
 #[cfg(test)]
 mod tests;
@@ -132,6 +134,7 @@ pub struct MainView {
     pending_click_through: Arc<AtomicBool>,
     // Window handles for single-instance windows
     settings_window: Option<AnyWindowHandle>,
+    mute_indicator: Option<WindowHandle<mute_indicator::MuteIndicator>>,
     gift_window: Option<AnyWindowHandle>,
     superchat_window: Option<AnyWindowHandle>,
     statistics_window: Option<AnyWindowHandle>,
@@ -497,6 +500,7 @@ impl MainView {
             click_through: false,
             pending_click_through: Arc::new(AtomicBool::new(false)),
             settings_window: None,
+            mute_indicator: None,
             gift_window: None,
             superchat_window: None,
             statistics_window: None,
@@ -520,6 +524,8 @@ impl MainView {
             logged_in_uid: None,
             pending_open_settings: Arc::new(AtomicBool::new(false)),
         };
+
+        cx.on_release(Self::close_mute_indicator).detach();
 
         // Start a timer to periodically check for new events from the backend
         // Only triggers re-render when has_events flag is set

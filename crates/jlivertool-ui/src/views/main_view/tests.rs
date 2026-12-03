@@ -93,11 +93,71 @@ fn obs_settings_pick_the_source_for_the_footer_toggle(cx: &mut TestAppContext) {
         assert_eq!(mic.center().y, dot.center().y);
         click(window, "obs-microphone");
         assert!(matches!(next_command(), Some(ObsCommand::SetMuted { session:17, input, muted: target }) if input == "USB Mic" && target != muted));
+        // A click is a request, not confirmation that the mixer has changed.
+        assert_eq!(main.read_with(window, |m, _| m.mute_indicator.is_some()), muted);
     }
     update(ObsState::Disconnected, window);
     assert!(window.debug_bounds("obs-microphone").is_none());
     assert_eq!(window.debug_bounds("room-title").unwrap().right(), window.debug_bounds("send-btn").unwrap().right());
     assert!(settings.debug_bounds("obs-source").is_none());
+}
+
+#[gpui::test]
+fn mute_indicator_follows_obs_even_with_the_main_window_hidden(cx: &mut TestAppContext) {
+    use gpui::{px, WindowVisibility};
+    use jlivertool_core::obs::{Mixer, ObsState};
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    use std::time::Duration;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, _) = mpsc::channel();
+    let pending = Arc::new(AtomicBool::new(false));
+    let main = cx.new(|cx| MainView::new(rx, tx, pending.clone(), cx));
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    window.simulate_visibility_change(WindowVisibility::Hidden);
+
+    let publish = |state| {
+        events.send(Event::ObsState(state)).unwrap();
+        pending.store(true, Ordering::Relaxed);
+        window.dispatcher.advance_clock(Duration::from_millis(200));
+        window.run_until_parked();
+        main.read_with(window, |m, _| m.mute_indicator)
+    };
+    let connected = |selected: Option<&str>, mic_muted| {
+        ObsState::Connected(Mixer {
+            session: 1,
+            selected: selected.map(str::to_owned),
+            inputs: [("Mic".into(), mic_muted), ("Desktop".into(), false)].into(),
+        })
+    };
+    let muted = || connected(Some("Mic"), true);
+    let handle = publish(muted()).unwrap();
+    let mut indicator = VisualTestContext::from_window(handle.into(), window);
+    indicator.update(|w, cx| {
+        assert_eq!(w.bounds().center(), cx.primary_display().unwrap().bounds().center());
+        assert!(w.bounds().size.width >= px(200.));
+    });
+    assert_eq!(publish(muted()), Some(handle));
+
+    for state in [
+        connected(Some("Mic"), false),
+        connected(Some("Desktop"), true),
+        connected(None, true),
+        connected(Some("Removed mic"), true),
+        ObsState::Unavailable("offline".into()),
+        ObsState::Connecting,
+        ObsState::Disconnected,
+    ] {
+        let handle = publish(muted()).unwrap();
+        assert!(publish(state).is_none());
+        assert!(!window.windows().contains(&handle.into()));
+    }
+
+    let handle = publish(muted()).unwrap();
+    drop(main);
+    window.update(|w, _| w.remove_window());
+    assert!(!window.windows().contains(&handle.into()));
 }
 
 #[gpui::test]
