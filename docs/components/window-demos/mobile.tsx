@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { QrCode, Smartphone, X } from 'lucide-react';
-import { Example } from './frame';
+import { Example, RoomStatusRow } from './frame';
 import { ChatRow } from './chat';
 import { GiftCard, SuperChatCard } from './cards';
 import { chat, gifts, roomTitle, superChats } from './sample';
@@ -35,7 +35,7 @@ function PhoneShare() {
             : tab === '礼物' ? gifts.map(g => <GiftCard key={g.id} gift={g} />)
             : superChats.map(sc => <SuperChatCard key={sc.id} sc={sc} />)}
         </div>
-        <div className="native-room-status"><span>{roomTitle}</span><i title="已连接（模拟）" /></div>
+        <RoomStatusRow title={roomTitle} />
       </> : <p className="demo-empty" role="status">连接已中断，请重新扫码。</p>}
     </section>
   </div>;

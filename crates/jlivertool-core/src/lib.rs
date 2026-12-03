@@ -20,6 +20,8 @@ pub mod events;
 #[cfg(not(target_family = "wasm"))]
 pub mod feedback;
 pub mod messages;
+#[cfg(not(target_family = "wasm"))]
+pub mod obs;
 pub mod protobuf;
 #[cfg(not(target_family = "wasm"))]
 pub mod tts;

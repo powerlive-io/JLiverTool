@@ -1,5 +1,6 @@
 //! Settings view
 
+mod obs;
 mod theme_picker;
 mod tts_source;
 use crate::components::{draggable_area, render_window_controls, QrCodeView};
@@ -105,12 +106,13 @@ pub struct SettingView {
     // Merge settings
     merge_settings: Arc<RwLock<MergeSettings>>,
     // Active tab
-    active_tab: usize,
+    active_tab: SettingsTab,
     // TTS callbacks
     on_tts_enabled_change: Option<TtsEnabledCallback>,
     on_tts_volume_change: Option<FloatCallback>,
     on_tts_test: Option<SimpleCallback>,
     tts_source: tts_source::TtsSource,
+    obs: obs::ObsSettings,
     // Plugin management
     plugins: Arc<RwLock<Vec<PluginInfo>>>,
     on_plugin_open: Option<PluginOpenCallback>,
@@ -158,13 +160,14 @@ pub enum UpdateStatus {
 /// Tab definition
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Basic = 0,
-    Window = 1,
-    Appearance = 2,
-    Tts = 3,
-    Plugin = 4,
-    Advanced = 5,
-    About = 6,
+    Basic,
+    Window,
+    Appearance,
+    Tts,
+    Obs,
+    Plugin,
+    Advanced,
+    About,
 }
 
 impl SettingsTab {
@@ -174,6 +177,7 @@ impl SettingsTab {
             Self::Window => IconName::PanelTop,
             Self::Appearance => IconName::Palette,
             Self::Tts => IconName::AudioLines,
+            Self::Obs => IconName::Mic,
             Self::Plugin => IconName::Blocks,
             Self::Advanced => IconName::SlidersHorizontal,
             Self::About => IconName::Info,
@@ -186,6 +190,7 @@ impl SettingsTab {
             Self::Window => "窗口设置",
             Self::Appearance => "外观设置",
             Self::Tts => "TTS 设置",
+            Self::Obs => "OBS 设置",
             Self::Plugin => "插件管理",
             Self::Advanced => "高级设置",
             Self::About => "关于",
@@ -198,6 +203,7 @@ impl SettingsTab {
             Self::Window,
             Self::Appearance,
             Self::Tts,
+            Self::Obs,
             Self::Plugin,
             Self::Advanced,
             Self::About,
@@ -330,11 +336,12 @@ impl SettingView {
             on_font_size_change: None,
             rtmp_info: Arc::new(RwLock::new(None)),
             merge_settings: Arc::new(RwLock::new(MergeSettings::default())),
-            active_tab: 0,
+            active_tab: SettingsTab::Basic,
             on_tts_enabled_change: None,
             on_tts_volume_change: None,
             on_tts_test: None,
             tts_source: Default::default(),
+            obs: Default::default(),
             plugins: Arc::new(RwLock::new(Vec::new())),
             on_plugin_open: None,
             on_open_plugins_folder: None,
@@ -1650,26 +1657,16 @@ impl SettingView {
 
     fn render_tab_content(
         &mut self,
-        tab_index: usize,
+        tab: SettingsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tab = match tab_index {
-            0 => SettingsTab::Basic,
-            1 => SettingsTab::Window,
-            2 => SettingsTab::Appearance,
-            3 => SettingsTab::Tts,
-            4 => SettingsTab::Plugin,
-            5 => SettingsTab::Advanced,
-            6 => SettingsTab::About,
-            _ => SettingsTab::Basic,
-        };
-
         match tab {
             SettingsTab::Basic => self.render_basic_tab(window, cx).into_any_element(),
             SettingsTab::Window => self.render_window_tab(cx).into_any_element(),
             SettingsTab::Appearance => self.render_appearance_tab(window, cx).into_any_element(),
             SettingsTab::Tts => self.render_tts_tab(cx, window).into_any_element(),
+            SettingsTab::Obs => self.render_obs_tab(window, cx).into_any_element(),
             SettingsTab::Plugin => self.render_plugin_tab(window, cx).into_any_element(),
             SettingsTab::Advanced => self.render_advanced_tab(cx).into_any_element(),
             SettingsTab::About => self.render_about_tab(cx).into_any_element(),
@@ -3636,7 +3633,7 @@ impl Render for SettingView {
                             .gap_1()
                             .children(
                                 SettingsTab::all().into_iter().enumerate().map(|(idx, tab)| {
-                                    let is_active = idx == active_tab;
+                                    let is_active = tab == active_tab;
                                     let icon_color = if is_active {
                                         Colors::accent()
                                     } else {
@@ -3664,7 +3661,7 @@ impl Render for SettingView {
                                         .child(Icon::new(tab.icon()).size(px(16.0)).text_color(icon_color))
                                         .child(tab.name())
                                         .on_click(cx.listener(move |this, _event, _window, cx| {
-                                            this.active_tab = idx;
+                                            this.active_tab = tab;
                                             cx.notify();
                                         }))
                                 }),
@@ -3770,7 +3767,7 @@ mod update_tests {
         let (tx, rx) = mpsc::channel();
         let (settings, cx) = cx.add_window_view(|_, cx| SettingView::new(cx));
         settings.update(cx, |settings, cx| {
-            settings.active_tab = 6;
+            settings.active_tab = super::SettingsTab::About;
             settings.on_check_update(move |_, _| { tx.send(()).unwrap(); });
             settings.set_update_status(UpdateStatus::UpdateAvailable {
                 version: "9.0.0".into(),
@@ -3795,7 +3792,7 @@ mod update_tests {
         });
         let settings = settings.unwrap();
         settings.update(cx, |settings, cx| {
-            settings.active_tab = 6;
+            settings.active_tab = super::SettingsTab::About;
             cx.notify();
         });
         cx.run_until_parked();

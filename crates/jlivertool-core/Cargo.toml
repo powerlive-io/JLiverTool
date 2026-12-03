@@ -25,6 +25,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 # WebSocket
 tokio-tungstenite = { workspace = true }
+# This client series supports OBS 28 and the original v5 input-name protocol.
+obws = { version = "0.11.5", features = ["events"] }
 
 # Compression
 flate2 = { workspace = true }

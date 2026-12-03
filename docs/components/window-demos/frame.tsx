@@ -9,6 +9,12 @@ export function TrafficLights() {
   return <span className="native-traffic-lights" aria-hidden="true"><i /><i /><i /></span>;
 }
 
+export function RoomStatusRow({ title, children }: { title: string; children?: ReactNode }) {
+  return <div className="native-room-status">
+    <i role="img" title="已连接直播间（模拟）" aria-label="已连接直播间（模拟）" /><span>{title}</span>{children}
+  </div>;
+}
+
 /** Each example is a separate, resettable local session, not a connection to the app. */
 export function Example({ title, hint, children, ownTitlebar = false, home = false }: {
   title: string; hint: string; children: ReactNode; ownTitlebar?: boolean; home?: boolean;

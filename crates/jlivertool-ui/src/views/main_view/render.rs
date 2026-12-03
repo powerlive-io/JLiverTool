@@ -397,6 +397,40 @@ impl MainView {
             })
     }
 
+    fn microphone_button(&self, cx: &App) -> Option<AnyElement> {
+        let (session, name, muted) = self.setting_view.read(cx).obs_microphone()?;
+        let input = name.to_owned();
+        let tx = self.command_tx.clone();
+        let action = if muted { "取消静音" } else { "静音" };
+        let color = if muted { Colors::error() } else { Colors::text_secondary() };
+        let style = ButtonCustomVariant::new(cx)
+            .color(if muted { color } else { transparent_black() })
+            .foreground(color)
+            .hover(Colors::bg_hover())
+            .active(Colors::bg_hover());
+        Some(
+            Button::new("obs-microphone")
+                .debug_selector(|| "obs-microphone".into())
+                .custom(style)
+                .size(px(24.))
+                .px_0()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .icon(if muted { IconName::MicOff } else { IconName::Mic })
+                .toggled(muted)
+                .accessibility_label(format!("静音 OBS 麦克风：{name}"))
+                .tooltip(format!("{action}：{name}"))
+                .on_click(move |_, _, _| {
+                    let _ = tx.send(UiCommand::Obs(jlivertool_core::obs::ObsCommand::SetMuted {
+                        session,
+                        input: input.clone(),
+                        muted: !muted,
+                    }));
+                })
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_footer(
         &mut self,
         window: &mut Window,
@@ -537,7 +571,11 @@ impl MainView {
             .relative()
             .w_full()
             .child(backdrop)
-            .child(super::panel::room_status_row(&self.room_title, self.connected))
+            .child(super::panel::room_status_row(
+                &self.room_title,
+                self.connected,
+                self.microphone_button(cx),
+            ))
             .when(!self.row_options.lite_mode, |el| el.child(
                 div()
                     .relative()

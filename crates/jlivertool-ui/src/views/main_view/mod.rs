@@ -204,6 +204,7 @@ impl MainView {
         let entity_stats = entity.clone();
 
         setting_view.update(cx, |view, _cx| {
+            view.set_obs_commands(command_tx.clone());
             view.on_qr_login(move |_window, _cx| {
                 let _ = tx_login.send(UiCommand::RequestQrLogin);
             });
@@ -528,7 +529,9 @@ impl MainView {
                 // Only notify if there are pending events
                 if has_events.swap(false, Ordering::Relaxed) {
                     let result = cx.update(|cx| {
-                        view.update(cx, |_, cx| {
+                        view.update(cx, |view, cx| {
+                            // Settings may be visible while the main window is hidden.
+                            view.process_events(cx);
                             cx.notify();
                         })
                     });
@@ -597,6 +600,7 @@ impl MainView {
     ) {
         let cfg = config.read().get_config();
         self.setting_view.update(cx, |view, cx| {
+            view.load_obs_connection(cfg.obs.connection);
             view.set_tts_source(
                 cfg.tts_provider,
                 cfg.tts_aliyun,

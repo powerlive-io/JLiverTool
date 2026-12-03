@@ -2,15 +2,15 @@
 
 import Link from 'next/link';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { AudioLines, Blocks, Check, Info, Palette, PanelTop, Settings, SlidersHorizontal } from 'lucide-react';
-import { Example } from './frame';
+import { AudioLines, Blocks, Check, Info, Mic, MicOff, Palette, PanelTop, Settings, SlidersHorizontal } from 'lucide-react';
+import { Example, RoomStatusRow } from './frame';
 import { ChatRow } from './chat';
 import { GiftCard } from './cards';
 import { chat, gifts, roomTitle } from './sample';
 
 const sections = [
   ['基础设置', Settings], ['窗口设置', PanelTop], ['外观设置', Palette], ['TTS 设置', AudioLines],
-  ['插件管理', Blocks], ['高级设置', SlidersHorizontal], ['关于', Info],
+  ['OBS 设置', Mic], ['插件管理', Blocks], ['高级设置', SlidersHorizontal], ['关于', Info],
 ] as const;
 const themes = [
   { name: 'Dracula', bg: '#191a21', text: '#eaece9', accent: '#b897eb' },
@@ -85,6 +85,24 @@ function VoicePanel({ active }: { active: boolean }) {
   </>;
 }
 
+function ObsPanel() {
+  const [connected, setConnected] = useState(false);
+  const [source, setSource] = useState('');
+  const [muted, setMuted] = useState<Record<string, boolean>>({});
+  const Icon = muted[source] ? MicOff : Mic;
+  return <div className="demo-box"><strong>连接 OBS Studio</strong>
+    <p>这里只演示操作，不连接真实 OBS，也不需要输入密码。</p>
+    <button type="button" onClick={() => setConnected(!connected)}>{connected ? '断开连接' : '连接示例 OBS'}</button>
+    {connected && <div className="demo-fields"><label>麦克风源<select value={source} onChange={e => setSource(e.target.value)}>
+      <option value="">选择 OBS 音频源</option><option>USB 麦克风</option><option>桌面音频</option>
+    </select></label></div>}
+    {connected && source && <RoomStatusRow title={roomTitle}>
+      <button className="native-tool" type="button" aria-pressed={!!muted[source]} aria-label={`静音 OBS 麦克风：${source}`}
+        title={`${muted[source] ? '取消静音' : '静音'}：${source}`} onClick={() => setMuted({ ...muted, [source]: !muted[source] })}>
+        <Icon size={16} /></button></RoomStatusRow>}
+  </div>;
+}
+
 const pluginURL = 'https://github.com/powerlive-io/JLiverTool/tree/master/plugins/wordcloud';
 function PluginPanel() {
   const [url, setURL] = useState(pluginURL);
@@ -140,6 +158,7 @@ function SettingsWindow() {
           {!lite && <div className="demo-preview-composer">发送弹幕，或输入 / 查看命令</div>}
         </div></>}
       <div hidden={tab !== 'TTS 设置'}><VoicePanel active={tab === 'TTS 设置'} /></div>
+      <div hidden={tab !== 'OBS 设置'}><ObsPanel /></div>
       <div hidden={tab !== '插件管理'}><PluginPanel /></div>
       {tab === '高级设置' && <div className="demo-box"><strong>弹幕数量限制</strong>
         <div className="demo-toolbar" role="group" aria-label="主窗口最大弹幕数">{[50, 100, 200, 500, 1000].map(n =>
