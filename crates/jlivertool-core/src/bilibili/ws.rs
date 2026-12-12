@@ -8,18 +8,20 @@
 //! - Ver 3: Brotli compressed
 
 use crate::bilibili::api::DanmuHost;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-use tokio::time::{interval, timeout, Duration};
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-use tracing::{debug, error, info, warn};
+use tokio::sync::{mpsc, Notify};
+use tokio::time::{interval, timeout, Duration, MissedTickBehavior};
+use tokio_tungstenite::{
+    connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream,
+};
+use tracing::{debug, info, warn};
 
 // Thread-local buffer pool for decompression to reduce allocations
 thread_local! {
@@ -148,16 +150,23 @@ impl BiliWsMessage {
         let op = MessageOp::try_from(Self::read_u32_be(&self.buffer, 8))?;
         let seq = Self::read_u32_be(&self.buffer, 12);
 
+        if header_len != 16 {
+            bail!("Invalid WebSocket header length: {header_len}");
+        }
+        let data = self
+            .buffer
+            .get(header_len as usize..packet_len as usize)
+            .context("Invalid WebSocket packet length")?;
         let mut body = Vec::new();
 
         match op {
             MessageOp::AuthReply => {
-                debug!("Received auth reply");
+                body.push(serde_json::from_slice(data).context("Invalid WebSocket auth reply")?);
             }
             MessageOp::KeepAliveReply => {
                 debug!("Received keepalive reply");
-                if self.buffer.len() >= 20 {
-                    let count = Self::read_u32_be(&self.buffer, 16);
+                if data.len() >= 4 {
+                    let count = Self::read_u32_be(data, 0);
                     body.push(serde_json::json!({ "count": count }));
                 }
             }
@@ -170,20 +179,17 @@ impl BiliWsMessage {
 
                 match ver {
                     WsBodyVer::Normal => {
-                        let data = &self.buffer[header_len as usize..packet_len as usize];
                         if let Ok(json) = serde_json::from_slice(data) {
                             body.push(json);
                         }
                     }
                     WsBodyVer::Deflate => {
-                        let compressed = &self.buffer[header_len as usize..packet_len as usize];
-                        if let Ok(decompressed) = Self::inflate_deflate(compressed) {
+                        if let Ok(decompressed) = Self::inflate_deflate(data) {
                             body = Self::parse_decompressed(&decompressed);
                         }
                     }
                     WsBodyVer::Brotli => {
-                        let compressed = &self.buffer[header_len as usize..packet_len as usize];
-                        if let Ok(decompressed) = Self::inflate_brotli(compressed) {
+                        if let Ok(decompressed) = Self::inflate_brotli(data) {
                             body = Self::parse_decompressed(&decompressed);
                         }
                     }
@@ -289,7 +295,7 @@ impl BiliWsMessage {
 /// WebSocket event
 #[derive(Debug, Clone)]
 pub enum WsEvent {
-    /// Connection established
+    /// Connection ready, emitted only after successful authentication
     Connected,
     /// Authentication successful
     Authenticated,
@@ -307,7 +313,22 @@ pub enum WsEvent {
 pub struct BiliWebSocket {
     ws_info: WsInfo,
     event_tx: mpsc::UnboundedSender<WsEvent>,
-    is_running: std::sync::atomic::AtomicBool,
+    connected: AtomicBool,
+    disconnect: Notify,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(70);
+
+// Also reset the public state when the caller aborts the connection task.
+struct ConnectionGuard<'a>(&'a BiliWebSocket);
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.connected.store(false, Ordering::SeqCst);
+        let _ = self.0.event_tx.send(WsEvent::Disconnected);
+    }
 }
 
 impl BiliWebSocket {
@@ -318,7 +339,8 @@ impl BiliWebSocket {
         let client = Self {
             ws_info,
             event_tx,
-            is_running: std::sync::atomic::AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            disconnect: Notify::new(),
         };
 
         (client, event_rx)
@@ -326,24 +348,29 @@ impl BiliWebSocket {
 
     /// Start the WebSocket connection
     pub async fn connect(&self) -> Result<()> {
-        // Reset the flag on cancellation and handshake errors as well as EOF.
-        struct DisconnectOnDrop<'a>(&'a BiliWebSocket);
-        impl Drop for DisconnectOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.disconnect();
-            }
-        }
-        let _disconnect = DisconnectOnDrop(self);
-        self.is_running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (result, _) = self.connect_once().await;
+        result
+    }
 
+    /// Report whether this attempt authenticated, even if the session later failed.
+    async fn connect_once(&self) -> (Result<()>, bool) {
+        let _guard = ConnectionGuard(self);
+        let result = tokio::select! {
+            biased;
+            _ = self.disconnect.notified() => Ok(()),
+            result = self.run_session() => result,
+        };
+        if let Err(err) = &result {
+            let _ = self.event_tx.send(WsEvent::Error(err.to_string()));
+        }
+        (result, self.is_connected())
+    }
+
+    async fn authenticate(&self) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
         let url = &self.ws_info.server;
         info!("Connecting to WebSocket: {}", url);
 
-        let (ws_stream, _) = connect_async(url).await?;
-        let (mut write, mut read) = ws_stream.split();
-
-        let _ = self.event_tx.send(WsEvent::Connected);
+        let (mut socket, _) = connect_async(url).await?;
 
         // Send auth message
         let auth_info = serde_json::json!({
@@ -357,132 +384,106 @@ impl BiliWebSocket {
         });
 
         let auth_msg = BiliWsMessage::new(MessageOp::Auth, &auth_info.to_string());
-        write.send(Message::Binary(auth_msg.into_bytes())).await?;
-
-        // Keep both halves in this future: cancelling a room must also drop
-        // the heartbeat writer. The first interval tick is immediate.
-        let mut heartbeat = interval(Duration::from_secs(30));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let event_tx = &self.event_tx;
-        while self.is_connected() {
-            let msg = tokio::select! {
-                _ = heartbeat.tick() => {
-                    let packet = BiliWsMessage::new(MessageOp::KeepAlive, "");
-                    if let Err(e) = write.send(Message::Binary(packet.into_bytes())).await {
-                        let _ = event_tx.send(WsEvent::Error(e.to_string()));
-                        break;
+        socket.send(Message::Binary(auth_msg.into_bytes())).await?;
+        while let Some(msg) = socket.next().await {
+            match msg? {
+                Message::Binary(data) => {
+                    let pack = BiliWsMessage::from_buffer(data).parse()?;
+                    if pack.op != MessageOp::AuthReply {
+                        continue;
                     }
-                    continue;
-                }
-                msg = read.next() => match msg {
-                    Some(msg) => msg,
-                    None => break,
-                }
-            };
-            match msg {
-                Ok(Message::Binary(data)) => {
-                    let ws_msg = BiliWsMessage::from_buffer(data);
-                    match ws_msg.parse() {
-                        Ok(pack) => {
-                            match pack.op {
-                                MessageOp::AuthReply => {
-                                    let _ = event_tx.send(WsEvent::Authenticated);
-                                }
-                                MessageOp::KeepAliveReply => {
-                                    if let Some(count_json) = pack.body.first() {
-                                        if let Some(count) =
-                                            count_json.get("count").and_then(|v| v.as_u64())
-                                        {
-                                            let _ =
-                                                event_tx.send(WsEvent::HeartbeatReply(count as u32));
-                                        }
-                                    }
-                                }
-                                MessageOp::SendMsgReply => {
-                                    for body in pack.body {
-                                        let _ = event_tx.send(WsEvent::Message(body));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to parse WebSocket message: {}", e);
-                        }
+                    let code = pack
+                        .body
+                        .first()
+                        .and_then(|body| body["code"].as_i64())
+                        .context("Missing or invalid WebSocket auth code")?;
+                    if code != 0 {
+                        bail!("WebSocket authentication failed (code {code})");
                     }
+                    return Ok(socket);
                 }
-                Ok(Message::Close(_)) => {
-                    info!("WebSocket closed by server");
-                    break;
-                }
-                Err(e) => {
-                    error!("WebSocket error: {}", e);
-                    let _ = event_tx.send(WsEvent::Error(e.to_string()));
-                    break;
-                }
+                Message::Close(_) => break,
                 _ => {}
             }
         }
+        bail!("WebSocket closed before authentication")
+    }
 
-        let _ = self.event_tx.send(WsEvent::Disconnected);
+    async fn run_session(&self) -> Result<()> {
+        let socket = timeout(CONNECT_TIMEOUT, self.authenticate())
+            .await
+            .context("WebSocket connection or authentication timed out")??;
+        self.connected.store(true, Ordering::SeqCst);
+        let _ = self.event_tx.send(WsEvent::Connected);
+        let _ = self.event_tx.send(WsEvent::Authenticated);
 
-        Ok(())
+        // Neither half may outlive this future. The first interval tick is immediate.
+        let (mut write, mut read) = socket.split();
+        let heartbeats = async {
+            let mut ticks = interval(HEARTBEAT_INTERVAL);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let packet = BiliWsMessage::new(MessageOp::KeepAlive, "");
+                write.send(Message::Binary(packet.into_bytes())).await?;
+            }
+        };
+        let receive = async {
+            while let Some(msg) = timeout(IDLE_TIMEOUT, read.next())
+                .await
+                .context("WebSocket idle timeout")?
+            {
+                let data = match msg? {
+                    Message::Binary(data) => data,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                let pack = match BiliWsMessage::from_buffer(data).parse() {
+                    Ok(pack) => pack,
+                    Err(err) => {
+                        warn!("Failed to parse WebSocket message: {}", err);
+                        continue;
+                    }
+                };
+                match pack.op {
+                    MessageOp::KeepAliveReply => {
+                        if let Some(count) =
+                            pack.body.first().and_then(|body| body["count"].as_u64())
+                        {
+                            let _ = self.event_tx.send(WsEvent::HeartbeatReply(count as u32));
+                        }
+                    }
+                    MessageOp::SendMsgReply => {
+                        for body in pack.body {
+                            let _ = self.event_tx.send(WsEvent::Message(body));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = heartbeats => result,
+            result = receive => result,
+        }
     }
 
     /// Disconnect the WebSocket
     pub fn disconnect(&self) {
-        self.is_running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.disconnect.notify_waiters();
     }
 
     /// Check if connected
     pub fn is_connected(&self) -> bool {
-        self.is_running.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn cancelling_connection_releases_heartbeat_writer() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (client, _events) = BiliWebSocket::new(WsInfo {
-            server: format!("ws://{}", listener.local_addr().unwrap()),
-            room_id: 1,
-            uid: 0,
-            token: String::new(),
-            buvid: String::new(),
-        });
-        let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for op in [MessageOp::Auth, MessageOp::KeepAlive] {
-                let Message::Binary(packet) = socket.next().await.unwrap().unwrap() else {
-                    panic!("expected binary packet");
-                };
-                assert_eq!(BiliWsMessage::read_u32_be(&packet, 8), op as u32);
-            }
-            socket
-        };
-        let mut socket = tokio::select! {
-            result = client.connect() => panic!("unexpected disconnect: {result:?}"),
-            result = timeout(Duration::from_secs(3), server) => result.unwrap(),
-        };
-        assert!(!client.is_connected());
-        // No close handshake on cancellation: EOF or a reset is expected.
-        let next = timeout(Duration::from_secs(1), socket.next()).await.unwrap();
-        assert!(matches!(next, None | Some(Err(_) | Ok(Message::Close(_)))));
+        self.connected.load(Ordering::SeqCst)
     }
 }
 
 /// Managed WebSocket connection with auto-reconnect
 pub struct ManagedBiliWebSocket {
-    ws_info: WsInfo,
-    event_tx: mpsc::UnboundedSender<WsEvent>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
+    client: BiliWebSocket,
+    stop: Notify,
 }
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(200);
@@ -490,70 +491,41 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
 impl ManagedBiliWebSocket {
     pub fn new(ws_info: WsInfo) -> (Self, mpsc::UnboundedReceiver<WsEvent>) {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-        let client = Self {
-            ws_info,
-            event_tx,
-            is_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-
-        (client, event_rx)
+        let (client, events) = BiliWebSocket::new(ws_info);
+        (
+            Self {
+                client,
+                stop: Notify::new(),
+            },
+            events,
+        )
     }
 
     /// Start connection with auto-reconnect
     pub async fn run(&self) {
-        self.is_running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::select! {
+            biased;
+            _ = self.stop.notified() => {},
+            _ = self.reconnect_loop() => {},
+        }
+    }
+
+    async fn reconnect_loop(&self) {
         let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
 
-        while self.is_running.load(std::sync::atomic::Ordering::SeqCst) {
-            let (ws, mut rx) = BiliWebSocket::new(self.ws_info.clone());
-
-            // Forward events
-            let event_tx = self.event_tx.clone();
-            let authenticated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let authenticated_for_events = authenticated.clone();
-            let forward_handle = tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if matches!(event, WsEvent::Authenticated) {
-                        authenticated_for_events
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if event_tx.send(event).is_err() {
-                        break;
-                    }
-                }
-            });
-
-            // Run connection
-            if let Err(e) = ws.connect().await {
-                error!("WebSocket connection error: {}", e);
-                let _ = self.event_tx.send(WsEvent::Error(e.to_string()));
-            }
-
-            forward_handle.abort();
-
-            // Check if we should reconnect
-            if !self.is_running.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-
-            if authenticated.load(std::sync::atomic::Ordering::Relaxed) {
+        loop {
+            let (_, authenticated) = self.client.connect_once().await;
+            if authenticated {
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
             }
             info!("Reconnecting in {:?}...", reconnect_delay);
             tokio::time::sleep(reconnect_delay).await;
-            reconnect_delay = std::cmp::min(
-                reconnect_delay.saturating_mul(2),
-                MAX_RECONNECT_DELAY,
-            );
+            reconnect_delay = std::cmp::min(reconnect_delay.saturating_mul(2), MAX_RECONNECT_DELAY);
         }
     }
 
     pub fn stop(&self) {
-        self.is_running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.stop.notify_waiters();
     }
 }
 
@@ -637,5 +609,165 @@ pub async fn select_best_danmu_host(hosts: &[DanmuHost]) -> Option<DanmuHost> {
             format!("{}:{}", hosts[0].host, hosts[0].wss_port)
         );
         Some(hosts[0].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::time::{advance, pause, resume};
+    use tokio_tungstenite::accept_async;
+
+    // Keep real time running during loopback I/O so Tokio cannot auto-advance
+    // to the next timeout while waiting for the OS to deliver a packet.
+    async fn elapse(duration: Duration) {
+        pause();
+        advance(duration).await;
+        resume();
+    }
+
+    struct TestConnection {
+        client: Arc<BiliWebSocket>,
+        events: mpsc::UnboundedReceiver<WsEvent>,
+        task: tokio::task::JoinHandle<Result<()>>,
+        server: WebSocketStream<TcpStream>,
+    }
+
+    impl TestConnection {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, events) = BiliWebSocket::new(WsInfo {
+                server: format!("ws://{}", listener.local_addr().unwrap()),
+                room_id: 1,
+                uid: 0,
+                token: String::new(),
+                buvid: String::new(),
+            });
+            let client = Arc::new(client);
+            let ws = client.clone();
+            let task = tokio::spawn(async move { ws.connect().await });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = accept_async(stream).await.unwrap();
+            let auth = server.next().await.unwrap().unwrap();
+            assert_eq!(
+                BiliWsMessage::from_buffer(auth.into_data())
+                    .parse()
+                    .unwrap()
+                    .op,
+                MessageOp::Auth
+            );
+            Self {
+                client,
+                events,
+                task,
+                server,
+            }
+        }
+
+        async fn reply(&mut self, body: &str) {
+            let packet = BiliWsMessage::new(MessageOp::AuthReply, body);
+            self.server
+                .send(Message::Binary(packet.into_bytes()))
+                .await
+                .unwrap();
+        }
+
+        async fn next_event(&mut self) -> WsEvent {
+            timeout(Duration::from_secs(2), self.events.recv())
+                .await
+                .expect("WebSocket event timed out")
+                .expect("WebSocket event channel closed")
+        }
+
+        async fn authenticate(&mut self) {
+            self.reply(r#"{"code":0}"#).await;
+            assert!(matches!(self.next_event().await, WsEvent::Connected));
+            assert!(matches!(self.next_event().await, WsEvent::Authenticated));
+            assert!(self.client.is_connected());
+            self.expect_heartbeat().await;
+        }
+
+        async fn expect_heartbeat(&mut self) {
+            let msg = timeout(Duration::from_secs(2), self.server.next())
+                .await
+                .unwrap();
+            assert_eq!(
+                msg.unwrap().unwrap().into_data(),
+                BiliWsMessage::new(MessageOp::KeepAlive, "").into_bytes()
+            );
+        }
+
+        async fn expect_closed(&mut self) {
+            assert!(matches!(self.next_event().await, WsEvent::Disconnected));
+            assert!(!self.client.is_connected());
+            let next = timeout(Duration::from_secs(2), self.server.next())
+                .await
+                .expect("Socket still open");
+            assert!(
+                matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+                "{next:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_auth_never_connects_or_sends_heartbeats() {
+        for body in [r#"{"code":-101}"#, "{}", r#"{"code":"0"}"#, "not json"] {
+            let mut conn = TestConnection::start().await;
+            conn.reply(body).await;
+            let event = conn.next_event().await;
+            assert!(matches!(event, WsEvent::Error(_)), "{body}: {event:?}");
+            conn.expect_closed().await;
+            assert!(conn.task.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_stops_heartbeats_and_closes_socket() {
+        let mut conn = TestConnection::start().await;
+        conn.authenticate().await;
+        elapse(Duration::from_secs(31)).await;
+        conn.expect_heartbeat().await;
+
+        conn.task.abort();
+        assert!((&mut conn.task).await.unwrap_err().is_cancelled());
+        elapse(Duration::from_secs(31)).await;
+        conn.expect_closed().await;
+    }
+
+    #[tokio::test]
+    async fn missing_auth_times_out_without_publishing_connected() {
+        let mut conn = TestConnection::start().await;
+        assert!(!conn.client.is_connected());
+        assert!(conn.events.try_recv().is_err());
+        elapse(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(matches!(conn.next_event().await, WsEvent::Error(_)));
+        conn.expect_closed().await;
+        assert!(conn.task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn outgoing_heartbeats_do_not_extend_idle_timeout() {
+        let mut conn = TestConnection::start().await;
+        conn.authenticate().await;
+        for _ in 0..2 {
+            elapse(HEARTBEAT_INTERVAL).await;
+            conn.expect_heartbeat().await;
+        }
+        elapse(Duration::from_secs(11)).await;
+        assert!(matches!(conn.next_event().await, WsEvent::Error(_)));
+        conn.expect_closed().await;
+        assert!(conn.task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_wakes_pending_read() {
+        let mut conn = TestConnection::start().await;
+        conn.authenticate().await;
+        conn.client.disconnect();
+        conn.expect_closed().await;
+        conn.task.await.unwrap().unwrap();
     }
 }

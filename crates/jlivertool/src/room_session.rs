@@ -193,10 +193,10 @@ impl RoomSession {
         let receive = async {
             while let Some(event) = rx.recv().await {
                 match event {
-                    WsEvent::Connected => {
-                        self.publish(RoomEvent::ConnectionStatus { connected: true })
+                    WsEvent::Authenticated => {
+                        *delay = INITIAL_DELAY;
+                        self.publish(RoomEvent::ConnectionStatus { connected: true });
                     }
-                    WsEvent::Authenticated => *delay = INITIAL_DELAY,
                     WsEvent::HeartbeatReply(count) if count > 1 => {
                         self.publish(RoomEvent::UpdateOnline {
                             count: count.into(),
@@ -207,8 +207,11 @@ impl RoomSession {
                             handle_message(cmd, &body, room_id, self, &self.database, &self.tts);
                         }
                     }
-                    WsEvent::Error(e) => warn!("WebSocket error: {e}"),
-                    WsEvent::Disconnected | WsEvent::HeartbeatReply(_) => {}
+                    // The driver returns the same error to the reconnect loop.
+                    WsEvent::Connected
+                    | WsEvent::Error(_)
+                    | WsEvent::Disconnected
+                    | WsEvent::HeartbeatReply(_) => {}
                 }
             }
         };

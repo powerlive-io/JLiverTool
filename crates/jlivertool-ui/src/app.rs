@@ -246,6 +246,7 @@ pub fn run_app_with_tray(
     plugins: Vec<crate::views::setting_view::PluginInfo>,
     ws_port: Option<u16>,
     http_port: Option<u16>,
+    on_main_window_ready: impl FnOnce() + 'static,
 ) {
     // Get saved window bounds for main window
     let main_window_config = config
@@ -353,6 +354,8 @@ pub fn run_app_with_tray(
                 },
             )
             .unwrap();
+
+        on_main_window_ready();
 
         // Convert to AnyWindowHandle for use in async context
         let window_handle: AnyWindowHandle = window_handle.into();
