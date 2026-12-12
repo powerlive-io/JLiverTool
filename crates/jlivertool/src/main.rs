@@ -1297,14 +1297,15 @@ fn handle_message(
         }
         "SUPER_CHAT_MESSAGE" => {
             if let Some(sc) = SuperChatMessage::from_raw(body, room_id) {
+                match database.insert_superchat(&sc) {
+                    Ok(false) => return,
+                    Ok(true) => {}
+                    Err(e) => warn!("Failed to store superchat: {}", e),
+                }
                 info!(
                     "New superchat: {} sent ¥{} - {}",
                     sc.sender.uname, sc.price, sc.message
                 );
-                // Store in database
-                if let Err(e) = database.insert_superchat(&sc) {
-                    warn!("Failed to store superchat: {}", e);
-                }
                 // TTS for superchat
                 tts_manager.speak(TtsMessage::superchat(
                     &sc.sender.uname,
