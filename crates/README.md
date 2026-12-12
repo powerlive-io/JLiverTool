@@ -149,7 +149,7 @@ cargo fmt --check
 
 ### 日志级别
 
-设置 `RUST_LOG` 环境变量来调整日志级别:
+默认使用「设置 → 高级设置」中的日志等级，修改后立即生效。开发时可用非空且有效的 `RUST_LOG` 覆盖本次运行的过滤规则；此时在界面修改等级仍会保存，下次不带 `RUST_LOG` 启动时生效：
 
 ```bash
 RUST_LOG=debug cargo run
