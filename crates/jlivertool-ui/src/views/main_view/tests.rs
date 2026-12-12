@@ -86,6 +86,34 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
     assert!(commands.try_recv().is_err());
     assert!(!main.read_with(window, |view, _| view.logged_in));
 
+    // Startup verification can finish while the new account is being looked up.
+    let saved_session = Event::LoginStatusChanged {
+        logged_in: true,
+        user_info: None,
+    };
+    deliver(saved_session.clone(), window);
+    assert!(window.debug_bounds("cancel-qr-btn").is_some());
+    assert!(window.debug_bounds("logout-link").is_none());
+    assert!(commands.try_recv().is_err());
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == current
+    ));
+    assert!(window.debug_bounds("logout-link").is_some());
+
+    // With the same event order, continuing instead must accept the new scan.
+    deliver(
+        Event::LoginStatusChanged {
+            logged_in: false,
+            user_info: None,
+        },
+        window,
+    );
+    let current = start(window);
+    deliver(generated(current), window);
+    deliver(status(current, QrCodeStatus::NeedConfirm), window);
+    deliver(saved_session, window);
     deliver(status(current, QrCodeStatus::Success), window);
     assert!(matches!(
         commands.try_recv(),

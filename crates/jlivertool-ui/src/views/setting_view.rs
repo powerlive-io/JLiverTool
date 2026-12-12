@@ -725,8 +725,10 @@ impl SettingView {
     ) {
         self.account.logged_in = logged_in;
         self.account.user_info = user_info;
-        if logged_in {
-            self.clear_qr_login(cx);
+        // Startup verification can restore a session during a scan. Keep it as
+        // the fallback on cancel, without cancelling the user's newer request.
+        if logged_in && self.account.qr_request_id.is_none() {
+            self.account.qr_status = None;
         }
         cx.notify();
     }
@@ -739,7 +741,9 @@ impl SettingView {
 
     fn start_qr_login(&mut self, cx: &mut Context<Self>) {
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
-        if self.account.logged_in || self.account.qr_status == Some(QrCodeStatus::Success) {
+        if (self.account.logged_in && self.account.qr_status != Some(QrCodeStatus::Error))
+            || self.account.qr_status == Some(QrCodeStatus::Success)
+        {
             return;
         }
         let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -904,12 +908,13 @@ impl SettingView {
 
     fn render_account_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let account = &self.account;
+        let show_qr = account.qr_request_id.is_some() || account.qr_status.is_some();
 
         self.render_section_card(
             v_flex()
                 .w_full()
                 .child(self.render_section_title(IconName::CircleUser, "账号设置"))
-                .child(if account.logged_in {
+                .child(if account.logged_in && !show_qr {
                 // Logged in state
                 let user_info = account.user_info.clone();
 
@@ -996,7 +1001,7 @@ impl SettingView {
                             ),
                     )
                     .into_any_element()
-            } else if account.qr_request_id.is_some() || account.qr_status.is_some() {
+            } else if show_qr {
                 // QR code scanning state
                 let request_id = account.qr_request_id;
                 let status_text = match account.qr_status {
