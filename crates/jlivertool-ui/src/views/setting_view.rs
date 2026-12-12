@@ -251,6 +251,8 @@ pub struct AccountState {
     pub qr_request_id: Option<u64>,
     pub qr_status: Option<QrCodeStatus>,
     persistence_failed: bool,
+    // A completed verification can be retried, but must not accept more events.
+    qr_retry_id: Option<u64>,
 }
 
 /// Configuration values for loading/setting config
@@ -808,7 +810,7 @@ impl SettingView {
         self.account.persistence_failed = false;
         // Startup verification can restore a session during a scan. Keep it as
         // the fallback on cancel, without cancelling the user's newer request.
-        if logged_in && self.account.qr_request_id.is_none() {
+        if logged_in && self.account.qr_status == Some(QrCodeStatus::Success) {
             self.account.qr_status = None;
         }
         cx.notify();
@@ -827,14 +829,21 @@ impl SettingView {
 
     fn start_qr_login(&mut self, cx: &mut Context<Self>) {
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
-        if (self.account.logged_in && self.account.qr_status != Some(QrCodeStatus::Error))
+        if self.account.qr_request_id.is_some()
+            || (self.account.logged_in && self.account.qr_status.is_none())
             || self.account.qr_status == Some(QrCodeStatus::Success)
         {
             return;
         }
         let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.clear_qr_login(cx);
-        if self.send_login_command(UiCommand::RequestQrLogin { request_id }) {
+        let command = if let Some(previous_id) = self.account.qr_retry_id.take() {
+            self.account.qr_status = Some(QrCodeStatus::Verifying);
+            UiCommand::RetryQrVerification { previous_id, request_id }
+        } else {
+            self.account.qr_status = None;
+            UiCommand::RequestQrLogin { request_id }
+        };
+        if self.send_login_command(command) {
             self.account.qr_request_id = Some(request_id);
         } else {
             self.account.qr_status = Some(QrCodeStatus::Error);
@@ -843,7 +852,8 @@ impl SettingView {
     }
 
     fn clear_qr_login(&mut self, cx: &mut Context<Self>) {
-        if let Some(request_id) = self.account.qr_request_id.take() {
+        let request_id = self.account.qr_request_id.take().or(self.account.qr_retry_id.take());
+        if let Some(request_id) = request_id {
             self.send_login_command(UiCommand::CancelQrLogin { request_id });
         }
         self.account.qr_status = None;
@@ -870,10 +880,14 @@ impl SettingView {
             return;
         }
         if !matches!(status, QrCodeStatus::NeedScan | QrCodeStatus::NeedConfirm) {
-            self.account.qr_request_id = None;
             self.qr_code_view.update(cx, QrCodeView::clear);
+            if status != QrCodeStatus::Verifying {
+                self.account.qr_request_id = None;
+                self.account.qr_retry_id =
+                    (status == QrCodeStatus::VerificationUnavailable).then_some(request_id);
+            }
         }
-        self.account.qr_status = (status != QrCodeStatus::Expired).then_some(status);
+        self.account.qr_status = Some(status);
         if status == QrCodeStatus::Success
             && !self.send_login_command(UiCommand::ConfirmQrLogin { request_id })
         {
@@ -1114,20 +1128,27 @@ impl SettingView {
                     .into_any_element()
             } else if show_qr {
                 // QR code scanning state
-                let request_id = account.qr_request_id;
+                let request_id = account.qr_request_id.or(account.qr_retry_id);
                 let status_text = match account.qr_status {
                     Some(QrCodeStatus::NeedScan) => "请使用 bilibili App 扫描二维码",
                     Some(QrCodeStatus::NeedConfirm) => "已扫码，请在手机上确认登录",
+                    Some(QrCodeStatus::Verifying) => "正在验证登录状态...",
+                    Some(QrCodeStatus::Rejected) => "登录已失效或账号不匹配，请重新扫码",
+                    Some(QrCodeStatus::VerificationUnavailable) => "暂时无法验证登录状态，请检查网络后重试",
                     Some(QrCodeStatus::Success) => "登录成功！",
                     Some(QrCodeStatus::Expired) => "二维码已过期，请重新获取",
                     Some(QrCodeStatus::Error) => "登录出错，请重试",
                     None => "正在生成二维码...",
                 };
 
+                let can_retry = matches!(account.qr_status, Some(
+                    QrCodeStatus::Expired | QrCodeStatus::Error | QrCodeStatus::Rejected
+                    | QrCodeStatus::VerificationUnavailable
+                ));
                 let status_color = match account.qr_status {
                     Some(QrCodeStatus::NeedConfirm) => Colors::warning(),
                     Some(QrCodeStatus::Success) => Colors::success(),
-                    Some(QrCodeStatus::Expired) | Some(QrCodeStatus::Error) => Colors::error(),
+                    _ if can_retry => Colors::error(),
                     _ => Colors::text_secondary(),
                 };
 
@@ -1136,9 +1157,10 @@ impl SettingView {
                     .gap_4()
                     .items_center()
                     // QR code display
-                    .when(request_id.is_some(), |this| {
-                        this.child(self.qr_code_view.clone())
-                    })
+                    .when(
+                        matches!(account.qr_status, Some(QrCodeStatus::NeedScan | QrCodeStatus::NeedConfirm)),
+                        |this| this.child(self.qr_code_view.clone()),
+                    )
                     // Status text
                     .child(
                         div()
@@ -1164,7 +1186,7 @@ impl SettingView {
                                     .text_color(Colors::text_secondary())
                                     .child("取消")
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        if view.account.qr_request_id == request_id
+                                        if view.account.qr_request_id.or(view.account.qr_retry_id) == request_id
                                             && view.account.qr_status != Some(QrCodeStatus::Success)
                                         {
                                             view.clear_qr_login(cx);
@@ -1173,14 +1195,12 @@ impl SettingView {
                                     })),
                             )
                             .when(
-                                matches!(
-                                    account.qr_status,
-                                    Some(QrCodeStatus::Expired) | Some(QrCodeStatus::Error)
-                                ),
+                                can_retry,
                                 |this| {
                                     this.child(
                                         div()
                                             .id("refresh-qr-btn")
+                                            .debug_selector(|| "refresh-qr-btn".into())
                                             .px_4()
                                             .py_2()
                                             .rounded_md()
@@ -1189,9 +1209,11 @@ impl SettingView {
                                             .hover(|s| s.opacity(0.8))
                                             .text_size(px(12.0))
                                             .text_color(Colors::button_text())
-                                            .child("重新获取")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.start_qr_login(cx);
+                                            .child(if account.qr_retry_id.is_some() { "重新验证" } else { "重新获取" })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if view.account.qr_retry_id == request_id {
+                                                    view.start_qr_login(cx);
+                                                }
                                             })),
                                     )
                                 },

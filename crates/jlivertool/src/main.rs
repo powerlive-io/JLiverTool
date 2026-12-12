@@ -10,7 +10,7 @@ mod room_session;
 
 use anyhow::Result;
 use jlivertool_core::app_log;
-use jlivertool_core::bilibili::api::{BiliApi, NavData, UserInfoData};
+use jlivertool_core::bilibili::api::{BiliApi, NavData};
 use jlivertool_core::config::ConfigStore;
 use jlivertool_core::database::Database;
 use jlivertool_core::events::{Event, RoomEvent};
@@ -614,23 +614,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn login_user_info(nav: NavData) -> UserInfoData {
-    UserInfoData {
-        mid: nav.mid.unwrap_or(0),
-        name: nav.uname.unwrap_or_default(),
-        face: nav.face.unwrap_or_default(),
-        sign: String::new(),
-        level: 0,
-        sex: String::new(),
-        birthday: String::new(),
-        top_photo: String::new(),
-        fans_badge: false,
-        official: Default::default(),
-        vip: Default::default(),
-        live_room: None,
-    }
-}
-
 /// One watch value binds the incarnation, HTTP credentials and socket identity.
 /// Saved credentials are private to verification until it succeeds.
 #[derive(Clone)]
@@ -668,10 +651,8 @@ impl Login {
         config: &RwLock<ConfigStore>,
         events: &EventSender,
     ) {
-        let (save, user_info) = match account {
-            Some(account) => (AccountSave::Login(account.cookies), account.user_info),
-            None => (AccountSave::Clear, None),
-        };
+        let (cookies, user_info) = account.map(qr_login::Account::into_parts).unzip();
+        let save = cookies.map_or(AccountSave::Clear, AccountSave::Login);
         self.id += 1;
         self.api.set_cookies(save.cookies());
         if matches!(save, AccountSave::Clear) {
@@ -730,11 +711,7 @@ fn finish_initial_login(
             return false; // A newer login or logout won while nav was in flight.
         }
         let account = match result {
-            Ok(nav) if nav.is_login => Some(qr_login::Account {
-                cookies,
-                user_info: Some(login_user_info(nav)),
-            }),
-            Ok(_) => None,
+            Ok(nav) => qr_login::Account::verified(cookies, nav),
             Err(e) => {
                 // Remain anonymous, but keep saved cookies for a future retry.
                 warn!("Failed to verify login: {e}");
@@ -902,7 +879,13 @@ async fn handle_commands(
                 }));
             }
             UiCommand::RequestQrLogin { request_id } => {
-                qr_login.start(request_id, login.borrow().api.clone(), event_tx.clone());
+                qr_login.start(request_id, login.borrow().api.clone(), event_tx.clone(), None);
+            }
+            UiCommand::RetryQrVerification { previous_id, request_id } => {
+                if let Some(cookies) = qr_login.take_retry(previous_id).await {
+                    let api = login.borrow().api.clone();
+                    qr_login.start(request_id, api, event_tx.clone(), Some(cookies));
+                }
             }
             UiCommand::CancelQrLogin { request_id } => {
                 qr_login.cancel(request_id);
@@ -1620,6 +1603,7 @@ mod login_tests {
         Cookies {
             dede_user_id: uid.to_string(),
             sessdata: session.into(),
+            bili_jct: "csrf".into(),
             buvid3: format!("device-{uid}"),
             ..Cookies::default()
         }
@@ -1639,10 +1623,7 @@ mod login_tests {
         let events = EventSender::new(tx, Arc::default());
         let (login, mut changes) = watch::channel(Login::guest(BiliApi::default()));
         login.send_modify(|current| {
-            current.replace(Some(qr_login::Account {
-                cookies: cookies(2, "new"),
-                user_info: None,
-            }), &config, &events);
+            current.replace(Some(verified(2)), &config, &events);
         });
         assert_eq!(changes.borrow_and_update().api.live_identity(), Some((2, "device-2")));
         assert!(matches!(rx.try_recv()?, Event::LoginStatusChanged {
@@ -1711,6 +1692,28 @@ mod login_tests {
         Ok(())
     }
 
+    fn verified(uid: u64) -> qr_login::Account {
+        let nav = NavData { is_login: true, mid: Some(uid), ..Default::default() };
+        qr_login::Account::verified(cookies(uid, "new"), nav).unwrap()
+    }
+
+    #[test]
+    fn startup_rejects_a_saved_session_for_a_different_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RwLock::new(ConfigStore::with_path(dir.path().join("config.json")).unwrap());
+        let saved = cookies(2, "saved");
+        config.write().set_cookies(Some(saved.clone())).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let events = EventSender::new(tx, Arc::default());
+        let (login, _) = watch::channel(Login::guest(BiliApi::default()));
+        finish_initial_login(&login, &config, &events, saved, nav(true));
+        assert!(login.borrow().api.live_identity().is_none());
+        assert!(config.read().get_cookies().is_none());
+        assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged {
+            login: 1, logged_in: false, user_info: None
+        })));
+    }
+
     #[test]
     fn startup_verification_cannot_replace_or_clear_a_later_login_or_logout() {
         let dir = tempfile::tempdir().unwrap();
@@ -1728,10 +1731,7 @@ mod login_tests {
         assert!(rx.try_recv().is_err());
 
         login.send_modify(|current| {
-            current.replace(Some(qr_login::Account {
-                cookies: cookies(2, "new"),
-                user_info: None,
-            }), &config, &events);
+            current.replace(Some(verified(2)), &config, &events);
         });
         finish(nav(true));
         finish(nav(false));
@@ -1782,10 +1782,7 @@ mod login_tests {
         assert!(!remote.is_finished());
 
         login.send_modify(|current| {
-            current.replace(Some(qr_login::Account {
-                cookies: cookies(1, "new"),
-                user_info: None,
-            }), &config, &events);
+            current.replace(Some(verified(1)), &config, &events);
         });
         assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged { login: 3, logged_in: true, .. })));
         release.send(()).unwrap();

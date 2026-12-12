@@ -67,6 +67,8 @@ impl RoomCommand {
 pub enum UiCommand {
     /// Request QR code login
     RequestQrLogin { request_id: u64 },
+    /// Recheck the private credentials of a completed scan under a fresh ID.
+    RetryQrVerification { previous_id: u64, request_id: u64 },
     CancelQrLogin { request_id: u64 },
     /// Accept a successful scan only if the UI still owns this request.
     ConfirmQrLogin { request_id: u64 },

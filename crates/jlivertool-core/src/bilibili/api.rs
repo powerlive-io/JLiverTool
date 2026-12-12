@@ -220,7 +220,7 @@ pub struct GuardListInfo {
 }
 
 /// Nav response (for login status and WBI keys)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct NavData {
     #[serde(rename = "isLogin")]
     pub is_login: bool,
@@ -228,6 +228,20 @@ pub struct NavData {
     pub uname: Option<String>,
     pub face: Option<String>,
     pub wbi_img: Option<WbiImg>,
+}
+
+impl ApiResponse<NavData> {
+    fn into_nav(self) -> Result<NavData> {
+        // Bilibili also reports anonymous sessions as -101, possibly with WBI
+        // keys. Other API failures tell us nothing about the credentials.
+        if self.code == -101 {
+            return Ok(NavData {
+                wbi_img: self.data.and_then(|data| data.wbi_img),
+                ..NavData::default()
+            });
+        }
+        self.into_result()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,6 +345,12 @@ pub enum QrCodeStatus {
     NeedScan,
     /// Scanned, waiting for confirm
     NeedConfirm,
+    /// Exchanged the scan for cookies; checking the account with nav.
+    Verifying,
+    /// The session or its account identity was rejected. Scan again.
+    Rejected,
+    /// Verification was inconclusive. The same scan can be verified again.
+    VerificationUnavailable,
     /// Login success
     Success,
     /// QR code expired
@@ -492,7 +512,7 @@ impl BiliApi {
     /// Get nav info (login status + WBI keys)
     pub async fn nav(&self) -> Result<NavData> {
         let url = format!("{}/x/web-interface/nav", WEB_API_BASE);
-        let data = self.get::<NavData>(&url).await?.into_result()?;
+        let data = self.get::<NavData>(&url).await?.into_nav()?;
 
         // Update WBI keys
         if let Some(ref wbi_img) = data.wbi_img {
@@ -787,6 +807,18 @@ mod tests {
         let err = super::check_logout(response(-111)).unwrap_err().to_string();
         assert!(err.contains("-111"));
         assert!(!err.contains("private"));
+    }
+
+    #[test]
+    fn nav_distinguishes_not_logged_in_from_inconclusive_responses() {
+        let response = |code| super::ApiResponse::<super::NavData> {
+            code,
+            message: String::new(),
+            data: None,
+        };
+        assert!(!response(-101).into_nav().unwrap().is_login);
+        assert!(response(-412).into_nav().is_err());
+        assert!(response(0).into_nav().is_err());
     }
 
     #[tokio::test]
