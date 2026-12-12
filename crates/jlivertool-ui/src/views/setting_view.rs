@@ -15,6 +15,7 @@ use gpui::component::{
     v_flex, Icon,
 };
 use jlivertool_core::bilibili::api::{QrCodeStatus, UserInfoData};
+use jlivertool_core::config::{default_max_danmu_count, DANMU_COUNT_OPTIONS};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -352,7 +353,7 @@ impl SettingView {
             plugin_ws_port: Arc::new(RwLock::new("8081".to_string())),
             plugin_http_port: Arc::new(RwLock::new("8080".to_string())),
             on_plugin_port_change: None,
-            max_danmu_count: Arc::new(RwLock::new(200)),
+            max_danmu_count: Arc::new(RwLock::new(default_max_danmu_count())),
             log_level: Arc::new(RwLock::new("info".to_string())),
             on_advanced_settings_change: None,
             on_clear_data: None,
@@ -3021,13 +3022,14 @@ impl SettingView {
                                             h_flex()
                                                 .gap_2()
                                                 .items_center()
-                                                .children([50usize, 100, 200, 500, 1000].into_iter().map(|count| {
+                                                .children(DANMU_COUNT_OPTIONS.into_iter().map(|count| {
                                                     let is_selected = count == current_max_danmu;
                                                     let max_danmu_count = max_danmu_count.clone();
                                                     let log_level = log_level.clone();
                                                     let callback = on_advanced_settings_change.clone();
                                                     div()
                                                         .id(SharedString::from(format!("max-danmu-{}", count)))
+                                                        .debug_selector(move || format!("max-danmu-{count}"))
                                                         .px_2()
                                                         .py_1()
                                                         .rounded(px(4.0))

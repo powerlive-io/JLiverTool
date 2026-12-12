@@ -464,6 +464,69 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
 }
 
 #[gpui::test]
+fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext) {
+    use jlivertool_core::{database::Database, types::RoomId};
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let db = Database::in_memory().unwrap();
+    let message = |i: usize| {
+        DanmuMessage::from_raw(&json!({"info":[[], i.to_string(), [42,"小满"]]}), None).unwrap()
+    };
+    for i in 0..505 {
+        db.insert_danmu(123, &message(i)).unwrap();
+    }
+    events.send(Event::ConfigLoaded {
+        always_on_top: false,
+        guard_effect: false,
+        level_effect: false,
+        opacity: 1.,
+        lite_mode: false,
+        medal_display: true,
+        interact_display: false,
+        gift_display: true,
+        theme: "dark".into(),
+        font_size: 14.,
+        tts_enabled: false,
+        tts_gift_enabled: false,
+        tts_sc_enabled: false,
+        tts_volume: 1.,
+        max_danmu_count: 500,
+        log_level: "info".into(),
+        auto_update_check: false,
+    }).unwrap();
+    events.send(Event::UpdateRoom {
+        room_id: RoomId::new(0, 123, 7),
+        title: String::new(),
+        live_status: 1,
+        area_id: 0,
+    }).unwrap();
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.into());
+        main
+    });
+    cx.add_window(|window, cx| Root::new(main.clone(), window, cx));
+    let settings = cx.read(|cx| main.read(cx).setting_view().clone());
+    let (_, cx) = cx.add_window_view(|window, cx| Root::new(settings, window, cx));
+    let expected = |range: std::ops::Range<usize>| range.map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(visible_messages(&main, cx), expected(5..505));
+
+    click(cx, "高级设置");
+    click(cx, "max-danmu-50");
+    assert_eq!(visible_messages(&main, cx), expected(455..505));
+    assert!(commands.try_iter().any(|cmd| matches!(
+        cmd,
+        UiCommand::UpdateAdvancedSettings { max_danmu: 50, .. }
+    )));
+    events.send(Event::NewDanmu(message(505))).unwrap();
+    main.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(visible_messages(&main, cx), expected(456..506));
+}
+
+#[gpui::test]
 fn gift_switch_hides_and_restores_the_feed_in_arrival_order(cx: &mut TestAppContext) {
     cx.update(gpui::component::init);
     let (events, rx) = mpsc::channel();
