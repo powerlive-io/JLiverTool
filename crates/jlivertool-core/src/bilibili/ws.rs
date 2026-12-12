@@ -307,7 +307,7 @@ pub enum WsEvent {
 pub struct BiliWebSocket {
     ws_info: WsInfo,
     event_tx: mpsc::UnboundedSender<WsEvent>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
+    is_running: std::sync::atomic::AtomicBool,
 }
 
 impl BiliWebSocket {
@@ -318,7 +318,7 @@ impl BiliWebSocket {
         let client = Self {
             ws_info,
             event_tx,
-            is_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            is_running: std::sync::atomic::AtomicBool::new(false),
         };
 
         (client, event_rx)
@@ -326,6 +326,14 @@ impl BiliWebSocket {
 
     /// Start the WebSocket connection
     pub async fn connect(&self) -> Result<()> {
+        // Reset the flag on cancellation and handshake errors as well as EOF.
+        struct DisconnectOnDrop<'a>(&'a BiliWebSocket);
+        impl Drop for DisconnectOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.disconnect();
+            }
+        }
+        let _disconnect = DisconnectOnDrop(self);
         self.is_running
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -351,47 +359,26 @@ impl BiliWebSocket {
         let auth_msg = BiliWsMessage::new(MessageOp::Auth, &auth_info.to_string());
         write.send(Message::Binary(auth_msg.into_bytes())).await?;
 
-        // Start heartbeat task (Bilibili expects ~30s; idle timeout ~70s)
-        let heartbeat_running = self.is_running.clone();
-        let mut heartbeat_write = write;
-
-        let heartbeat_handle = tokio::spawn(async move {
-            let mut heartbeat_interval = interval(Duration::from_secs(30));
-            // Don't wait a full period before the first heartbeat.
-            heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            heartbeat_interval.reset();
-
-            // Immediate first heartbeat after auth, then every 30s.
-            let heartbeat_msg = BiliWsMessage::new(MessageOp::KeepAlive, "");
-            if heartbeat_write
-                .send(Message::Binary(heartbeat_msg.into_bytes()))
-                .await
-                .is_err()
-            {
-                let _ = heartbeat_write;
-                return;
-            }
-
-            while heartbeat_running.load(std::sync::atomic::Ordering::SeqCst) {
-                heartbeat_interval.tick().await;
-
-                let heartbeat_msg = BiliWsMessage::new(MessageOp::KeepAlive, "");
-                if heartbeat_write
-                    .send(Message::Binary(heartbeat_msg.into_bytes()))
-                    .await
-                    .is_err()
-                {
-                    break;
+        // Keep both halves in this future: cancelling a room must also drop
+        // the heartbeat writer. The first interval tick is immediate.
+        let mut heartbeat = interval(Duration::from_secs(30));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let event_tx = &self.event_tx;
+        while self.is_connected() {
+            let msg = tokio::select! {
+                _ = heartbeat.tick() => {
+                    let packet = BiliWsMessage::new(MessageOp::KeepAlive, "");
+                    if let Err(e) = write.send(Message::Binary(packet.into_bytes())).await {
+                        let _ = event_tx.send(WsEvent::Error(e.to_string()));
+                        break;
+                    }
+                    continue;
                 }
-            }
-
-            let _ = heartbeat_write;
-        });
-
-        // Process incoming messages
-        let event_tx = self.event_tx.clone();
-
-        while let Some(msg) = read.next().await {
+                msg = read.next() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                }
+            };
             match msg {
                 Ok(Message::Binary(data)) => {
                     let ws_msg = BiliWsMessage::from_buffer(data);
@@ -437,13 +424,7 @@ impl BiliWebSocket {
             }
         }
 
-        // Cleanup
-        self.is_running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = self.event_tx.send(WsEvent::Disconnected);
-
-        // Wait for heartbeat task to finish
-        let _ = heartbeat_handle.await;
 
         Ok(())
     }
@@ -457,6 +438,43 @@ impl BiliWebSocket {
     /// Check if connected
     pub fn is_connected(&self) -> bool {
         self.is_running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn cancelling_connection_releases_heartbeat_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _events) = BiliWebSocket::new(WsInfo {
+            server: format!("ws://{}", listener.local_addr().unwrap()),
+            room_id: 1,
+            uid: 0,
+            token: String::new(),
+            buvid: String::new(),
+        });
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for op in [MessageOp::Auth, MessageOp::KeepAlive] {
+                let Message::Binary(packet) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected binary packet");
+                };
+                assert_eq!(BiliWsMessage::read_u32_be(&packet, 8), op as u32);
+            }
+            socket
+        };
+        let mut socket = tokio::select! {
+            result = client.connect() => panic!("unexpected disconnect: {result:?}"),
+            result = timeout(Duration::from_secs(3), server) => result.unwrap(),
+        };
+        assert!(!client.is_connected());
+        // No close handshake on cancellation: EOF or a reset is expected.
+        let next = timeout(Duration::from_secs(1), socket.next()).await.unwrap();
+        assert!(matches!(next, None | Some(Err(_) | Ok(Message::Close(_)))));
     }
 }
 

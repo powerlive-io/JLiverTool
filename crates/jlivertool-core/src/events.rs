@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// Event types
+/// A room payload cannot enter the UI queue without its session number.
 #[derive(Debug, Clone)]
-pub enum Event {
+pub enum RoomEvent {
     /// Room info updated
     UpdateRoom {
         room_id: RoomId,
@@ -48,6 +48,34 @@ pub enum Event {
     /// Room change (title/area change)
     RoomChange(RoomChangeMessage),
 
+    /// User popup including this room's chat history
+    DetailUpdate(DetailInfo),
+    LiveStart,
+    LiveEnd,
+    ConnectionStatus { connected: bool },
+    RtmpInfo { addr: String, code: String },
+    FaceAuthRequired { qr_url: String },
+    AudienceListFetched { list: Vec<OnlineGoldRankItem> },
+    GuardListFetched {
+        list: Vec<GuardListItem>,
+        total: u32,
+        page: u32,
+    },
+    DataCleared,
+    Warning(WarningMessage),
+    CutOff(CutOffMessage),
+}
+
+impl RoomEvent {
+    pub fn in_session(self, session: u64) -> Event {
+        Event::Room { session, event: self }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Room { session: u64, event: RoomEvent },
+
     /// Config value changed
     ConfigChanged { key: String, value: serde_json::Value },
 
@@ -71,18 +99,6 @@ pub enum Event {
         log_level: String,
         auto_update_check: bool,
     },
-
-    /// Detail window data updated
-    DetailUpdate(DetailInfo),
-
-    /// Live stream started
-    LiveStart,
-
-    /// Live stream ended
-    LiveEnd,
-
-    /// Connection status changed
-    ConnectionStatus { connected: bool },
 
     ObsState(crate::obs::ObsState),
 
@@ -118,36 +134,10 @@ pub enum Event {
     /// Request to logout
     RequestLogout,
 
-    /// RTMP info received from start live
-    RtmpInfo {
-        addr: String,
-        code: String,
-    },
-
-    /// Face authentication required for starting live
-    FaceAuthRequired {
-        qr_url: String,
-    },
-
-    /// Clear danmu list (used when changing rooms)
-    ClearDanmuList,
-
     /// User info fetched from API
     UserInfoFetched {
         uid: u64,
         user_info: UserInfoData,
-    },
-
-    /// Audience list fetched (online gold rank)
-    AudienceListFetched {
-        list: Vec<OnlineGoldRankItem>,
-    },
-
-    /// Guard list fetched
-    GuardListFetched {
-        list: Vec<GuardListItem>,
-        total: u32,
-        page: u32,
     },
 
     /// Plugins list refreshed
@@ -160,9 +150,6 @@ pub enum Event {
         success: bool,
         message: String,
     },
-
-    /// All data cleared
-    DataCleared,
 
     /// Update check result
     UpdateCheckResult {
@@ -180,12 +167,6 @@ pub enum Event {
     },
     /// The helper is running and waiting for this application's exit.
     UpdateReadyToRestart,
-
-    /// Live stream warning received
-    Warning(WarningMessage),
-
-    /// Live stream cut off
-    CutOff(CutOffMessage),
 }
 
 /// Plugin info for events (simplified version)
@@ -284,21 +265,30 @@ impl EventBus {
     /// Get the type name for an event
     fn event_type_name(event: &Event) -> &'static str {
         match event {
-            Event::UpdateRoom { .. } => "update_room",
-            Event::UpdateOnline { .. } => "update_online",
-            Event::NewDanmu(_) => "new_danmu",
-            Event::NewGift(_) => "new_gift",
-            Event::NewGuard(_) => "new_guard",
-            Event::NewSuperChat(_) => "new_superchat",
-            Event::NewInteract(_) => "new_interact",
-            Event::NewEntryEffect(_) => "new_entry_effect",
-            Event::RoomChange(_) => "room_change",
+            Event::Room { event, .. } => match event {
+                RoomEvent::UpdateRoom { .. } => "update_room",
+                RoomEvent::UpdateOnline { .. } => "update_online",
+                RoomEvent::NewDanmu(_) => "new_danmu",
+                RoomEvent::NewGift(_) => "new_gift",
+                RoomEvent::NewGuard(_) => "new_guard",
+                RoomEvent::NewSuperChat(_) => "new_superchat",
+                RoomEvent::NewInteract(_) => "new_interact",
+                RoomEvent::NewEntryEffect(_) => "new_entry_effect",
+                RoomEvent::RoomChange(_) => "room_change",
+                RoomEvent::DetailUpdate(_) => "detail_update",
+                RoomEvent::LiveStart => "live_start",
+                RoomEvent::LiveEnd => "live_end",
+                RoomEvent::ConnectionStatus { .. } => "connection_status",
+                RoomEvent::RtmpInfo { .. } => "rtmp_info",
+                RoomEvent::FaceAuthRequired { .. } => "face_auth_required",
+                RoomEvent::AudienceListFetched { .. } => "audience_list_fetched",
+                RoomEvent::GuardListFetched { .. } => "guard_list_fetched",
+                RoomEvent::DataCleared => "data_cleared",
+                RoomEvent::Warning(_) => "warning",
+                RoomEvent::CutOff(_) => "cut_off",
+            },
             Event::ConfigChanged { .. } => "config_changed",
             Event::ConfigLoaded { .. } => "config_loaded",
-            Event::DetailUpdate(_) => "detail_update",
-            Event::LiveStart => "live_start",
-            Event::LiveEnd => "live_end",
-            Event::ConnectionStatus { .. } => "connection_status",
             Event::ObsState(_) => "obs_state",
             Event::LoginStatusChanged { .. } => "login_status_changed",
             Event::OnlineGiftsFetched { .. } => "online_gifts_fetched",
@@ -307,21 +297,13 @@ impl EventBus {
             Event::QrCodeGenerated { .. } => "qr_code_generated",
             Event::QrLoginStatus { .. } => "qr_login_status",
             Event::RequestLogout => "request_logout",
-            Event::RtmpInfo { .. } => "rtmp_info",
-            Event::FaceAuthRequired { .. } => "face_auth_required",
-            Event::ClearDanmuList => "clear_danmu_list",
             Event::UserInfoFetched { .. } => "user_info_fetched",
-            Event::AudienceListFetched { .. } => "audience_list_fetched",
-            Event::GuardListFetched { .. } => "guard_list_fetched",
             Event::PluginsRefreshed { .. } => "plugins_refreshed",
             Event::PluginImportResult { .. } => "plugin_import_result",
-            Event::DataCleared => "data_cleared",
             Event::UpdateCheckResult { .. } => "update_check_result",
             Event::UpdateInstallProgress(_) => "update_install_progress",
             Event::UpdateInstallFailed { .. } => "update_install_failed",
             Event::UpdateReadyToRestart => "update_ready_to_restart",
-            Event::Warning(_) => "warning",
-            Event::CutOff(_) => "cut_off",
         }
     }
 }
@@ -350,7 +332,6 @@ pub enum EventType {
     QrCodeGenerated,
     QrLoginStatus,
     RequestLogout,
-    ClearDanmuList,
     UserInfoFetched,
     AudienceListFetched,
     GuardListFetched,
@@ -380,7 +361,6 @@ impl EventType {
             Self::QrCodeGenerated => "qr_code_generated",
             Self::QrLoginStatus => "qr_login_status",
             Self::RequestLogout => "request_logout",
-            Self::ClearDanmuList => "clear_danmu_list",
             Self::UserInfoFetched => "user_info_fetched",
             Self::AudienceListFetched => "audience_list_fetched",
             Self::GuardListFetched => "guard_list_fetched",

@@ -5,7 +5,7 @@ fn main() {
     use gpui::http_client::{AsyncBody, FakeHttpClient, Response};
     use gpui::*;
     use jlivertool_core::{
-        events::Event, messages::DanmuMessage, messages::SuperChatMessage, ConfigStore,
+        events::RoomEvent, messages::DanmuMessage, messages::SuperChatMessage, ConfigStore,
     };
     use jlivertool_ui::{assets::UiAssets, views::MainView};
     use serde_json::json;
@@ -58,14 +58,14 @@ fn main() {
                 1,
             )
             .unwrap();
-            tx.send(Event::NewSuperChat(sc)).unwrap();
+            tx.send(RoomEvent::NewSuperChat(sc).in_session(0)).unwrap();
         }
     }
     for _ in 0..200 {
-        tx.send(Event::NewDanmu(text.clone())).unwrap();
+        tx.send(RoomEvent::NewDanmu(text.clone()).in_session(0)).unwrap();
     }
     if emoji {
-        tx.send(Event::NewDanmu(icon)).unwrap();
+        tx.send(RoomEvent::NewDanmu(icon).in_session(0)).unwrap();
     }
     let pending = Arc::new(AtomicBool::new(true));
     let (commands, _no_backend) = mpsc::channel();
@@ -94,7 +94,7 @@ fn main() {
             if live {
                 std::thread::spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(50));
-                    if tx.send(Event::NewDanmu(text.clone())).is_err() { break; }
+                    if tx.send(RoomEvent::NewDanmu(text.clone()).in_session(0)).is_err() { break; }
                     pending.store(true, Ordering::Relaxed);
                 });
             }

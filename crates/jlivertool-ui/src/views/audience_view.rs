@@ -1,5 +1,6 @@
 //! Audience window view
 
+use crate::app::{RoomCommand, UiCommand};
 use crate::theme::Colors;
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::prelude::FluentBuilder;
@@ -41,11 +42,6 @@ pub enum AudienceTab {
     Guards,
 }
 
-/// Type alias for fetch audience callback
-type FetchAudienceCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
-/// Type alias for fetch guards callback (with page parameter)
-type FetchGuardsCallback = Box<dyn Fn(u32, &mut Window, &mut App) + 'static>;
-
 pub struct AudienceView {
     current_tab: AudienceTab,
     audience_list: Vec<OnlineGoldRankItem>,
@@ -56,13 +52,12 @@ pub struct AudienceView {
     scroll_handle_guards: UniformListScrollHandle,
     opacity: f32,
     is_loading: bool,
-    // Callbacks
-    on_fetch_audience: Option<FetchAudienceCallback>,
-    on_fetch_guards: Option<FetchGuardsCallback>,
+    commands: std::sync::mpsc::Sender<UiCommand>,
+    session: u64,
 }
 
 impl AudienceView {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(commands: std::sync::mpsc::Sender<UiCommand>) -> Self {
         Self {
             current_tab: AudienceTab::Audience,
             audience_list: Vec::new(),
@@ -73,8 +68,8 @@ impl AudienceView {
             scroll_handle_guards: UniformListScrollHandle::new(),
             opacity: 1.0,
             is_loading: false,
-            on_fetch_audience: None,
-            on_fetch_guards: None,
+            commands,
+            session: 0,
         }
     }
 
@@ -107,29 +102,29 @@ impl AudienceView {
         cx.notify();
     }
 
-    pub fn on_fetch_audience<F>(&mut self, callback: F)
-    where
-        F: Fn(&mut Window, &mut App) + 'static,
-    {
-        self.on_fetch_audience = Some(Box::new(callback));
+    pub fn set_session(&mut self, session: u64, cx: &mut Context<Self>) {
+        self.session = session;
+        self.audience_list.clear();
+        self.guard_list.clear();
+        self.guard_total = 0;
+        self.guard_page = 1;
+        self.is_loading = false;
+        self.scroll_handle_audience = UniformListScrollHandle::new();
+        self.scroll_handle_guards = UniformListScrollHandle::new();
+        cx.notify();
     }
 
-    pub fn on_fetch_guards<F>(&mut self, callback: F)
-    where
-        F: Fn(u32, &mut Window, &mut App) + 'static,
-    {
-        self.on_fetch_guards = Some(Box::new(callback));
+    pub fn fetch_data(&self) {
+        let _ = self
+            .commands
+            .send(RoomCommand::FetchAudienceList.in_session(self.session));
+        self.fetch_guards(1);
     }
 
-    /// Trigger initial data fetch
-    pub fn fetch_data(&mut self, window: &mut Window, cx: &mut App) {
-        self.is_loading = true;
-        if let Some(ref callback) = self.on_fetch_audience {
-            callback(window, cx);
-        }
-        if let Some(ref callback) = self.on_fetch_guards {
-            callback(1, window, cx);
-        }
+    fn fetch_guards(&self, page: u32) {
+        let _ = self
+            .commands
+            .send(RoomCommand::FetchGuardList { page }.in_session(self.session));
     }
 
     fn render_toolbar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -172,6 +167,7 @@ impl AudienceView {
                     .child(
                         div()
                             .id("tab-guards")
+                            .debug_selector(|| "tab-guards".into())
                             .px_4()
                             .py(px(6.0))
                             .rounded(px(4.0))
@@ -232,7 +228,6 @@ impl AudienceView {
         let item_count = guard_list.len();
         let scroll_handle = self.scroll_handle_guards.clone();
         let has_more = self.guard_list.len() < self.guard_total as usize;
-        let next_page = self.guard_page + 1;
         let is_loading = self.is_loading;
 
         v_flex()
@@ -268,6 +263,7 @@ impl AudienceView {
                 el.child(
                     div()
                         .id("load-more-btn")
+                        .debug_selector(|| "load-more-btn".into())
                         .w_full()
                         .h(px(36.0))
                         .flex()
@@ -278,11 +274,9 @@ impl AudienceView {
                         .hover(|s| s.bg(Colors::bg_secondary()))
                         .text_size(px(12.0))
                         .text_color(Colors::accent())
-                        .on_click(cx.listener(move |this, _event, window, cx| {
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.is_loading = true;
-                            if let Some(ref callback) = this.on_fetch_guards {
-                                callback(next_page, window, cx);
-                            }
+                            this.fetch_guards(this.guard_page + 1);
                             cx.notify();
                         }))
                         .child("加载更多"),

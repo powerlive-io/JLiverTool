@@ -38,7 +38,7 @@ use user_info_card::UserInfoCard;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::{
-    app::UiCommand, components::update_dialog::UpdateDialog, tray::{TrayManager, TrayState},
+    app::{RoomCommand, UiCommand}, components::update_dialog::UpdateDialog, tray::{TrayManager, TrayState},
     views::{setting_view::SettingsData, AudienceView, DashboardView, DashboardViews, GiftView,
         SettingView, StatisticsView, SuperChatView},
 };
@@ -93,6 +93,7 @@ fn debug_batch(args: &str) -> Option<(usize, &str)> {
 pub struct MainView {
     event_rx: mpsc::Receiver<Event>,
     command_tx: mpsc::Sender<UiCommand>,
+    room_session: u64,
     room: Option<RoomId>,
     room_title: String,
     live_status: u8,
@@ -191,7 +192,7 @@ impl MainView {
         });
         let superchat_view = cx.new(SuperChatView::new);
         let statistics_view = cx.new(StatisticsView::new);
-        let audience_view = cx.new(AudienceView::new);
+        let audience_view = cx.new(|_| AudienceView::new(command_tx.clone()));
         let feed = cx.new(|cx| DanmuFeed::new(selected_user.clone(), cx));
 
         // Setup callbacks for setting view
@@ -261,18 +262,15 @@ impl MainView {
 
             view.on_start_live({
                 let tx = command_tx.clone();
-                move |room_id, area_id, _window, _cx| {
-                    let _ = tx.send(UiCommand::StartLive {
-                        room_id,
-                        area_v2: area_id,
-                    });
+                move |session, area_id, _window, _cx| {
+                    let _ = tx.send(RoomCommand::StartLive { area_v2: area_id }.in_session(session));
                 }
             });
 
             view.on_stop_live({
                 let tx = command_tx.clone();
-                move |room_id, _window, _cx| {
-                    let _ = tx.send(UiCommand::StopLive { room_id });
+                move |session, _window, _cx| {
+                    let _ = tx.send(RoomCommand::StopLive.in_session(session));
                 }
             });
 
@@ -430,8 +428,8 @@ impl MainView {
 
             view.on_clear_data({
                 let tx = command_tx.clone();
-                move |_window, _cx| {
-                    let _ = tx.send(UiCommand::ClearAllData);
+                move |session, _window, _cx| {
+                    let _ = tx.send(RoomCommand::ClearAllData.in_session(session));
                 }
             });
 
@@ -444,8 +442,8 @@ impl MainView {
 
             view.on_room_title_change({
                 let tx = command_tx.clone();
-                move |room_id, title, _window, _cx| {
-                    let _ = tx.send(UiCommand::UpdateRoomTitle { room_id, title });
+                move |session, title, _window, _cx| {
+                    let _ = tx.send(RoomCommand::UpdateRoomTitle(title).in_session(session));
                 }
             });
 
@@ -474,6 +472,7 @@ impl MainView {
         let this = Self {
             event_rx,
             command_tx,
+            room_session: 0,
             room: None,
             room_title: String::new(),
             live_status: 0,
@@ -649,6 +648,7 @@ impl MainView {
             };
 
             let state = TrayState {
+                room_session: self.room_session,
                 room_id: self.room.as_ref().map(|r| r.real_id()),
                 room_title: self.room_title.clone(),
                 area_id: self.area_id,
@@ -691,16 +691,17 @@ impl MainView {
                 self.push_display_message(message, cx);
             }
         } else {
-            let Some(room_id) = self.room.as_ref().map(|r| r.real_id()) else {
+            if self.room.is_none() {
                 return;
-            };
+            }
+            let session = self.room_session;
             let command = match name {
-                "/title" if !args.is_empty() => UiCommand::UpdateRoomTitle { room_id, title: args.to_owned() },
-                "/bye" if args.is_empty() => UiCommand::StopLive { room_id },
+                "/title" if !args.is_empty() => RoomCommand::UpdateRoomTitle(args.to_owned()),
+                "/bye" if args.is_empty() => RoomCommand::StopLive,
                 _ if name.starts_with('/') => return,
-                _ => UiCommand::SendDanmu { room_id, message: text.to_owned() },
+                _ => RoomCommand::SendDanmu(text.to_owned()),
             };
-            let _ = self.command_tx.send(command);
+            let _ = self.command_tx.send(command.in_session(session));
         }
         self.pending_input_clear.set(true);
         self.show_command_popup.set(false);
@@ -1108,31 +1109,8 @@ impl MainView {
             });
         }
 
-        if let Some(room) = &self.room {
-            let room_id = room.real_id();
-            let ruid = room.owner_uid();
-            let tx_audience = self.command_tx.clone();
-            let tx_guards = self.command_tx.clone();
-            self.audience_view.update(cx, |view, _| {
-                view.on_fetch_audience(move |_, _| {
-                    let _ = tx_audience.send(UiCommand::FetchAudienceList { room_id, ruid });
-                });
-                view.on_fetch_guards(move |page, _, _| {
-                    let _ = tx_guards.send(UiCommand::FetchGuardList {
-                        room_id,
-                        ruid,
-                        page,
-                    });
-                });
-            });
-            let _ = self
-                .command_tx
-                .send(UiCommand::FetchAudienceList { room_id, ruid });
-            let _ = self.command_tx.send(UiCommand::FetchGuardList {
-                room_id,
-                ruid,
-                page: 1,
-            });
+        if self.room.is_some() {
+            self.audience_view.read(cx).fetch_data();
         }
 
         let danmu_view = self.feed.clone();
@@ -1420,27 +1398,6 @@ impl MainView {
 
         let audience_view = self.audience_view.clone();
         let always_on_top = self.always_on_top;
-        let command_tx = self.command_tx.clone();
-
-        if let Some(room) = &self.room {
-            let room_id = room.real_id();
-            let ruid = room.owner_uid();
-            let tx_audience = command_tx.clone();
-            let tx_guards = command_tx.clone();
-
-            self.audience_view.update(cx, |view, _cx| {
-                view.on_fetch_audience(move |_window, _cx| {
-                    let _ = tx_audience.send(UiCommand::FetchAudienceList { room_id, ruid });
-                });
-                view.on_fetch_guards(move |page, _window, _cx| {
-                    let _ = tx_guards.send(UiCommand::FetchGuardList {
-                        room_id,
-                        ruid,
-                        page,
-                    });
-                });
-            });
-        }
 
         let command_tx_for_tracker = self.command_tx.clone();
 
@@ -1470,17 +1427,7 @@ impl MainView {
             self.audience_window = Some(handle.into());
 
             if self.room.is_some() {
-                let room = self.room.as_ref().unwrap();
-                let room_id = room.real_id();
-                let ruid = room.owner_uid();
-                let _ = self
-                    .command_tx
-                    .send(UiCommand::FetchAudienceList { room_id, ruid });
-                let _ = self.command_tx.send(UiCommand::FetchGuardList {
-                    room_id,
-                    ruid,
-                    page: 1,
-                });
+                self.audience_view.read(cx).fetch_data();
             }
         }
     }

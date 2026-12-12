@@ -20,9 +20,9 @@ pub enum TrayCommand {
     ToggleWindow,
     /// Open settings window
     OpenSettings,
-    /// Start live streaming (room_id, area_id)
+    /// Start live streaming (session, area_id)
     StartLive(u64, u64),
-    /// Stop live streaming (room_id)
+    /// Stop live streaming (session)
     StopLive(u64),
     /// Toggle click-through mode
     ToggleClickThrough,
@@ -33,6 +33,7 @@ pub enum TrayCommand {
 /// Current state of the tray icon
 #[derive(Debug, Clone, Default)]
 pub struct TrayState {
+    pub room_session: u64,
     pub room_id: Option<u64>,
     pub room_title: String,
     pub area_id: u64,
@@ -190,12 +191,12 @@ impl TrayManager {
             } else if event.id == self.menu_ids.click_through.id() {
                 Some(TrayCommand::ToggleClickThrough)
             } else if event.id == self.menu_ids.start_live.id() {
-                self.state.room_id.map(|room_id| {
-                    TrayCommand::StartLive(room_id, self.state.area_id)
+                self.state.room_id.map(|_| {
+                    TrayCommand::StartLive(self.state.room_session, self.state.area_id)
                 })
             } else if event.id == self.menu_ids.stop_live.id() {
-                self.state.room_id.map(|room_id| {
-                    TrayCommand::StopLive(room_id)
+                self.state.room_id.map(|_| {
+                    TrayCommand::StopLive(self.state.room_session)
                 })
             } else if event.id == self.menu_ids.quit.id() {
                 Some(TrayCommand::Quit)

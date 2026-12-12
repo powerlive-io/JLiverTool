@@ -2,132 +2,195 @@
 
 use super::{feed::MAX_DANMU_COUNT, DanmuRowOptions, DisplayMessage, MainView};
 use gpui::Context;
-use jlivertool_core::events::Event;
+use jlivertool_core::events::{Event, RoomEvent};
 
 impl MainView {
+    fn process_room_event(&mut self, session: u64, event: RoomEvent, cx: &mut Context<Self>) {
+        // Only the first snapshot can advance the session. In particular a late
+        // snapshot must not switch us back, even on an A -> B -> A round trip.
+        if session < self.room_session
+            || (session > self.room_session && !matches!(event, RoomEvent::UpdateRoom { .. }))
+        {
+            return;
+        }
+        match event {
+            RoomEvent::UpdateRoom {
+                room_id,
+                title,
+                live_status,
+                area_id,
+            } => {
+                let real_id = room_id.real_id();
+                let owner_uid = room_id.owner_uid();
+                let is_new_room = self.room.as_ref().map(|r| r.real_id()) != Some(real_id);
+                let new_session = session != self.room_session;
+                if new_session {
+                    self.room_session = session;
+                    self.connected = false;
+                    self.online_count = 0;
+                    let visible = self.dashboard_view.is_some()
+                        || self
+                            .audience_window
+                            .is_some_and(|w| cx.windows().contains(&w));
+                    self.audience_view.update(cx, |view, cx| {
+                        view.set_session(session, cx);
+                        if visible {
+                            view.fetch_data();
+                        }
+                    });
+                }
+                if is_new_room {
+                    self.feed.update(cx, |feed, cx| feed.clear(cx));
+                    self.selected_user.borrow_mut().take();
+                }
+                let title_clone = title.clone();
+                self.setting_view.update(cx, |view, cx| {
+                    view.set_room(session, real_id, owner_uid, cx);
+                    view.set_live_status(live_status, cx);
+                    view.set_room_title(title_clone, cx);
+                    view.set_area_id(area_id, cx);
+                });
+
+                if let Some(db) = &self.database {
+                    self.statistics_view.update(cx, |view, cx| {
+                        view.set_database(db.clone());
+                        view.set_room_id(Some(real_id), cx);
+                    });
+
+                    if is_new_room {
+                        let db_clone = db.clone();
+                        self.gift_view.update(cx, |view, cx| {
+                            view.load_from_database(&db_clone, real_id, cx);
+                        });
+                        let db_clone = db.clone();
+                        self.superchat_view.update(cx, |view, cx| {
+                            view.load_from_database(&db_clone, real_id, cx);
+                        });
+
+                        let since = chrono::Utc::now().timestamp() - 30 * 60;
+                        if let Ok(recent_danmus) =
+                            db.get_recent_danmus_since(real_id, since, MAX_DANMU_COUNT)
+                        {
+                            self.feed.update(cx, |feed, cx| {
+                                feed.follow_tail(cx);
+                                for danmu in recent_danmus {
+                                    feed.push(DisplayMessage::Danmu(danmu), cx);
+                                }
+                            });
+                        }
+                    }
+                }
+
+                self.room = Some(room_id);
+                self.room_title = title;
+                self.area_id = area_id;
+
+                self.live_status = live_status;
+
+                // Update tray state
+                self.update_tray_state();
+            }
+            RoomEvent::UpdateOnline { count } => {
+                self.online_count = count;
+            }
+            RoomEvent::NewDanmu(danmu) => {
+                if !danmu.is_generated {
+                    self.push_display_message(DisplayMessage::Danmu(danmu), cx);
+                }
+            }
+            RoomEvent::NewInteract(interact) => {
+                if self.interact_display {
+                    self.push_display_message(DisplayMessage::Interact(interact), cx);
+                }
+            }
+            RoomEvent::NewEntryEffect(entry) => {
+                let is_guard_entry = entry.privilege_type >= 1 && entry.privilege_type <= 3;
+                let should_display = if is_guard_entry {
+                    self.guard_effect
+                } else {
+                    self.level_effect
+                };
+
+                if should_display {
+                    self.push_display_message(DisplayMessage::EntryEffect(entry), cx);
+                }
+            }
+            RoomEvent::NewGift(gift) => {
+                self.push_display_message(DisplayMessage::Gift(gift.clone()), cx);
+                self.gift_view.update(cx, |view, cx| {
+                    view.add_gift(gift, cx);
+                });
+            }
+            RoomEvent::NewGuard(guard) => {
+                self.push_display_message(DisplayMessage::Guard(guard.clone()), cx);
+                self.gift_view.update(cx, |view, cx| {
+                    view.add_guard(guard, cx);
+                });
+            }
+            RoomEvent::NewSuperChat(sc) => {
+                self.push_display_message(DisplayMessage::SuperChat(sc.clone()), cx);
+                self.superchat_view.update(cx, |view, cx| {
+                    view.add_superchat(sc, cx);
+                });
+            }
+            RoomEvent::ConnectionStatus { connected } => {
+                self.connected = connected;
+                self.update_tray_state();
+            }
+            RoomEvent::LiveStart => {
+                self.live_status = 1;
+                self.setting_view
+                    .update(cx, |view, cx| view.set_live_status(1, cx));
+                self.update_tray_state();
+            }
+            RoomEvent::LiveEnd => {
+                self.live_status = 0;
+                self.setting_view.update(cx, |view, cx| {
+                    view.set_live_status(0, cx);
+                });
+                self.update_tray_state();
+            }
+            RoomEvent::RtmpInfo { addr, code } => {
+                self.setting_view
+                    .update(cx, |view, cx| view.set_rtmp_info(addr, code, cx));
+            }
+            RoomEvent::FaceAuthRequired { qr_url } => {
+                self.setting_view
+                    .update(cx, |view, cx| view.show_face_auth_dialog(qr_url, cx));
+            }
+            RoomEvent::AudienceListFetched { list } => {
+                self.audience_view
+                    .update(cx, |view, cx| view.set_audience_list(list, cx));
+            }
+            RoomEvent::GuardListFetched { list, total, page } => {
+                self.audience_view
+                    .update(cx, |view, cx| view.set_guard_list(list, total, page, cx));
+            }
+            RoomEvent::DataCleared => {
+                self.feed.update(cx, |feed, cx| feed.clear(cx));
+            }
+            RoomEvent::RoomChange(room_change) => {
+                if !room_change.title.is_empty() {
+                    self.room_title = room_change.title.clone();
+                    self.setting_view.update(cx, |view, cx| {
+                        view.set_room_title(room_change.title, cx);
+                    });
+                    self.update_tray_state();
+                }
+            }
+            RoomEvent::DetailUpdate(_) | RoomEvent::Warning(_) | RoomEvent::CutOff(_) => {}
+        }
+    }
+
     pub(super) fn process_events(&mut self, cx: &mut Context<Self>) {
         let mut obs_updated = false;
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                Event::UpdateRoom {
-                    room_id,
-                    title,
-                    live_status,
-                    area_id,
-                } => {
-                    let real_id = room_id.real_id();
-                    let owner_uid = room_id.owner_uid();
-                    let title_clone = title.clone();
-                    self.setting_view.update(cx, |view, cx| {
-                        view.set_room_id(Some(real_id), Some(owner_uid), cx);
-                        view.set_room_title(title_clone, cx);
-                        view.set_area_id(area_id, cx);
-                    });
-
-                    let is_new_room = self.room.as_ref().map(|r| r.real_id()) != Some(real_id);
-
-                    if let Some(db) = &self.database {
-                        self.statistics_view.update(cx, |view, cx| {
-                            view.set_database(db.clone());
-                            view.set_room_id(Some(real_id), cx);
-                        });
-
-                        if is_new_room {
-                            let db_clone = db.clone();
-                            self.gift_view.update(cx, |view, cx| {
-                                view.load_from_database(&db_clone, real_id, cx);
-                            });
-                            let db_clone = db.clone();
-                            self.superchat_view.update(cx, |view, cx| {
-                                view.load_from_database(&db_clone, real_id, cx);
-                            });
-
-                            let since = chrono::Utc::now().timestamp() - 30 * 60;
-                            if let Ok(recent_danmus) =
-                                db.get_recent_danmus_since(real_id, since, MAX_DANMU_COUNT)
-                            {
-                                self.feed.update(cx, |feed, cx| {
-                                    feed.follow_tail(cx);
-                                    for danmu in recent_danmus {
-                                        feed.push(DisplayMessage::Danmu(danmu), cx);
-                                    }
-                                });
-                            }
-                        }
-                    }
-
-                    self.room = Some(room_id);
-                    self.room_title = title;
-                    self.area_id = area_id;
-
-                    if is_new_room {
-                        self.live_status = live_status;
-                    }
-
-                    // Update tray state
-                    self.update_tray_state();
-                }
-                Event::UpdateOnline { count } => {
-                    self.online_count = count;
-                }
-                Event::NewDanmu(danmu) => {
-                    if !danmu.is_generated {
-                        self.push_display_message(DisplayMessage::Danmu(danmu), cx);
-                    }
-                }
-                Event::NewInteract(interact) => {
-                    if self.interact_display {
-                        self.push_display_message(DisplayMessage::Interact(interact), cx);
-                    }
-                }
-                Event::NewEntryEffect(entry) => {
-                    let is_guard_entry = entry.privilege_type >= 1 && entry.privilege_type <= 3;
-                    let should_display = if is_guard_entry {
-                        self.guard_effect
-                    } else {
-                        self.level_effect
-                    };
-
-                    if should_display {
-                        self.push_display_message(DisplayMessage::EntryEffect(entry), cx);
-                    }
-                }
-                Event::NewGift(gift) => {
-                    self.push_display_message(DisplayMessage::Gift(gift.clone()), cx);
-                    self.gift_view.update(cx, |view, cx| {
-                        view.add_gift(gift, cx);
-                    });
-                }
-                Event::NewGuard(guard) => {
-                    self.push_display_message(DisplayMessage::Guard(guard.clone()), cx);
-                    self.gift_view.update(cx, |view, cx| {
-                        view.add_guard(guard, cx);
-                    });
-                }
-                Event::NewSuperChat(sc) => {
-                    self.push_display_message(DisplayMessage::SuperChat(sc.clone()), cx);
-                    self.superchat_view.update(cx, |view, cx| {
-                        view.add_superchat(sc, cx);
-                    });
-                }
-                Event::ConnectionStatus { connected } => {
-                    self.connected = connected;
-                    self.update_tray_state();
-                }
+                Event::Room { session, event } => self.process_room_event(session, event, cx),
                 Event::ObsState(state) => {
-                    self.setting_view.update(cx, |view, cx| view.set_obs_state(state, cx));
+                    self.setting_view
+                        .update(cx, |view, cx| view.set_obs_state(state, cx));
                     obs_updated = true;
-                }
-                Event::LiveStart => {
-                    self.live_status = 1;
-                    self.update_tray_state();
-                }
-                Event::LiveEnd => {
-                    self.live_status = 0;
-                    self.setting_view.update(cx, |view, cx| {
-                        view.clear_rtmp_info(cx);
-                    });
-                    self.update_tray_state();
                 }
                 Event::LoginStatusChanged {
                     logged_in,
@@ -138,9 +201,8 @@ impl MainView {
                     } else {
                         None
                     };
-                    self.gift_view.update(cx, |view, cx| {
-                        view.set_online_account(account, cx)
-                    });
+                    self.gift_view
+                        .update(cx, |view, cx| view.set_online_account(account, cx));
                     self.logged_in = logged_in;
                     // Store the logged-in user's UID
                     self.logged_in_uid = if logged_in {
@@ -254,19 +316,6 @@ impl MainView {
                         self.pending_always_on_top = Some(always_on_top);
                     }
                 }
-                Event::RtmpInfo { addr, code } => {
-                    self.setting_view.update(cx, |view, cx| {
-                        view.set_rtmp_info(addr, code, cx);
-                    });
-                }
-                Event::FaceAuthRequired { qr_url } => {
-                    self.setting_view.update(cx, |view, cx| {
-                        view.show_face_auth_dialog(qr_url, cx);
-                    });
-                }
-                Event::ClearDanmuList => {
-                    self.feed.update(cx, |feed, cx| feed.clear(cx));
-                }
                 Event::UserInfoFetched { uid, user_info } => {
                     let mut selected = self.selected_user.borrow_mut();
                     if let Some(ref mut user) = *selected {
@@ -274,16 +323,6 @@ impl MainView {
                             user.fetched_info = Some(user_info);
                         }
                     }
-                }
-                Event::AudienceListFetched { list } => {
-                    self.audience_view.update(cx, |view, cx| {
-                        view.set_audience_list(list, cx);
-                    });
-                }
-                Event::GuardListFetched { list, total, page } => {
-                    self.audience_view.update(cx, |view, cx| {
-                        view.set_guard_list(list, total, page, cx);
-                    });
                 }
                 Event::PluginsRefreshed { plugins } => {
                     let ui_plugins: Vec<crate::views::setting_view::PluginInfo> = plugins
@@ -307,28 +346,20 @@ impl MainView {
                         // Status will be cleared when user starts typing a new URL
                     }
                 }
-                Event::DataCleared => {
-                    // Clear all UI lists when data is cleared
-                    self.feed.update(cx, |feed, cx| feed.clear(cx));
-                    // Gift and SC views will be reloaded from database (which is now empty)
-                    tracing::info!("Data cleared, UI lists reset");
-                }
-                Event::RoomChange(room_change) => {
-                    // Update room title when it changes via WebSocket
-                    if !room_change.title.is_empty() {
-                        self.room_title = room_change.title.clone();
-                        self.setting_view.update(cx, |view, cx| {
-                            view.set_room_title(room_change.title, cx);
-                        });
-                    }
-                }
                 Event::UpdateInstallProgress(progress) => {
-                    self.update_dialog.update(cx, |dialog, cx| dialog.progress(progress, cx));
+                    self.update_dialog
+                        .update(cx, |dialog, cx| dialog.progress(progress, cx));
                 }
-                Event::UpdateInstallFailed { version, release_url, error } => {
+                Event::UpdateInstallFailed {
+                    version,
+                    release_url,
+                    error,
+                } => {
                     self.update_dialog.update(cx, |dialog, cx| {
                         // Preserve the release URL when a preparation error does not include one.
-                        if !release_url.is_empty() { dialog.show(version, release_url, cx); }
+                        if !release_url.is_empty() {
+                            dialog.show(version, release_url, cx);
+                        }
                         dialog.fail(error, cx);
                     });
                 }
