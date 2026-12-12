@@ -49,18 +49,27 @@ pub struct SerializableGift {
     pub uname: String,
     pub gift_name: String,
     pub num: u32,
+    /// Legacy integer price, including the old conversion for silver.
     pub price: u32,
+    pub coin_type: String,
+    /// Paid total for all items. Non-gold gifts contribute zero.
+    pub price_milli_yuan: u128,
+    pub price_cny: f64,
     pub timestamp: i64,
 }
 
 impl From<&GiftMessage> for SerializableGift {
     fn from(msg: &GiftMessage) -> Self {
+        let price_milli_yuan = msg.paid_milli_yuan().unwrap_or_default();
         Self {
             uid: msg.sender.uid,
             uname: msg.sender.uname.clone(),
             gift_name: msg.gift_info.name.clone(),
             num: msg.num,
-            price: (msg.gift_info.price * msg.num as u64 / 1000) as u32,
+            price: (msg.total_coins() / 1000) as u32,
+            coin_type: msg.gift_info.coin_type.clone(),
+            price_milli_yuan,
+            price_cny: price_milli_yuan as f64 / 1000.0,
             timestamp: msg.timestamp,
         }
     }
@@ -72,7 +81,12 @@ pub struct SerializableGuard {
     pub uname: String,
     pub guard_level: u32,
     pub num: u32,
+    /// Legacy whole-yuan price.
     pub price: u32,
+    pub coin_type: &'static str,
+    /// Guard price is already the purchase total, not a monthly rate.
+    pub price_milli_yuan: u64,
+    pub price_cny: f64,
     pub timestamp: i64,
 }
 
@@ -84,6 +98,9 @@ impl From<&GuardMessage> for SerializableGuard {
             guard_level: msg.guard_level as u32,
             num: msg.num,
             price: (msg.price / 1000) as u32,
+            coin_type: "gold",
+            price_milli_yuan: msg.price,
+            price_cny: msg.price as f64 / 1000.0,
             timestamp: msg.timestamp,
         }
     }
@@ -183,5 +200,65 @@ impl PluginEvent {
             RoomEvent::LiveEnd => Some(PluginEvent::LiveEnd),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gift_wire_prices_preserve_legacy_integers_and_distinguish_free_gifts() {
+        let mut gift = GiftMessage::from_raw(
+            &json!({"data": {
+                "uid": 7, "uname": "viewer", "giftId": 1, "giftName": "gift",
+                "price": 125, "num": 3, "coin_type": "gold"
+            }}),
+            1,
+        )
+        .unwrap();
+        let event = serde_json::to_value(PluginEvent::NewGift((&gift).into())).unwrap();
+        assert_eq!(event["type"], "NewGift");
+        let data = &event["data"];
+        assert_eq!(data["price"].as_u64(), Some(0));
+        assert_eq!(data["coin_type"], "gold");
+        assert_eq!(data["price_milli_yuan"].as_u64(), Some(375));
+        assert_eq!(data["price_cny"], 0.375);
+
+        gift.gift_info.price = 2_000_000_125;
+        let event = serde_json::to_value(PluginEvent::NewGift((&gift).into())).unwrap();
+        let data = &event["data"];
+        assert_eq!(data["price"].as_u64(), Some(6_000_000));
+        assert_eq!(data["price_milli_yuan"].as_u64(), Some(6_000_000_375));
+        assert_eq!(data["price_cny"], 6_000_000.375);
+
+        gift.gift_info.coin_type = "silver".into();
+        gift.gift_info.price = 1500;
+        let event = serde_json::to_value(PluginEvent::NewGift((&gift).into())).unwrap();
+        let data = &event["data"];
+        assert_eq!(data["price"].as_u64(), Some(4));
+        assert_eq!(data["coin_type"], "silver");
+        assert_eq!(data["price_milli_yuan"].as_u64(), Some(0));
+        assert_eq!(data["price_cny"], 0.0);
+    }
+
+    #[test]
+    fn guard_wire_price_is_the_purchase_total_even_for_multiple_months() {
+        let guard = GuardMessage::from_raw(
+            &json!({"data": {
+                "uid": 7, "username": "viewer", "guard_level": 3, "price": 198125, "num": 3
+            }}),
+            1,
+        )
+        .unwrap();
+        let event = serde_json::to_value(PluginEvent::NewGuard((&guard).into())).unwrap();
+        assert_eq!(event["type"], "NewGuard");
+        let data = &event["data"];
+        assert_eq!(data["num"], 3);
+        assert_eq!(data["price"].as_u64(), Some(198));
+        assert_eq!(data["coin_type"], "gold");
+        assert_eq!(data["price_milli_yuan"].as_u64(), Some(198125));
+        assert_eq!(data["price_cny"], 198.125);
     }
 }

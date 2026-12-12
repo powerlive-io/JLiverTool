@@ -319,55 +319,37 @@ impl StatisticsView {
     /// Refresh statistics from database
     pub fn refresh_stats(&mut self) {
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            if self.use_custom_range {
-                // Custom time range mode - calculate timestamps from date and time
-                if let (Some(start_date), Some(end_date)) =
+            let (start, end, bucket_seconds) = if self.use_custom_range {
+                let (Some(start_date), Some(end_date)) =
                     (self.custom_start_date, self.custom_end_date)
-                {
-                    let start = naive_date_time_to_timestamp(
-                        start_date,
-                        self.custom_start_hour,
-                        self.custom_start_minute,
-                    );
-                    let end = naive_date_time_to_timestamp(
-                        end_date,
-                        self.custom_end_hour,
-                        self.custom_end_minute,
-                    );
-
-                    if end > start {
-                        // Get summary stats for the custom time range
-                        if let Ok(stats) = db.get_time_based_stats_range(room_id, start, end) {
-                            self.stats = stats;
-                        }
-
-                        // Calculate bucket size based on duration
-                        let duration = end - start;
-                        let bucket_seconds = calculate_bucket_seconds(duration);
-
-                        // Get time series data
-                        if let Ok(series) =
-                            db.get_time_series_stats_range(room_id, start, end, bucket_seconds)
-                        {
-                            self.time_series = series;
-                        }
-                    }
+                else {
+                    return;
+                };
+                let start = naive_date_time_to_timestamp(
+                    start_date,
+                    self.custom_start_hour,
+                    self.custom_start_minute,
+                );
+                let end = naive_date_time_to_timestamp(
+                    end_date,
+                    self.custom_end_hour,
+                    self.custom_end_minute,
+                );
+                if end < start {
+                    return;
                 }
+                (start, end, calculate_bucket_seconds(end - start))
             } else {
-                // Preset period mode
-                let since = chrono::Utc::now().timestamp() - self.period.total_seconds();
+                // Include the current second in exactly one period of samples.
+                let end = chrono::Utc::now().timestamp();
+                let start = end - self.period.total_seconds() + 1;
+                (start, end, self.period.bucket_seconds())
+            };
 
-                // Get summary stats for the displayed time range
-                if let Ok(stats) = db.get_time_based_stats(room_id, since) {
-                    self.stats = stats;
-                }
-
-                // Get time series data with bucket size based on period
-                if let Ok(series) =
-                    db.get_time_series_stats(room_id, since, self.period.bucket_seconds())
-                {
-                    self.time_series = series;
-                }
+            if let Ok((stats, series)) = db.get_stats_snapshot(room_id, start, end, bucket_seconds)
+            {
+                self.stats = stats;
+                self.time_series = series;
             }
         }
     }

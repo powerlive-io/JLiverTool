@@ -259,8 +259,11 @@ jliverAPI.reconnect();
         uid: 12345,              // 用户 UID
         uname: "用户名",          // 用户名
         gift_name: "礼物名称",    // 礼物名称
-        num: 1,                  // 礼物数量
-        price: 100,              // 总价值（元）
+        num: 3,                  // 礼物数量
+        coin_type: "gold",       // 原始币种：gold 为付费，silver 为免费
+        price_milli_yuan: 375,   // 付费总额（千分之一元，整数）
+        price_cny: 0.375,        // 付费总额（元）
+        price: 0,                // 兼容旧插件：原始单价 × 数量 / 1000 向下取整
         timestamp: 1234567890    // 时间戳（秒）
     }
 }
@@ -276,11 +279,18 @@ jliverAPI.reconnect();
         uname: "用户名",          // 用户名
         guard_level: 3,          // 舰长等级：1=总督, 2=提督, 3=舰长
         num: 1,                  // 数量（月数）
-        price: 198,              // 价格（元）
+        coin_type: "gold",       // 大航海固定为 gold
+        price_milli_yuan: 198125, // 本次购买总额（千分之一元，整数）
+        price_cny: 198.125,      // 本次购买总额（元）
+        price: 198,              // 兼容旧插件：总额按元向下取整
         timestamp: 1234567890    // 时间戳（秒）
     }
 }
 ```
+
+`NewGift` 和 `NewGuard` 的金额都已包含数量，不要再乘 `num`。展示金额用 `price_cny`，累计时建议先对 `price_milli_yuan` 求和，再除以 1000。非 `gold` 礼物的这两个字段均为 0；旧字段 `price` 沿用原算法，免费礼物也可能非零，不能用它判断是否付费。
+
+旧版 JLiverTool 没有这三个新字段。仅用于展示时可用 `data.price_cny ?? data.price` 回退，无法从旧事件恢复币种和被截去的小数。
 
 ### NewSuperChat - 新醒目留言
 
