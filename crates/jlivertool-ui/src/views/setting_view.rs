@@ -3,6 +3,7 @@
 mod obs;
 mod theme_picker;
 mod tts_source;
+use crate::app::UiCommand;
 use crate::components::{draggable_area, render_window_controls, QrCodeView};
 use crate::theme::Colors;
 use gpui::assets::IconName;
@@ -15,8 +16,10 @@ use gpui::component::{
     v_flex, Icon,
 };
 use jlivertool_core::bilibili::api::{QrCodeStatus, UserInfoData};
+use jlivertool_core::config::{default_max_danmu_count, DANMU_COUNT_OPTIONS};
 use parking_lot::RwLock;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// Type alias for simple callbacks (no parameters)
 type SimpleCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
@@ -86,12 +89,11 @@ pub struct SettingView {
     // Room editing state
     room_input: Arc<RwLock<RoomInputState>>,
     // Account info
-    account: Arc<RwLock<AccountState>>,
+    account: AccountState,
+    login_commands: Option<mpsc::Sender<UiCommand>>,
     // QR code view
     qr_code_view: Entity<QrCodeView>,
     // Callbacks
-    on_qr_login: Option<SimpleCallback>,
-    on_logout: Option<SimpleCallback>,
     on_change_room: Option<RoomCallback>,
     on_opacity_change: Option<FloatCallback>,
     on_open_gift_window: Option<SimpleCallback>,
@@ -237,8 +239,7 @@ pub struct RoomInputState {
 pub struct AccountState {
     pub logged_in: bool,
     pub user_info: Option<UserInfoData>,
-    pub qr_dialog_open: bool,
-    pub qr_url: Option<String>,
+    pub qr_request_id: Option<u64>,
     pub qr_status: Option<QrCodeStatus>,
 }
 
@@ -322,10 +323,9 @@ impl SettingView {
             face_auth_qr_url: String::new(),
             face_auth_qr_view,
             room_input: Arc::new(RwLock::new(RoomInputState::default())),
-            account: Arc::new(RwLock::new(AccountState::default())),
+            account: AccountState::default(),
+            login_commands: None,
             qr_code_view,
-            on_qr_login: None,
-            on_logout: None,
             on_change_room: None,
             on_opacity_change: None,
             on_open_gift_window: None,
@@ -354,7 +354,7 @@ impl SettingView {
             plugin_ws_port: Arc::new(RwLock::new("8081".to_string())),
             plugin_http_port: Arc::new(RwLock::new("8080".to_string())),
             on_plugin_port_change: None,
-            max_danmu_count: Arc::new(RwLock::new(200)),
+            max_danmu_count: Arc::new(RwLock::new(default_max_danmu_count())),
             log_level: Arc::new(RwLock::new("info".to_string())),
             on_advanced_settings_change: None,
             on_clear_data: None,
@@ -439,7 +439,7 @@ impl SettingView {
 
     /// Check if the logged-in user owns the current room
     fn is_room_owner(&self) -> bool {
-        let account = self.account.read();
+        let account = &self.account;
         if !account.logged_in {
             return false;
         }
@@ -457,20 +457,8 @@ impl SettingView {
         self.on_change_room = Some(Arc::new(callback));
     }
 
-    /// Set login callback
-    pub fn on_qr_login<F>(&mut self, callback: F)
-    where
-        F: Fn(&mut Window, &mut App) + Send + Sync + 'static,
-    {
-        self.on_qr_login = Some(Arc::new(callback));
-    }
-
-    /// Set logout callback
-    pub fn on_logout<F>(&mut self, callback: F)
-    where
-        F: Fn(&mut Window, &mut App) + Send + Sync + 'static,
-    {
-        self.on_logout = Some(Arc::new(callback));
+    pub(crate) fn set_login_commands(&mut self, commands: mpsc::Sender<UiCommand>) {
+        self.login_commands = Some(commands);
     }
 
     /// Set opacity change callback
@@ -752,41 +740,76 @@ impl SettingView {
         user_info: Option<UserInfoData>,
         cx: &mut Context<Self>,
     ) {
-        let mut account = self.account.write();
-        account.logged_in = logged_in;
-        account.user_info = user_info;
-        if logged_in {
-            account.qr_dialog_open = false;
-            account.qr_url = None;
-            account.qr_status = None;
+        self.account.logged_in = logged_in;
+        self.account.user_info = user_info;
+        // Startup verification can restore a session during a scan. Keep it as
+        // the fallback on cancel, without cancelling the user's newer request.
+        if logged_in && self.account.qr_request_id.is_none() {
+            self.account.qr_status = None;
         }
-        drop(account);
         cx.notify();
     }
 
-    /// Update QR code info
-    pub fn set_qr_code(&mut self, url: String, cx: &mut Context<Self>) {
-        // Update QR code view
-        self.qr_code_view.update(cx, |view, cx| {
-            view.set_data(url.clone(), cx);
-        });
+    fn send_login_command(&self, command: UiCommand) -> bool {
+        self.login_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+    }
 
-        let mut account = self.account.write();
-        account.qr_url = Some(url);
-        account.qr_dialog_open = true;
-        account.qr_status = Some(QrCodeStatus::NeedScan);
-        drop(account);
+    fn start_qr_login(&mut self, cx: &mut Context<Self>) {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        if (self.account.logged_in && self.account.qr_status != Some(QrCodeStatus::Error))
+            || self.account.qr_status == Some(QrCodeStatus::Success)
+        {
+            return;
+        }
+        let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        self.clear_qr_login(cx);
+        if self.send_login_command(UiCommand::RequestQrLogin { request_id }) {
+            self.account.qr_request_id = Some(request_id);
+        } else {
+            self.account.qr_status = Some(QrCodeStatus::Error);
+        }
         cx.notify();
     }
 
-    /// Update QR code status
-    pub fn set_qr_status(&mut self, status: QrCodeStatus, cx: &mut Context<Self>) {
-        let mut account = self.account.write();
-        account.qr_status = Some(status);
-        if status == QrCodeStatus::Expired {
-            account.qr_dialog_open = false;
+    fn clear_qr_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(request_id) = self.account.qr_request_id.take() {
+            self.send_login_command(UiCommand::CancelQrLogin { request_id });
         }
-        drop(account);
+        self.account.qr_status = None;
+        self.qr_code_view.update(cx, QrCodeView::clear);
+    }
+
+    pub(crate) fn set_qr_code(&mut self, request_id: u64, url: String, cx: &mut Context<Self>) {
+        if self.account.qr_request_id != Some(request_id) {
+            return;
+        }
+        self.qr_code_view
+            .update(cx, |view, cx| view.set_data(url, cx));
+        self.account.qr_status = Some(QrCodeStatus::NeedScan);
+        cx.notify();
+    }
+
+    pub(crate) fn set_qr_status(
+        &mut self,
+        request_id: u64,
+        status: QrCodeStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account.qr_request_id != Some(request_id) {
+            return;
+        }
+        if !matches!(status, QrCodeStatus::NeedScan | QrCodeStatus::NeedConfirm) {
+            self.account.qr_request_id = None;
+            self.qr_code_view.update(cx, QrCodeView::clear);
+        }
+        self.account.qr_status = (status != QrCodeStatus::Expired).then_some(status);
+        if status == QrCodeStatus::Success
+            && !self.send_login_command(UiCommand::ConfirmQrLogin { request_id })
+        {
+            self.account.qr_status = Some(QrCodeStatus::Error);
+        }
         cx.notify();
     }
 
@@ -901,17 +924,16 @@ impl SettingView {
     }
 
     fn render_account_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let account = self.account.read().clone();
-        let entity = cx.entity().clone();
+        let account = &self.account;
+        let show_qr = account.qr_request_id.is_some() || account.qr_status.is_some();
 
         self.render_section_card(
             v_flex()
                 .w_full()
                 .child(self.render_section_title(IconName::CircleUser, "账号设置"))
-                .child(if account.logged_in {
+                .child(if account.logged_in && !show_qr {
                 // Logged in state
                 let user_info = account.user_info.clone();
-                let on_logout = self.on_logout.clone();
 
                 h_flex()
                     .w_full()
@@ -984,21 +1006,21 @@ impl SettingView {
                             .child(
                                 div()
                                     .id("logout-link")
+                                    .debug_selector(|| "logout-link".into())
                                     .text_size(px(12.0))
                                     .text_color(Colors::accent())
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(Colors::error()))
                                     .child("注销登录")
-                                    .on_click(move |_event, window, cx| {
-                                        if let Some(ref callback) = on_logout {
-                                            callback(window, cx);
-                                        }
-                                    }),
+                                    .on_click(cx.listener(|view, _, _, _| {
+                                        view.send_login_command(UiCommand::RequestLogout);
+                                    })),
                             ),
                     )
                     .into_any_element()
-            } else if account.qr_dialog_open {
+            } else if show_qr {
                 // QR code scanning state
+                let request_id = account.qr_request_id;
                 let status_text = match account.qr_status {
                     Some(QrCodeStatus::NeedScan) => "请使用 bilibili App 扫描二维码",
                     Some(QrCodeStatus::NeedConfirm) => "已扫码，请在手机上确认登录",
@@ -1015,14 +1037,14 @@ impl SettingView {
                     _ => Colors::text_secondary(),
                 };
 
-                let on_qr_login = self.on_qr_login.clone();
-
                 v_flex()
                     .w_full()
                     .gap_4()
                     .items_center()
                     // QR code display
-                    .child(self.qr_code_view.clone())
+                    .when(request_id.is_some(), |this| {
+                        this.child(self.qr_code_view.clone())
+                    })
                     // Status text
                     .child(
                         div()
@@ -1031,12 +1053,13 @@ impl SettingView {
                             .child(status_text),
                     )
                     // Action buttons
-                    .child(
-                        h_flex()
+                    .when(account.qr_status != Some(QrCodeStatus::Success), |this| {
+                        this.child(h_flex()
                             .gap_2()
                             .child(
                                 div()
                                     .id("cancel-qr-btn")
+                                    .debug_selector(|| "cancel-qr-btn".into())
                                     .px_4()
                                     .py_2()
                                     .rounded_md()
@@ -1046,13 +1069,14 @@ impl SettingView {
                                     .text_size(px(12.0))
                                     .text_color(Colors::text_secondary())
                                     .child("取消")
-                                    .on_click({
-                                        let account = self.account.clone();
-                                        move |_event, _window, cx| {
-                                            account.write().qr_dialog_open = false;
-                                            entity.update(cx, |_, cx| cx.notify());
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if view.account.qr_request_id == request_id
+                                            && view.account.qr_status != Some(QrCodeStatus::Success)
+                                        {
+                                            view.clear_qr_login(cx);
+                                            cx.notify();
                                         }
-                                    }),
+                                    })),
                             )
                             .when(
                                 matches!(
@@ -1072,20 +1096,16 @@ impl SettingView {
                                             .text_size(px(12.0))
                                             .text_color(Colors::button_text())
                                             .child("重新获取")
-                                            .on_click(move |_event, window, cx| {
-                                                if let Some(ref callback) = on_qr_login {
-                                                    callback(window, cx);
-                                                }
-                                            }),
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.start_qr_login(cx);
+                                            })),
                                     )
                                 },
-                            ),
-                    )
+                            ))
+                    })
                     .into_any_element()
             } else {
                 // Not logged in state - show login prompt
-                let on_qr_login = self.on_qr_login.clone();
-
                 v_flex()
                     .w_full()
                     .py_4()
@@ -1126,6 +1146,7 @@ impl SettingView {
                     .child(
                         div()
                             .id("qr-login-btn")
+                            .debug_selector(|| "qr-login-btn".into())
                             .mt_2()
                             .px_6()
                             .py_2()
@@ -1136,11 +1157,9 @@ impl SettingView {
                             .text_size(px(13.0))
                             .text_color(Colors::button_text())
                             .child("扫码登录")
-                            .on_click(move |_event, window, cx| {
-                                if let Some(ref callback) = on_qr_login {
-                                    callback(window, cx);
-                                }
-                            }),
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.start_qr_login(cx);
+                            })),
                     )
                     .into_any_element()
             }),
@@ -3033,13 +3052,14 @@ impl SettingView {
                                             h_flex()
                                                 .gap_2()
                                                 .items_center()
-                                                .children([50usize, 100, 200, 500, 1000].into_iter().map(|count| {
+                                                .children(DANMU_COUNT_OPTIONS.into_iter().map(|count| {
                                                     let is_selected = count == current_max_danmu;
                                                     let max_danmu_count = max_danmu_count.clone();
                                                     let log_level = log_level.clone();
                                                     let callback = on_advanced_settings_change.clone();
                                                     div()
                                                         .id(SharedString::from(format!("max-danmu-{}", count)))
+                                                        .debug_selector(move || format!("max-danmu-{count}"))
                                                         .px_2()
                                                         .py_1()
                                                         .rounded(px(4.0))

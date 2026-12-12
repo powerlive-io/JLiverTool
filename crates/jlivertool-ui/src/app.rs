@@ -39,7 +39,10 @@ impl RoomCommand {
 #[derive(Debug)]
 pub enum UiCommand {
     /// Request QR code login
-    RequestQrLogin,
+    RequestQrLogin { request_id: u64 },
+    CancelQrLogin { request_id: u64 },
+    /// Accept a successful scan only if the UI still owns this request.
+    ConfirmQrLogin { request_id: u64 },
     /// Request logout
     RequestLogout,
     /// Load the authenticated creator center's category and gift catalog.

@@ -5,11 +5,11 @@
 // Hide console window on Windows in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod qr_login;
 mod room_session;
 
 use anyhow::Result;
-use room_session::RoomSession;
-use jlivertool_core::bilibili::api::{BiliApi, QrCodeStatus};
+use jlivertool_core::bilibili::api::{BiliApi, NavData, UserInfoData};
 use jlivertool_core::config::ConfigStore;
 use jlivertool_core::database::Database;
 use jlivertool_core::events::{Event, RoomEvent};
@@ -23,6 +23,7 @@ use jlivertool_plugin::PluginManager;
 use jlivertool_ui::{run_app_with_tray, PluginInfo, UiCommand};
 use notify_rust::Notification;
 use parking_lot::RwLock;
+use room_session::RoomSession;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -496,21 +497,6 @@ fn main() -> Result<()> {
         });
     });
 
-    // Check initial login status in async context
-    let event_sender_login = event_sender.clone();
-    let config_login = config.clone();
-    let api_login = api.clone();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create tokio runtime");
-
-        runtime.block_on(async move {
-            check_initial_login(event_sender_login, config_login, api_login).await;
-        });
-    });
-
     // Send initial config to UI
     {
         let config_read = config.read();
@@ -594,6 +580,23 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn login_user_info(nav: NavData) -> UserInfoData {
+    UserInfoData {
+        mid: nav.mid.unwrap_or(0),
+        name: nav.uname.unwrap_or_default(),
+        face: nav.face.unwrap_or_default(),
+        sign: String::new(),
+        level: 0,
+        sex: String::new(),
+        birthday: String::new(),
+        top_photo: String::new(),
+        fans_badge: false,
+        official: Default::default(),
+        vip: Default::default(),
+        live_room: None,
+    }
+}
+
 /// Check initial login status and fetch user info
 async fn check_initial_login(
     event_tx: EventSender,
@@ -610,21 +613,7 @@ async fn check_initial_login(
         match api_read.nav().await {
             Ok(nav_data) => {
                 if nav_data.is_login {
-                    // Build UserInfoData from NavData
-                    let user_info = jlivertool_core::bilibili::api::UserInfoData {
-                        mid: nav_data.mid.unwrap_or(0),
-                        name: nav_data.uname.unwrap_or_default(),
-                        face: nav_data.face.unwrap_or_default(),
-                        sign: String::new(),
-                        level: 0,
-                        sex: String::new(),
-                        birthday: String::new(),
-                        top_photo: String::new(),
-                        fans_badge: false,
-                        official: Default::default(),
-                        vip: Default::default(),
-                        live_room: None,
-                    };
+                    let user_info = login_user_info(nav_data);
                     info!("Login verified for user: {}", user_info.name);
                     let _ = event_tx.send(Event::LoginStatusChanged {
                         logged_in: true,
@@ -668,9 +657,19 @@ async fn handle_commands(
     let (switch_tx, switch_rx) = tokio::sync::watch::channel(0);
     let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
     let session = RoomSession::new(
-        event_tx.clone(), config.clone(), api.clone(), database, tts_manager.clone(),
+        event_tx.clone(),
+        config.clone(),
+        api.clone(),
+        database,
+        tts_manager.clone(),
     );
     tokio::spawn(session.run(switch_rx, room_rx, mock_messages_enabled));
+    let mut initial_login = Some(tokio::spawn(check_initial_login(
+        event_tx.clone(),
+        config.clone(),
+        api.clone(),
+    )));
+    let mut qr_login = qr_login::QrLogin::default();
     let mut gift_query_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut gift_types_task: Option<tokio::task::JoinHandle<()>> = None;
     let update_running = Arc::new(AtomicBool::new(false));
@@ -745,35 +744,36 @@ async fn handle_commands(
                     });
                 }));
             }
-            UiCommand::RequestQrLogin => {
-                info!("Starting QR login...");
-                let api_read = api.read().clone();
-
-                // Generate QR code
-                match api_read.qr_generate().await {
-                    Ok(qr_data) => {
-                        info!("QR code generated: {}", qr_data.url);
-                        let _ = event_tx.send(Event::QrCodeGenerated {
-                            url: qr_data.url.clone(),
-                            qrcode_key: qr_data.qrcode_key.clone(),
-                        });
-
-                        // Start polling for QR login status
-                        let qrcode_key = qr_data.qrcode_key;
-                        let event_tx = event_tx.clone();
-                        let config = config.clone();
-                        let api = api.clone();
-
-                        tokio::spawn(async move {
-                            poll_qr_login(qrcode_key, event_tx, config, api).await;
-                        });
-                    }
-                    Err(e) => {
-                        error!("Failed to generate QR code: {}", e);
-                    }
+            UiCommand::RequestQrLogin { request_id } => {
+                qr_login.start(request_id, api.read().clone(), event_tx.clone());
+            }
+            UiCommand::CancelQrLogin { request_id } => {
+                qr_login.cancel(request_id);
+            }
+            UiCommand::ConfirmQrLogin { request_id } => {
+                let Some(account) = qr_login.confirm(request_id).await else {
+                    continue;
+                };
+                // A late startup check must not clear the newly accepted cookies.
+                if let Some(task) = initial_login.take() {
+                    task.abort();
+                    let _ = task.await;
                 }
+                if let Err(e) = config.write().set_cookies(Some(account.cookies.clone())) {
+                    error!("Failed to save cookies: {}", e);
+                }
+                api.write().set_cookies(Some(account.cookies));
+                let _ = event_tx.send(Event::LoginStatusChanged {
+                    logged_in: true,
+                    user_info: account.user_info,
+                });
             }
             UiCommand::RequestLogout => {
+                qr_login.abort();
+                if let Some(task) = initial_login.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
                 if let Some(task) = gift_types_task.take() {
                     task.abort();
                 }
@@ -1225,104 +1225,6 @@ async fn handle_commands(
                 if let Err(e) = config.write().set("plugin_http_port", http_port) {
                     error!("Failed to save plugin_http_port: {}", e);
                 }
-            }
-        }
-    }
-}
-
-/// Poll QR login status
-async fn poll_qr_login(
-    qrcode_key: String,
-    event_tx: EventSender,
-    config: Arc<RwLock<ConfigStore>>,
-    api: Arc<RwLock<BiliApi>>,
-) {
-    let mut attempts = 0;
-    const MAX_ATTEMPTS: u32 = 60; // 2 minutes timeout
-
-    loop {
-        attempts += 1;
-        if attempts > MAX_ATTEMPTS {
-            let _ = event_tx.send(Event::QrLoginStatus {
-                status: QrCodeStatus::Expired,
-            });
-            break;
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-        let api_read = api.read().clone();
-        match api_read.qr_poll(&qrcode_key).await {
-            Ok((status, cookies_opt)) => {
-                let _ = event_tx.send(Event::QrLoginStatus { status });
-
-                match status {
-                    QrCodeStatus::Success => {
-                        if let Some(mut cookies) = cookies_opt {
-                            info!("QR login successful!");
-                            cookies.ensure_buvid3();
-
-                            // Save cookies
-                            if let Err(e) = config.write().set_cookies(Some(cookies.clone())) {
-                                error!("Failed to save cookies: {}", e);
-                            }
-
-                            // Update API cookies
-                            api.write().set_cookies(Some(cookies.clone()));
-
-                            // Fetch user info using nav() with new cookies
-                            let api_with_cookies = api.read().clone();
-                            match api_with_cookies.nav().await {
-                                Ok(nav_data) => {
-                                    if nav_data.is_login {
-                                        let user_info =
-                                            jlivertool_core::bilibili::api::UserInfoData {
-                                                mid: nav_data.mid.unwrap_or(0),
-                                                name: nav_data.uname.unwrap_or_default(),
-                                                face: nav_data.face.unwrap_or_default(),
-                                                sign: String::new(),
-                                                level: 0,
-                                                sex: String::new(),
-                                                birthday: String::new(),
-                                                top_photo: String::new(),
-                                                fans_badge: false,
-                                                official: Default::default(),
-                                                vip: Default::default(),
-                                                live_room: None,
-                                            };
-                                        let _ = event_tx.send(Event::LoginStatusChanged {
-                                            logged_in: true,
-                                            user_info: Some(user_info),
-                                        });
-                                    } else {
-                                        let _ = event_tx.send(Event::LoginStatusChanged {
-                                            logged_in: true,
-                                            user_info: None,
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("Failed to get user info: {}", e);
-                                    let _ = event_tx.send(Event::LoginStatusChanged {
-                                        logged_in: true,
-                                        user_info: None,
-                                    });
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    QrCodeStatus::Expired | QrCodeStatus::Error => {
-                        break;
-                    }
-                    _ => {
-                        // Continue polling
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Failed to poll QR status: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }
         }
     }

@@ -261,7 +261,9 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
-fn default_max_danmu_count() -> usize {
+pub const DANMU_COUNT_OPTIONS: [usize; 5] = [50, 100, 200, 500, 1000];
+
+pub fn default_max_danmu_count() -> usize {
     200
 }
 

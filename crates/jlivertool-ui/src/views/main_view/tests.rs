@@ -133,6 +133,103 @@ fn reconnect_reapplies_live_status_without_clearing_the_feed(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppContext) {
+    use jlivertool_core::bilibili::api::QrCodeStatus;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    let deliver = |event, window: &mut VisualTestContext| {
+        events.send(event).unwrap();
+        main.update(window, |view, cx| view.process_events(cx));
+        window.run_until_parked();
+    };
+    let start = |window: &mut VisualTestContext| {
+        click(window, "qr-login-btn");
+        let UiCommand::RequestQrLogin { request_id } = commands.try_recv().unwrap() else {
+            panic!("expected QR login");
+        };
+        request_id
+    };
+    let generated = |request_id| Event::QrCodeGenerated {
+        request_id,
+        url: format!("https://example.com/{request_id}"),
+    };
+    let status = |request_id, status| Event::QrLoginStatus { request_id, status };
+
+    let first = start(window);
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == first
+    ));
+    deliver(generated(first), window);
+    let second = start(window);
+    assert_ne!(first, second);
+    deliver(generated(second), window);
+    deliver(status(second, QrCodeStatus::NeedConfirm), window);
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == second
+    ));
+
+    let current = start(window);
+    deliver(generated(current), window);
+    deliver(status(second, QrCodeStatus::Expired), window);
+    deliver(status(second, QrCodeStatus::Success), window);
+    assert!(window.debug_bounds("cancel-qr-btn").is_some());
+    assert!(commands.try_recv().is_err());
+    assert!(!main.read_with(window, |view, _| view.logged_in));
+
+    // Startup verification can finish while the new account is being looked up.
+    let saved_session = Event::LoginStatusChanged {
+        logged_in: true,
+        user_info: None,
+    };
+    deliver(saved_session.clone(), window);
+    assert!(window.debug_bounds("cancel-qr-btn").is_some());
+    assert!(window.debug_bounds("logout-link").is_none());
+    assert!(commands.try_recv().is_err());
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == current
+    ));
+    assert!(window.debug_bounds("logout-link").is_some());
+
+    // With the same event order, continuing instead must accept the new scan.
+    deliver(
+        Event::LoginStatusChanged {
+            logged_in: false,
+            user_info: None,
+        },
+        window,
+    );
+    let current = start(window);
+    deliver(generated(current), window);
+    deliver(status(current, QrCodeStatus::NeedConfirm), window);
+    deliver(saved_session, window);
+    deliver(status(current, QrCodeStatus::Success), window);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::ConfirmQrLogin { request_id }) if request_id == current
+    ));
+    assert!(window.debug_bounds("cancel-qr-btn").is_none());
+    deliver(
+        Event::LoginStatusChanged {
+            logged_in: true,
+            user_info: None,
+        },
+        window,
+    );
+    assert!(window.debug_bounds("logout-link").is_some());
+}
+
+#[gpui::test]
 fn obs_settings_pick_the_source_for_the_footer_toggle(cx: &mut TestAppContext) {
     use gpui::{px, size};
     use jlivertool_core::obs::{Mixer, ObsCommand, ObsConnection, ObsState};
@@ -561,6 +658,64 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
         })
         .collect();
     assert_eq!(sent, [(12, "今天 / 明天".into())]);
+}
+
+#[gpui::test]
+fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext) {
+    use jlivertool_core::database::Database;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let db = Database::in_memory().unwrap();
+    let message = |i: usize| {
+        DanmuMessage::from_raw(&json!({"info":[[], i.to_string(), [42,"小满"]]}), None).unwrap()
+    };
+    for i in 0..505 {
+        db.insert_danmu(123, &message(i)).unwrap();
+    }
+    events.send(Event::ConfigLoaded {
+        always_on_top: false,
+        guard_effect: false,
+        level_effect: false,
+        opacity: 1.,
+        lite_mode: false,
+        medal_display: true,
+        interact_display: false,
+        gift_display: true,
+        theme: "dark".into(),
+        font_size: 14.,
+        tts_enabled: false,
+        tts_gift_enabled: false,
+        tts_sc_enabled: false,
+        tts_volume: 1.,
+        max_danmu_count: 500,
+        log_level: "info".into(),
+        auto_update_check: false,
+    }).unwrap();
+    events.send(snapshot(1, 123, 1)).unwrap();
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.into());
+        main
+    });
+    cx.add_window(|window, cx| Root::new(main.clone(), window, cx));
+    let settings = cx.read(|cx| main.read(cx).setting_view().clone());
+    let (_, cx) = cx.add_window_view(|window, cx| Root::new(settings, window, cx));
+    let expected = |range: std::ops::Range<usize>| range.map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(visible_messages(&main, cx), expected(5..505));
+
+    click(cx, "高级设置");
+    click(cx, "max-danmu-50");
+    assert_eq!(visible_messages(&main, cx), expected(455..505));
+    assert!(commands.try_iter().any(|cmd| matches!(
+        cmd,
+        UiCommand::UpdateAdvancedSettings { max_danmu: 50, .. }
+    )));
+    events.send(RoomEvent::NewDanmu(message(505)).in_session(1)).unwrap();
+    main.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(visible_messages(&main, cx), expected(456..506));
 }
 
 #[gpui::test]
