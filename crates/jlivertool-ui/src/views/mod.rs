@@ -25,6 +25,23 @@ pub use superchat_view::SuperChatView;
 pub use window_wrapper::WindowBoundsTracker;
 pub(crate) use window_wrapper::WindowFrame;
 
+/// Bound when the room snapshot arrives, even on re-entry to the same room.
+pub(crate) struct PanelClear {
+    session: u64,
+    tx: std::sync::mpsc::Sender<crate::app::UiCommand>,
+    pending: bool,
+}
+
+impl PanelClear {
+    fn request(&mut self, scope: jlivertool_core::events::ClearScope) -> bool {
+        if !self.pending {
+            let cmd = crate::app::RoomCommand::ClearHistory(scope).in_session(self.session);
+            self.pending = self.tx.send(cmd).is_ok();
+        }
+        self.pending
+    }
+}
+
 fn history_error_banner(action: &'static str) -> impl gpui::IntoElement {
     use crate::theme::Colors;
     use gpui::*;

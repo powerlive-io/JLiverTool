@@ -2,7 +2,7 @@ use super::{DisplayMessage, MainView};
 use crate::app::{RoomAction, RoomCommand, UiCommand};
 use gpui::component::Root;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
-use jlivertool_core::events::{Event, RoomEvent, RoomOperation};
+use jlivertool_core::events::{ClearScope, Event, RoomEvent, RoomOperation};
 use jlivertool_core::messages::{DanmuMessage, GiftMessage};
 use serde_json::json;
 use std::sync::mpsc;
@@ -216,9 +216,9 @@ fn clear_history_resets_all_panels_only_after_commit(cx: &mut TestAppContext) {
     click(window, "confirm-clear-data-btn");
     assert!(commands.try_iter().any(|cmd| matches!(
         cmd,
-        UiCommand::Room { session: 1, command: RoomCommand::ClearAllData }
+        UiCommand::Room { session: 1, command: RoomCommand::ClearHistory(ClearScope::AllHistory) }
     )));
-    send(RoomEvent::DataClearFailed);
+    send(RoomEvent::DataClearFailed(ClearScope::AllHistory));
     main.update(window, |m, cx| m.process_events(cx));
     let counts = |m: &MainView, cx: &gpui::App| {
         (
@@ -230,13 +230,76 @@ fn clear_history_resets_all_panels_only_after_commit(cx: &mut TestAppContext) {
     assert_eq!(main.read_with(window, counts), (2, 1, 1));
 
     // A new write can already be on disk when the UI drains the clear event.
-    send(RoomEvent::DataCleared);
+    send(RoomEvent::DataCleared(ClearScope::AllHistory));
     gift.room = 111;
     gift.id = "after".into();
     db.insert_gift(&gift).unwrap();
     send(RoomEvent::NewGift(gift));
     main.update(window, |m, cx| m.process_events(cx));
     assert_eq!(main.read_with(window, counts), (1, 1, 0));
+    assert_eq!(db.get_recent_gifts(111, 10).unwrap()[0].id, "after");
+}
+
+#[gpui::test]
+fn panel_clears_are_ordered_with_queued_live_events(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let db = std::sync::Arc::new(jlivertool_core::Database::in_memory().unwrap());
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.clone());
+        main
+    });
+    events.send(snapshot(1, 111, 1)).unwrap();
+    main.update(cx, |m, cx| m.process_events(cx));
+    let send = |event: RoomEvent| events.send(event.in_session(1)).unwrap();
+    let DisplayMessage::Gift(mut gift) = MainView::debug_message("gift", "old").unwrap() else {
+        unreachable!()
+    };
+    let DisplayMessage::SuperChat(mut sc) = MainView::debug_message("sc", "old").unwrap() else {
+        unreachable!()
+    };
+    gift.room = 111;
+    sc.room = 111;
+    db.insert_gift(&gift).unwrap();
+    db.insert_superchat(&sc).unwrap();
+    send(RoomEvent::NewGift(gift.clone()));
+    send(RoomEvent::NewSuperChat(sc));
+    let request = |scope, cx: &mut TestAppContext| {
+        main.update(cx, |m, cx| match scope {
+            ClearScope::RoomGifts => m.gift_view.update(cx, |v, cx| v.clear_all(cx)),
+            ClearScope::RoomSuperChats => m.superchat_view.update(cx, |v, cx| v.clear_all(cx)),
+            _ => unreachable!(),
+        });
+        assert!(commands.try_iter().any(|cmd| matches!(cmd,
+            UiCommand::Room { session: 1, command: RoomCommand::ClearHistory(s) } if scope == s
+        )));
+    };
+    request(ClearScope::RoomGifts, cx);
+    assert_eq!(db.get_recent_gifts(111, 10).unwrap().len(), 1);
+    db.clear_room_gifts(111).unwrap();
+    send(RoomEvent::DataCleared(ClearScope::RoomGifts));
+    gift.id = "after".into();
+    db.insert_gift(&gift).unwrap();
+    send(RoomEvent::NewGift(gift));
+    request(ClearScope::RoomSuperChats, cx);
+    send(RoomEvent::DataClearFailed(ClearScope::RoomSuperChats));
+    main.update(cx, |m, cx| {
+        m.process_events(cx);
+        assert!(matches!(m.gift_view.read(cx).mobile_records().as_slice(),
+            [DisplayMessage::Gift(g)] if g.id == "after"));
+        assert_eq!(m.superchat_view.read(cx).mobile_records().len(), 1);
+    });
+    request(ClearScope::RoomSuperChats, cx);
+    db.clear_superchats(111).unwrap();
+    send(RoomEvent::DataCleared(ClearScope::RoomSuperChats));
+    main.update(cx, |m, cx| {
+        m.process_events(cx);
+        assert!(m.superchat_view.read(cx).mobile_records().is_empty());
+        assert_eq!(m.gift_view.read(cx).mobile_records().len(), 1);
+        assert_eq!(m.feed.read(cx).visible_messages().count(), 3);
+    });
     assert_eq!(db.get_recent_gifts(111, 10).unwrap()[0].id, "after");
 }
 

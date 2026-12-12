@@ -10,7 +10,7 @@ use gpui::component::Root;
 use jlivertool_core::config::{ConfigStore, TtsProfile, TtsProvider, WindowConfig};
 use jlivertool_core::tts::CatalogModel;
 use jlivertool_core::database::Database;
-use jlivertool_core::events::{Event, RoomOperation};
+use jlivertool_core::events::{ClearScope, Event, RoomOperation};
 use jlivertool_core::types::WindowType;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicBool;
@@ -53,7 +53,7 @@ pub enum RoomCommand {
     Authenticated { login: u64, action: RoomAction },
     FetchAudienceList { request_id: u64 },
     FetchGuardList { request_id: u64, page: u32 },
-    ClearAllData,
+    ClearHistory(ClearScope),
 }
 
 impl RoomCommand {

@@ -10,6 +10,7 @@ use crate::views::online_gift_view::OnlineGiftView;
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::*;
 use jlivertool_core::database::Database;
+use jlivertool_core::events::ClearScope;
 use jlivertool_core::messages::{GiftMessage, GuardMessage};
 use layout::AmountInputs;
 use std::collections::VecDeque;
@@ -96,6 +97,7 @@ pub struct GiftView {
     opacity: f32,
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
+    pub(crate) clear: Option<super::PanelClear>,
     failed_action: Option<&'static str>,
     filtered_cache: Option<GiftRows>,
 }
@@ -118,6 +120,7 @@ impl GiftView {
             opacity: 1.0,
             database: None,
             room_id: None,
+            clear: None,
             failed_action: None,
             filtered_cache: None,
         }
@@ -305,18 +308,25 @@ impl GiftView {
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            if let Err(error) = db.clear_room_gifts(room_id) {
-                tracing::warn!("Failed to clear gift history: {error}");
-                self.failed_action = Some("清空");
-                cx.notify();
-                return;
-            }
+        if self.database.is_none() && self.clear.is_none() {
+            self.reset_history(cx);
+        } else if !self.clear.as_mut().is_some_and(|c| c.request(ClearScope::RoomGifts)) {
+            self.clear_failed(cx);
         }
-        self.reset_history(cx);
+    }
+
+    pub(crate) fn clear_failed(&mut self, cx: &mut Context<Self>) {
+        if let Some(clear) = &mut self.clear {
+            clear.pending = false;
+        }
+        self.failed_action = Some("清空");
+        cx.notify();
     }
 
     pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(clear) = &mut self.clear {
+            clear.pending = false;
+        }
         self.failed_action = None;
         self.gift_list.clear();
         self.invalidate_cache();
