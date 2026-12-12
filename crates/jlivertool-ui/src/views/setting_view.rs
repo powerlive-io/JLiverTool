@@ -3,7 +3,7 @@
 mod obs;
 mod theme_picker;
 mod tts_source;
-use crate::app::UiCommand;
+use crate::app::{ActionScope, UiCommand};
 use crate::components::{draggable_area, render_window_controls, QrCodeView};
 use crate::theme::Colors;
 use gpui::assets::IconName;
@@ -23,10 +23,10 @@ use std::sync::{mpsc, Arc};
 
 /// Type alias for simple callbacks (no parameters)
 type SimpleCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-/// Room selection takes a room ID; actions on the selected room take its session.
+/// Room selection takes a room ID; authenticated actions capture both sessions.
 type RoomCallback = Arc<dyn Fn(u64, &mut Window, &mut App) + Send + Sync>;
-/// Type alias for start live callback (session, area_id parameters)
-type StartLiveCallback = Arc<dyn Fn(u64, u64, &mut Window, &mut App) + Send + Sync>;
+type StartLiveCallback = Arc<dyn Fn(ActionScope, u64, &mut Window, &mut App) + Send + Sync>;
+type StopLiveCallback = Arc<dyn Fn(ActionScope, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for opacity/font size callbacks (f32 parameter)
 type FloatCallback = Arc<dyn Fn(f32, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for window display settings changes
@@ -45,8 +45,7 @@ type PluginRemoveCallback = Arc<dyn Fn(String, std::path::PathBuf, &mut Window, 
 type AdvancedSettingsCallback = Arc<dyn Fn(usize, String, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for open data folder callback
 type OpenDataFolderCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-/// Type alias for room title update callback (session, title)
-type RoomTitleCallback = Arc<dyn Fn(u64, String, &mut Window, &mut App) + Send + Sync>;
+type RoomTitleCallback = Arc<dyn Fn(ActionScope, String, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for update check callback
 type UpdateCheckCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 /// Type alias for auto update setting change callback (enabled)
@@ -73,7 +72,7 @@ pub struct SettingView {
     settings: Arc<RwLock<SettingsData>>,
     // Room ID display
     room_id: Option<u64>,
-    room_session: u64,
+    scope: ActionScope,
     is_live: bool,
     // Room owner UID (to check if user owns the room)
     room_owner_uid: Option<u64>,
@@ -83,7 +82,6 @@ pub struct SettingView {
     area_id: u64,
     // Face auth dialog state
     show_face_auth_dialog: bool,
-    face_auth_qr_url: String,
     // Face auth QR code view
     face_auth_qr_view: Entity<QrCodeView>,
     // Room editing state
@@ -100,11 +98,11 @@ pub struct SettingView {
     on_open_superchat_window: Option<SimpleCallback>,
     on_open_statistics_window: Option<SimpleCallback>,
     on_start_live: Option<StartLiveCallback>,
-    on_stop_live: Option<RoomCallback>,
+    on_stop_live: Option<StopLiveCallback>,
     on_window_settings_change: Option<WindowSettingsCallback>,
     on_theme_change: Option<ThemeCallback>,
     on_font_size_change: Option<FloatCallback>,
-    rtmp_info: Arc<RwLock<Option<RtmpInfo>>>,
+    rtmp_info: Option<RtmpInfo>,
     // Merge settings
     merge_settings: Arc<RwLock<MergeSettings>>,
     // Active tab
@@ -323,13 +321,12 @@ impl SettingView {
         Self {
             settings: Arc::new(RwLock::new(SettingsData::default())),
             room_id: None,
-            room_session: 0,
+            scope: ActionScope::default(),
             is_live: false,
             room_owner_uid: None,
             room_title: String::new(),
             area_id: 0,
             show_face_auth_dialog: false,
-            face_auth_qr_url: String::new(),
             face_auth_qr_view,
             room_input: Arc::new(RwLock::new(RoomInputState::default())),
             account: AccountState::default(),
@@ -345,7 +342,7 @@ impl SettingView {
             on_window_settings_change: None,
             on_theme_change: None,
             on_font_size_change: None,
-            rtmp_info: Arc::new(RwLock::new(None)),
+            rtmp_info: None,
             merge_settings: Arc::new(RwLock::new(MergeSettings::default())),
             active_tab: SettingsTab::Basic,
             on_tts_enabled_change: None,
@@ -386,12 +383,12 @@ impl SettingView {
     }
 
     pub fn set_room(&mut self, session: u64, room_id: u64, owner_uid: u64, cx: &mut Context<Self>) {
-        if self.room_session != session {
+        if self.scope.session != session {
             self.clear_status = ClearStatus::Idle;
             self.hide_face_auth_dialog(cx);
             self.clear_rtmp_info(cx);
         }
-        self.room_session = session;
+        self.scope.session = session;
         self.room_id = Some(room_id);
         self.room_owner_uid = Some(owner_uid);
         // Update input text if not editing
@@ -422,7 +419,6 @@ impl SettingView {
 
     /// Show face auth dialog with QR code
     pub fn show_face_auth_dialog(&mut self, qr_url: String, cx: &mut Context<Self>) {
-        self.face_auth_qr_url = qr_url.clone();
         self.show_face_auth_dialog = true;
         // Set the QR code data
         self.face_auth_qr_view.update(cx, |view, cx| {
@@ -434,14 +430,14 @@ impl SettingView {
     /// Hide face auth dialog
     pub fn hide_face_auth_dialog(&mut self, cx: &mut Context<Self>) {
         self.show_face_auth_dialog = false;
-        self.face_auth_qr_url.clear();
+        self.face_auth_qr_view.update(cx, QrCodeView::clear);
         cx.notify();
     }
 
     /// Set room title change callback
     pub fn on_room_title_change<F>(&mut self, callback: F)
     where
-        F: Fn(u64, String, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, String, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.on_room_title_change = Some(Arc::new(callback));
     }
@@ -501,14 +497,14 @@ impl SettingView {
 
     pub fn on_start_live<F>(&mut self, callback: F)
     where
-        F: Fn(u64, u64, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, u64, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.on_start_live = Some(Arc::new(callback));
     }
 
     pub fn on_stop_live<F>(&mut self, callback: F)
     where
-        F: Fn(u64, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.on_stop_live = Some(Arc::new(callback));
     }
@@ -725,7 +721,7 @@ impl SettingView {
 
     pub fn set_rtmp_info(&mut self, addr: String, code: String, cx: &mut Context<Self>) {
         self.is_live = true;
-        *self.rtmp_info.write() = Some(RtmpInfo { addr, code });
+        self.rtmp_info = Some(RtmpInfo { addr, code });
         cx.notify();
     }
 
@@ -738,17 +734,26 @@ impl SettingView {
     }
 
     fn clear_rtmp_info(&mut self, cx: &mut Context<Self>) {
-        *self.rtmp_info.write() = None;
+        self.rtmp_info = None;
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_credentials_visible(&self) -> (bool, bool) {
+        (self.rtmp_info.is_some(), self.show_face_auth_dialog)
     }
 
     /// Update login status
     pub fn set_login_status(
         &mut self,
+        login: u64,
         logged_in: bool,
         user_info: Option<UserInfoData>,
         cx: &mut Context<Self>,
     ) {
+        self.scope.login = login;
+        self.hide_face_auth_dialog(cx);
+        self.clear_rtmp_info(cx);
         self.account.logged_in = logged_in;
         self.account.user_info = user_info;
         // Startup verification can restore a session during a scan. Keep it as
@@ -1318,7 +1323,7 @@ impl SettingView {
                                             ))
                                             .child({
                                                 let title_input_state = title_input_state.clone();
-                                                let session = self.room_session;
+                                                let scope = self.scope;
                                                 let callback = on_room_title_change.clone();
                                                 div()
                                                     .id("update-title-btn")
@@ -1334,7 +1339,7 @@ impl SettingView {
                                                     .on_click(move |_event, window, cx| {
                                                         let title = title_input_state.read(cx).text().to_string();
                                                         if let Some(ref cb) = callback {
-                                                            cb(session, title, window, cx);
+                                                            cb(scope, title, window, cx);
                                                         }
                                                     })
                                             }),
@@ -1348,8 +1353,8 @@ impl SettingView {
     fn render_live_controls_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_start_live = self.on_start_live.clone();
         let on_stop_live = self.on_stop_live.clone();
-        let rtmp_info = self.rtmp_info.read().clone();
-        let session = self.room_session;
+        let rtmp_info = self.rtmp_info.as_ref();
+        let scope = self.scope;
         let area_id = self.area_id;
         let is_live = self.is_live;
 
@@ -1483,7 +1488,7 @@ impl SettingView {
                                         .child("开始直播")
                                         .on_click(cx.listener(move |_view, _event, window, cx| {
                                             if let Some(ref callback) = on_start_live {
-                                                callback(session, area_id, window, cx);
+                                                callback(scope, area_id, window, cx);
                                             }
                                         })),
                                 )
@@ -1529,7 +1534,7 @@ impl SettingView {
                                         .child("停止直播")
                                         .on_click(cx.listener(move |_view, _event, window, cx| {
                                             if let Some(ref callback) = on_stop_live {
-                                                callback(session, window, cx);
+                                                callback(scope, window, cx);
                                             }
                                         })),
                                 ),
@@ -1621,14 +1626,11 @@ impl SettingView {
                                                             .text_size(px(11.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .child("复制")
-                                                            .on_click({
-                                                                let addr = info.addr.clone();
-                                                                move |_event, _window, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(addr.clone()),
-                                                                    );
+                                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                                if let Some(info) = view.rtmp_info.as_ref().filter(|_| view.scope == scope) {
+                                                                    cx.write_to_clipboard(ClipboardItem::new_string(info.addr.clone()));
                                                                 }
-                                                            }),
+                                                            })),
                                                     ),
                                             ),
                                     )
@@ -1678,14 +1680,11 @@ impl SettingView {
                                                             .text_size(px(11.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .child("复制")
-                                                            .on_click({
-                                                                let code = info.code.clone();
-                                                                move |_event, _window, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(code.clone()),
-                                                                    );
+                                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                                if let Some(info) = view.rtmp_info.as_ref().filter(|_| view.scope == scope) {
+                                                                    cx.write_to_clipboard(ClipboardItem::new_string(info.code.clone()));
                                                                 }
-                                                            }),
+                                                            })),
                                                     ),
                                             ),
                                     ),
@@ -3260,9 +3259,9 @@ impl SettingView {
                                                 .text_size(px(12.0))
                                                 .text_color(hsla(0.0, 0.7, 0.5, 1.0))
                                                 .hover(|s| s.bg(hsla(0.0, 0.7, 0.5, 0.3)))
-                                                .child(if self.room_session == 0 { "初始化中…" } else { "清除数据" })
+                                                .child(if self.scope.session == 0 { "初始化中…" } else { "清除数据" })
                                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                                    if this.room_session != 0 && this.clear_status != ClearStatus::Pending {
+                                                    if this.scope.session != 0 && this.clear_status != ClearStatus::Pending {
                                                         this.clear_status = ClearStatus::Confirm;
                                                         cx.notify();
                                                     }
@@ -3327,7 +3326,7 @@ impl SettingView {
                                         )
                                         .child({
                                             let callback = on_clear_data.clone();
-                                            let session = self.room_session;
+                                            let session = self.scope.session;
                                             div()
                                                 .id("confirm-clear-data-btn")
                                                 .debug_selector(|| "confirm-clear-data-btn".into())
@@ -3340,7 +3339,7 @@ impl SettingView {
                                                 .text_color(gpui::white())
                                                 .hover(|s| s.opacity(0.8))
                                                 .on_click(cx.listener(move |this, _event, _, cx| {
-                                                    if this.room_session != session || this.clear_status != ClearStatus::Confirm {
+                                                    if this.scope.session != session || this.clear_status != ClearStatus::Confirm {
                                                         return;
                                                     }
                                                     this.clear_status = if callback.as_ref().is_some_and(|cb| cb(session)) {

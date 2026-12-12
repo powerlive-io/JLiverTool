@@ -18,7 +18,7 @@ use jlivertool_core::messages::{
     OnlineRankCountMessage, RoomChangeMessage, SuperChatMessage, WarningMessage,
 };
 use jlivertool_core::tts::{TtsEnabled, TtsManager, TtsMessage};
-use jlivertool_core::types::{MedalInfo, Sender};
+use jlivertool_core::types::{Cookies, MedalInfo, Sender};
 use jlivertool_plugin::PluginManager;
 use jlivertool_ui::{run_app_with_tray, PluginInfo, UiCommand};
 use notify_rust::Notification;
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{fmt, prelude::*, reload, EnvFilter, Registry};
@@ -345,8 +345,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // Shared API client
-    let api = Arc::new(RwLock::new(BiliApi::new()?));
+    let api = BiliApi::new()?;
 
     // Initialize plugin manager (note: plugins are loaded but webview windows
     // need to be created separately due to thread safety constraints)
@@ -503,25 +502,9 @@ fn main() -> Result<()> {
     }
     info!("TTS manager initialized");
 
-    // Set cookies if available (ensure buvid3 for live WS auth)
-    {
-        // Drop the read guard before taking a write lock (if-let temporaries live
-        // for the whole block and would otherwise deadlock on parking_lot::RwLock).
-        let mut cookies = config.read().get_cookies();
-        if let Some(cookies) = cookies.as_mut() {
-            if cookies.ensure_buvid3() {
-                if let Err(e) = config.write().set_cookies(Some(cookies.clone())) {
-                    warn!("Failed to persist generated buvid3: {}", e);
-                }
-            }
-            api.write().set_cookies(Some(cookies.clone()));
-        }
-    }
-
     // Start command handler in separate thread
     let event_sender_clone = event_sender.clone();
     let config_clone = config.clone();
-    let api_clone = api.clone();
     let tts_clone = tts_manager.clone();
     let plugin_manager_clone = plugin_manager.clone();
     let db_clone_for_commands = database.clone();
@@ -536,7 +519,7 @@ fn main() -> Result<()> {
                 command_rx,
                 event_sender_clone,
                 config_clone,
-                api_clone,
+                api,
                 tts_clone,
                 plugin_manager_clone,
                 db_clone_for_commands,
@@ -647,50 +630,70 @@ fn login_user_info(nav: NavData) -> UserInfoData {
     }
 }
 
-/// Check initial login status and fetch user info
-async fn check_initial_login(
-    event_tx: EventSender,
-    config: Arc<RwLock<ConfigStore>>,
-    api: Arc<RwLock<BiliApi>>,
-) {
-    let cookies = config.read().get_cookies();
+/// One watch value binds the incarnation, HTTP credentials and socket identity.
+/// Saved credentials are private to verification until it succeeds.
+#[derive(Clone)]
+struct Login {
+    id: u64,
+    api: BiliApi,
+}
 
-    if cookies.is_some() {
-        info!("Found saved cookies, checking login status...");
-
-        // Use nav() to verify login and get user info
-        let api_read = api.read().clone();
-        match api_read.nav().await {
-            Ok(nav_data) => {
-                if nav_data.is_login {
-                    let user_info = login_user_info(nav_data);
-                    info!("Login verified for user: {}", user_info.name);
-                    let _ = event_tx.send(Event::LoginStatusChanged {
-                        logged_in: true,
-                        user_info: Some(user_info),
-                    });
-                } else {
-                    warn!("Cookies exist but not logged in, clearing...");
-                    // Clear invalid cookies
-                    if let Err(e) = config.write().set_cookies(None) {
-                        error!("Failed to clear cookies: {}", e);
-                    }
-                    api.write().set_cookies(None);
-                    let _ = event_tx.send(Event::LoginStatusChanged {
-                        logged_in: false,
-                        user_info: None,
-                    });
-                }
-            }
-            Err(e) => {
-                warn!("Failed to verify login: {}", e);
-                let _ = event_tx.send(Event::LoginStatusChanged {
-                    logged_in: false,
-                    user_info: None,
-                });
-            }
-        }
+impl Login {
+    fn guest(api: BiliApi) -> Self {
+        Self { id: 0, api }
     }
+
+    // Called under the watch writer so startup, QR confirmation and logout
+    // commit in the same order to the client, config and UI. No network I/O.
+    fn replace(
+        &mut self,
+        account: Option<qr_login::Account>,
+        config: &RwLock<ConfigStore>,
+        events: &EventSender,
+    ) {
+        let (cookies, user_info) = match account {
+            Some(account) => (Some(account.cookies), account.user_info),
+            None => (None, None),
+        };
+        self.id += 1;
+        self.api.set_cookies(cookies.clone());
+        if let Err(e) = config.write().set_cookies(cookies) {
+            error!("Failed to persist login: {e}");
+        }
+        let _ = events.send(Event::LoginStatusChanged {
+            login: self.id,
+            logged_in: self.api.live_identity().is_some(),
+            user_info,
+        });
+    }
+}
+
+fn finish_initial_login(
+    login: &watch::Sender<Login>,
+    config: &RwLock<ConfigStore>,
+    events: &EventSender,
+    cookies: Cookies,
+    result: Result<NavData>,
+) {
+    login.send_if_modified(|current| {
+        if current.id != 0 {
+            return false; // A newer login or logout won while nav was in flight.
+        }
+        let account = match result {
+            Ok(nav) if nav.is_login => Some(qr_login::Account {
+                cookies,
+                user_info: Some(login_user_info(nav)),
+            }),
+            Ok(_) => None,
+            Err(e) => {
+                // Remain anonymous, but keep saved cookies for a future retry.
+                warn!("Failed to verify login: {e}");
+                return false;
+            }
+        };
+        current.replace(account, config, events);
+        true
+    });
 }
 
 fn update_advanced_settings(
@@ -712,26 +715,19 @@ fn update_advanced_settings(
 /// the old session, so it can't clear or publish over a subsequent login.
 fn logout<F>(
     config: &RwLock<ConfigStore>,
-    api: &RwLock<BiliApi>,
+    login: &watch::Sender<Login>,
     events: &EventSender,
     revoke: impl FnOnce(BiliApi) -> F + Send + 'static,
 ) -> tokio::task::JoinHandle<()>
 where
     F: std::future::Future<Output = Result<()>> + Send,
 {
-    let previous = {
-        let mut current = api.write();
-        let previous = current.clone();
-        current.set_cookies(None);
-        previous
-    };
-    if let Err(e) = config.write().set_cookies(None) {
-        error!("Failed to clear cookies: {}", e);
-    }
-    let _ = events.send(Event::LoginStatusChanged {
-        logged_in: false,
-        user_info: None,
+    let mut previous = None;
+    login.send_modify(|current| {
+        previous = Some(current.api.clone());
+        current.replace(None, config, events);
     });
+    let previous = previous.expect("send_modify runs synchronously");
     info!("Logged out locally");
 
     tokio::spawn(async move {
@@ -746,7 +742,7 @@ async fn handle_commands(
     command_rx: mpsc::Receiver<UiCommand>,
     event_tx: EventSender,
     config: Arc<RwLock<ConfigStore>>,
-    api: Arc<RwLock<BiliApi>>,
+    api: BiliApi,
     tts_manager: Arc<TtsManager>,
     plugin_manager: Arc<parking_lot::Mutex<PluginManager>>,
     database: Arc<Database>,
@@ -755,19 +751,30 @@ async fn handle_commands(
 ) {
     let (switch_tx, switch_rx) = tokio::sync::watch::channel(0);
     let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
+    let (login, login_rx) = watch::channel(Login::guest(api.clone()));
     let session = RoomSession::new(
         event_tx.clone(),
         config.clone(),
-        api.clone(),
+        login_rx,
         database,
         tts_manager.clone(),
     );
     tokio::spawn(session.run(switch_rx, room_rx, mock_messages_enabled));
-    let mut initial_login = Some(tokio::spawn(check_initial_login(
-        event_tx.clone(),
-        config.clone(),
-        api.clone(),
-    )));
+    if let Some(mut cookies) = config.read().get_cookies() {
+        let login = login.clone();
+        let mut startup = login.subscribe();
+        let config = config.clone();
+        let events = event_tx.clone();
+        tokio::spawn(async move {
+            cookies.ensure_buvid3();
+            let api = api.with_cookies(cookies.clone());
+            tokio::select! {
+                biased;
+                _ = startup.changed() => (),
+                result = api.nav() => finish_initial_login(&login, &config, &events, cookies, result),
+            }
+        });
+    }
     let mut qr_login = qr_login::QrLogin::default();
     let mut gift_query_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut gift_types_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -791,7 +798,7 @@ async fn handle_commands(
                 if let Some(task) = gift_types_task.take() {
                     task.abort();
                 }
-                let api = api.read().clone();
+                let api = login.borrow().api.clone();
                 let event_tx = event_tx.clone();
                 gift_types_task = Some(tokio::spawn(async move {
                     let result = async {
@@ -822,7 +829,7 @@ async fn handle_commands(
                 if let Some(task) = gift_query_task.take() {
                     task.abort();
                 }
-                let api = api.read().clone();
+                let api = login.borrow().api.clone();
                 let event_tx = event_tx.clone();
                 gift_query_task = Some(tokio::spawn(async move {
                     let result = async {
@@ -844,7 +851,7 @@ async fn handle_commands(
                 }));
             }
             UiCommand::RequestQrLogin { request_id } => {
-                qr_login.start(request_id, api.read().clone(), event_tx.clone());
+                qr_login.start(request_id, login.borrow().api.clone(), event_tx.clone());
             }
             UiCommand::CancelQrLogin { request_id } => {
                 qr_login.cancel(request_id);
@@ -853,33 +860,19 @@ async fn handle_commands(
                 let Some(account) = qr_login.confirm(request_id).await else {
                     continue;
                 };
-                // A late startup check must not clear the newly accepted cookies.
-                if let Some(task) = initial_login.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
-                if let Err(e) = config.write().set_cookies(Some(account.cookies.clone())) {
-                    error!("Failed to save cookies: {}", e);
-                }
-                api.write().set_cookies(Some(account.cookies));
-                let _ = event_tx.send(Event::LoginStatusChanged {
-                    logged_in: true,
-                    user_info: account.user_info,
+                login.send_modify(|current| {
+                    current.replace(Some(account), &config, &event_tx);
                 });
             }
             UiCommand::RequestLogout => {
                 qr_login.abort();
-                if let Some(task) = initial_login.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
                 if let Some(task) = gift_types_task.take() {
                     task.abort();
                 }
                 if let Some(task) = gift_query_task.take() {
                     task.abort();
                 }
-                logout(&config, &api, &event_tx, |previous| async move {
+                logout(&config, &login, &event_tx, |previous| async move {
                     previous.logout().await
                 });
             }
@@ -958,7 +951,7 @@ async fn handle_commands(
             }
             UiCommand::FetchUserInfo { uid } => {
                 info!("Fetching user info for UID {}", uid);
-                let api_read = api.read().clone();
+                let api_read = login.borrow().api.clone();
                 let event_tx = event_tx.clone();
 
                 tokio::spawn(async move {
@@ -1558,26 +1551,72 @@ mod logging_tests {
 }
 
 #[cfg(test)]
-mod logout_tests {
+mod login_tests {
     use super::*;
-    use jlivertool_core::types::Cookies;
+
+    fn cookies(uid: u64, session: &str) -> Cookies {
+        Cookies {
+            dede_user_id: uid.to_string(),
+            sessdata: session.into(),
+            buvid3: format!("device-{uid}"),
+            ..Cookies::default()
+        }
+    }
+
+    fn nav(logged_in: bool) -> Result<NavData> {
+        Ok(serde_json::from_value(serde_json::json!({"isLogin": logged_in, "mid": 1}))?)
+    }
+
+    #[test]
+    fn startup_verification_cannot_replace_or_clear_a_later_login_or_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = RwLock::new(ConfigStore::with_path(path.clone()).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let events = EventSender::new(tx, Arc::default());
+        let (login, _) = watch::channel(Login::guest(BiliApi::default()));
+        let saved = cookies(1, "saved");
+        config.write().set_cookies(Some(saved.clone())).unwrap();
+        let finish = |result| finish_initial_login(&login, &config, &events, saved.clone(), result);
+        finish(Err(anyhow::anyhow!("offline")));
+        assert!(login.borrow().api.live_identity().is_none());
+        assert_eq!(config.read().get_cookies().unwrap().sessdata, "saved");
+        assert!(rx.try_recv().is_err());
+
+        login.send_modify(|current| {
+            current.replace(Some(qr_login::Account {
+                cookies: cookies(2, "new"),
+                user_info: None,
+            }), &config, &events);
+        });
+        finish(nav(true));
+        finish(nav(false));
+        assert_eq!(login.borrow().api.live_identity(), Some((2, "device-2")));
+        assert_eq!(ConfigStore::with_path(path.clone()).unwrap().get_cookies().unwrap().sessdata, "new");
+        assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged { login: 1, logged_in: true, .. })));
+        login.send_modify(|current| { current.replace(None, &config, &events); });
+        finish(nav(true));
+        assert!(login.borrow().api.live_identity().is_none());
+        assert!(ConfigStore::with_path(path).unwrap().get_cookies().is_none());
+        assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged { login: 2, logged_in: false, .. })));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn slow_remote_logout_does_not_delay_local_logout_or_revert_new_login() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let config = RwLock::new(ConfigStore::with_path(path.clone()).unwrap());
-        let old = Cookies {
-            sessdata: "old".into(),
-            ..Cookies::default()
-        };
+        let old = cookies(1, "old");
         config.write().set_cookies(Some(old.clone())).unwrap();
-        let api = RwLock::new(BiliApi::default().with_cookies(old));
+        let (login, _) = watch::channel(Login::guest(BiliApi::default()));
         let (tx, rx) = mpsc::channel();
         let events = EventSender::new(tx, Arc::default());
+        finish_initial_login(&login, &config, &events, old, nav(true));
+        assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged { login: 1, logged_in: true, .. })));
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, pending) = tokio::sync::oneshot::channel();
-        let remote = logout(&config, &api, &events, |_| async move {
+        let remote = logout(&config, &login, &events, |_| async move {
             started.send(()).unwrap();
             pending.await.unwrap();
             anyhow::bail!("remote logout timed out")
@@ -1587,6 +1626,7 @@ mod logout_tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(Event::LoginStatusChanged {
+                login: 2,
                 logged_in: false,
                 user_info: None
             })
@@ -1597,12 +1637,13 @@ mod logout_tests {
             .is_none());
         assert!(!remote.is_finished());
 
-        let new = Cookies {
-            sessdata: "new".into(),
-            ..Cookies::default()
-        };
-        config.write().set_cookies(Some(new.clone())).unwrap();
-        api.write().set_cookies(Some(new));
+        login.send_modify(|current| {
+            current.replace(Some(qr_login::Account {
+                cookies: cookies(1, "new"),
+                user_info: None,
+            }), &config, &events);
+        });
+        assert!(matches!(rx.try_recv(), Ok(Event::LoginStatusChanged { login: 3, logged_in: true, .. })));
         release.send(()).unwrap();
         remote.await.unwrap();
         let saved = ConfigStore::with_path(path).unwrap().get_cookies().unwrap();

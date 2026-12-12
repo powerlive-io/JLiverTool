@@ -151,11 +151,17 @@ impl MainView {
                 });
                 self.update_tray_state();
             }
-            RoomEvent::RtmpInfo { addr, code } => {
+            RoomEvent::RtmpInfo { login, addr, code } => {
+                if !self.logged_in || login != self.login {
+                    return;
+                }
                 self.setting_view
                     .update(cx, |view, cx| view.set_rtmp_info(addr, code, cx));
             }
-            RoomEvent::FaceAuthRequired { qr_url } => {
+            RoomEvent::FaceAuthRequired { login, qr_url } => {
+                if !self.logged_in || login != self.login {
+                    return;
+                }
                 self.setting_view
                     .update(cx, |view, cx| view.show_face_auth_dialog(qr_url, cx));
             }
@@ -204,9 +210,14 @@ impl MainView {
                     obs_updated = true;
                 }
                 Event::LoginStatusChanged {
+                    login,
                     logged_in,
                     user_info,
                 } => {
+                    if login <= self.login {
+                        continue;
+                    }
+                    self.login = login;
                     let account = if logged_in {
                         user_info.as_ref().map(|u| (u.mid, u.name.clone()))
                     } else {
@@ -222,7 +233,7 @@ impl MainView {
                         None
                     };
                     self.setting_view.update(cx, |view, cx| {
-                        view.set_login_status(logged_in, user_info, cx);
+                        view.set_login_status(login, logged_in, user_info, cx);
                     });
                     self.update_tray_state();
                 }

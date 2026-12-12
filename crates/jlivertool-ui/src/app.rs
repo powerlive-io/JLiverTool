@@ -17,13 +17,31 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::Arc;
 
-/// Commands for the active room, separate from requests to replace it.
+/// Captured at the UI action, before either command queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionScope {
+    pub session: u64,
+    pub login: u64,
+}
+
 #[derive(Debug)]
-pub enum RoomCommand {
+pub enum RoomAction {
     SendDanmu(String),
     UpdateRoomTitle(String),
     StartLive { area_v2: u64 },
     StopLive,
+}
+
+impl RoomAction {
+    pub fn in_scope(self, scope: ActionScope) -> UiCommand {
+        RoomCommand::Authenticated { login: scope.login, action: self }.in_session(scope.session)
+    }
+}
+
+/// Public queries and local history only depend on the room session.
+#[derive(Debug)]
+pub enum RoomCommand {
+    Authenticated { login: u64, action: RoomAction },
     FetchAudienceList,
     FetchGuardList { page: u32 },
     ClearAllData,
@@ -401,12 +419,12 @@ pub fn run_app_with_tray(
                                     cx.refresh_windows();
                                 });
                             }
-                            TrayCommand::StartLive(session, area_v2) => {
+                            TrayCommand::StartLive(scope, area_v2) => {
                                 let _ = command_tx_clone
-                                    .send(RoomCommand::StartLive { area_v2 }.in_session(session));
+                                    .send(RoomAction::StartLive { area_v2 }.in_scope(scope));
                             }
-                            TrayCommand::StopLive(session) => {
-                                let _ = command_tx_clone.send(RoomCommand::StopLive.in_session(session));
+                            TrayCommand::StopLive(scope) => {
+                                let _ = command_tx_clone.send(RoomAction::StopLive.in_scope(scope));
                             }
                             TrayCommand::ToggleClickThrough => {
                                 let click_through = tray_mgr.lock().toggle_click_through();

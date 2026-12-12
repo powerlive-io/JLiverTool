@@ -38,7 +38,7 @@ use user_info_card::UserInfoCard;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::{
-    app::{RoomCommand, UiCommand}, components::update_dialog::UpdateDialog, tray::{TrayManager, TrayState},
+    app::{ActionScope, RoomAction, RoomCommand, UiCommand}, components::update_dialog::UpdateDialog, tray::{TrayManager, TrayState},
     views::{setting_view::SettingsData, AudienceView, DashboardView, DashboardViews, GiftView,
         SettingView, StatisticsView, SuperChatView},
 };
@@ -168,6 +168,7 @@ pub struct MainView {
     tray_manager: Option<Arc<parking_lot::Mutex<TrayManager>>>,
     // Login status for tray
     logged_in: bool,
+    login: u64,
     // Logged-in user's UID (to check if user owns the room)
     logged_in_uid: Option<u64>,
     // Pending tray command to open settings (Arc for thread-safe sharing)
@@ -254,15 +255,15 @@ impl MainView {
 
             view.on_start_live({
                 let tx = command_tx.clone();
-                move |session, area_id, _window, _cx| {
-                    let _ = tx.send(RoomCommand::StartLive { area_v2: area_id }.in_session(session));
+                move |scope, area_id, _window, _cx| {
+                    let _ = tx.send(RoomAction::StartLive { area_v2: area_id }.in_scope(scope));
                 }
             });
 
             view.on_stop_live({
                 let tx = command_tx.clone();
-                move |session, _window, _cx| {
-                    let _ = tx.send(RoomCommand::StopLive.in_session(session));
+                move |scope, _window, _cx| {
+                    let _ = tx.send(RoomAction::StopLive.in_scope(scope));
                 }
             });
 
@@ -434,8 +435,8 @@ impl MainView {
 
             view.on_room_title_change({
                 let tx = command_tx.clone();
-                move |session, title, _window, _cx| {
-                    let _ = tx.send(RoomCommand::UpdateRoomTitle(title).in_session(session));
+                move |scope, title, _window, _cx| {
+                    let _ = tx.send(RoomAction::UpdateRoomTitle(title).in_scope(scope));
                 }
             });
 
@@ -512,6 +513,7 @@ impl MainView {
             update_dialog,
             tray_manager: None,
             logged_in: false,
+            login: 0,
             logged_in_uid: None,
             pending_open_settings: Arc::new(AtomicBool::new(false)),
         };
@@ -632,6 +634,10 @@ impl MainView {
         self.pending_open_settings.clone()
     }
 
+    fn action_scope(&self) -> ActionScope {
+        ActionScope { session: self.room_session, login: self.login }
+    }
+
     /// Update the tray state based on current view state
     fn update_tray_state(&self) {
         if let Some(ref tray) = self.tray_manager {
@@ -642,7 +648,7 @@ impl MainView {
             };
 
             let state = TrayState {
-                room_session: self.room_session,
+                scope: self.action_scope(),
                 room_id: self.room.as_ref().map(|r| r.real_id()),
                 room_title: self.room_title.clone(),
                 area_id: self.area_id,
@@ -685,17 +691,16 @@ impl MainView {
                 self.push_display_message(message, cx);
             }
         } else {
-            if self.room.is_none() {
+            if self.room.is_none() || !self.logged_in {
                 return;
             }
-            let session = self.room_session;
             let command = match name {
-                "/title" if !args.is_empty() => RoomCommand::UpdateRoomTitle(args.to_owned()),
-                "/bye" if args.is_empty() => RoomCommand::StopLive,
+                "/title" if !args.is_empty() => RoomAction::UpdateRoomTitle(args.to_owned()),
+                "/bye" if args.is_empty() => RoomAction::StopLive,
                 _ if name.starts_with('/') => return,
-                _ => RoomCommand::SendDanmu(text.to_owned()),
+                _ => RoomAction::SendDanmu(text.to_owned()),
             };
-            let _ = self.command_tx.send(command.in_session(session));
+            let _ = self.command_tx.send(command.in_scope(self.action_scope()));
         }
         self.pending_input_clear.set(true);
         self.show_command_popup.set(false);
