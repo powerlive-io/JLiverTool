@@ -1,13 +1,13 @@
 //! Configuration storage with persistence and change notifications
 
 use crate::types::{Cookies, RoomId, WindowType};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::RwLock;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -42,16 +42,10 @@ mod encoded_cookies {
         let opt: Option<Value> = Option::deserialize(deserializer)?;
         match opt {
             Some(Value::String(encoded)) => {
-                // Try to decode as base64 first (new format)
-                if let Ok(decoded_bytes) = BASE64.decode(&encoded) {
-                    if let Ok(json_str) = String::from_utf8(decoded_bytes) {
-                        if let Ok(cookies) = serde_json::from_str::<Cookies>(&json_str) {
-                            return Ok(Some(cookies));
-                        }
-                    }
-                }
-                // If base64 decode fails, it might be old format - ignore
-                Ok(None)
+                let bytes = BASE64.decode(encoded).map_err(serde::de::Error::custom)?;
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
             }
             Some(Value::Object(map)) => {
                 // Old format: cookies stored as plain JSON object
@@ -60,7 +54,8 @@ mod encoded_cookies {
                     serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)?;
                 Ok(Some(cookies))
             }
-            _ => Ok(None),
+            None => Ok(None),
+            Some(_) => Err(serde::de::Error::custom("invalid cookie format")),
         }
     }
 }
@@ -353,7 +348,67 @@ pub struct ConfigStore {
 struct ConfigStoreInner {
     config: RwLock<Config>,
     config_path: PathBuf,
+    recovery_backup: Option<PathBuf>,
     change_tx: broadcast::Sender<ConfigChangeEvent>,
+}
+
+/// All settings have serde defaults. On a schema error, validate each top-level
+/// field independently using the same schema, including aliases and extra keys.
+/// Keep groups such as OBS connection details together rather than combining
+/// a recovered password with a default or otherwise invalid host.
+fn recover_fields(bytes: &[u8]) -> Result<Config> {
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice(bytes) else {
+        return Ok(Config::default());
+    };
+    // Do not treat an out-of-range future version as a broken field.
+    if let Some(version) = fields.get("version").and_then(Value::as_u64) {
+        anyhow::ensure!(
+            version <= u64::from(CONFIG_VERSION),
+            "配置版本较新，请使用新版 JLiverTool 打开"
+        );
+    }
+    fields.retain(|key, value| {
+        let single = serde_json::json!({ (key): value });
+        serde_json::from_value::<Config>(single).is_ok()
+    });
+    let mut config: Config = serde_json::from_value(Value::Object(fields))?;
+    config.login = config.cookies.is_some();
+    Ok(config)
+}
+
+fn load_config(path: &Path) -> Result<(Config, Option<PathBuf>)> {
+    use std::io::Write;
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
+        Err(e) => return Err(e.into()),
+    };
+    let (mut config, backup) = match serde_json::from_slice::<Config>(&bytes) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            let recovered = recover_fields(&bytes)?;
+            // A window-bounds save can happen on the very first frame. Never
+            // return a writable store until the original bytes are safe.
+            let mut file = tempfile::Builder::new()
+                .prefix("config-recovery-")
+                .suffix(".bak")
+                .tempfile_in(path.parent().context("Missing configuration directory")?)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            let (_, backup) = file.keep()?;
+            warn!("Configuration recovered; backup: {backup:?}");
+            (recovered, Some(backup))
+        }
+    };
+    // Unversioned and v1 settings use serde defaults, legacy cookie objects
+    // and TTS aliases. The next ordinary save writes the current format.
+    anyhow::ensure!(
+        config.version <= CONFIG_VERSION,
+        "配置版本较新，请使用新版 JLiverTool 打开"
+    );
+    config.version = CONFIG_VERSION;
+    Ok((config, backup))
 }
 
 impl ConfigStore {
@@ -365,55 +420,27 @@ impl ConfigStore {
 
         std::fs::create_dir_all(&config_dir)?;
 
-        let config_path = config_dir.join(CONFIG_FILENAME);
-
-        let config = if config_path.exists() {
-            info!("Loading config from {:?}", config_path);
-            let content = std::fs::read_to_string(&config_path)?;
-            match serde_json::from_str(&content) {
-                Ok(cfg) => {
-                    debug!("Config loaded successfully");
-                    cfg
-                }
-                Err(e) => {
-                    warn!("Failed to parse config, using defaults: {}", e);
-                    Config::default()
-                }
-            }
-        } else {
-            info!("No config file found, using defaults");
-            Config::default()
-        };
-
-        let (change_tx, _) = broadcast::channel(100);
-
-        Ok(Self {
-            inner: Arc::new(ConfigStoreInner {
-                config: RwLock::new(config),
-                config_path,
-                change_tx,
-            }),
-        })
+        Self::with_path(config_dir.join(CONFIG_FILENAME))
     }
 
     /// Create a config store with a custom path
     pub fn with_path(path: PathBuf) -> Result<Self> {
-        let config = if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Config::default()
-        };
-
+        info!("Loading config from {:?}", path);
+        let (config, recovery_backup) = load_config(&path)?;
         let (change_tx, _) = broadcast::channel(100);
 
         Ok(Self {
             inner: Arc::new(ConfigStoreInner {
                 config: RwLock::new(config),
                 config_path: path,
+                recovery_backup,
                 change_tx,
             }),
         })
+    }
+
+    pub fn recovery_backup(&self) -> Option<&Path> {
+        self.inner.recovery_backup.as_deref()
     }
 
     /// Get the entire config
@@ -672,6 +699,77 @@ impl Default for ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_fields_do_not_reset_unrelated_settings_on_first_window_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        let bytes = br#"{
+            "version": 1, "font_size": "bad", "obs": false, "tts_provider": "custom",
+            "max_danmu_count": 500, "extra_marker": true,
+            "cookies": {"DedeUserID":"123", "DedeUserID__ckMd5":"", "Expires":"",
+                        "SESSDATA":"fixture", "bili_jct":"fixture"}
+        }"#;
+        std::fs::write(&path, bytes)?;
+        let store = ConfigStore::with_path(path.clone())?;
+        let backup = store.recovery_backup().unwrap();
+        assert_eq!(std::fs::read(&path)?, bytes);
+        store.set_window_config(WindowType::Main, WindowConfig::default())?;
+        assert_eq!(std::fs::read(backup)?, bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(backup.metadata()?.permissions().mode() & 0o077, 0);
+        }
+        let reopened = ConfigStore::with_path(path)?;
+        assert!(reopened.recovery_backup().is_none());
+        let config = reopened.get_config();
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(config.font_size, default_font_size());
+        assert_eq!(config.max_danmu_count, 500);
+        assert_eq!(config.extra["extra_marker"], true);
+        assert_eq!(config.tts_provider, TtsProvider::System);
+        assert_eq!(config.cookies.unwrap().user_id(), Some(123));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_files_are_preserved_separately_including_invalid_utf8() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        let mut backups = Vec::new();
+        for bytes in [b"{".as_slice(), b"\xff", b"null", b"[]"] {
+            std::fs::write(&path, bytes)?;
+            let store = ConfigStore::with_path(path.clone())?;
+            backups.push((store.recovery_backup().unwrap().to_owned(), bytes));
+            store.save()?;
+        }
+        for (backup, bytes) in backups {
+            assert_eq!(std::fs::read(backup)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_cookies_require_recovery_and_newer_versions_are_not_overwritten() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        std::fs::write(&path, r#"{"cookies":"???","login":true,"theme":"light"}"#)?;
+        let store = ConfigStore::with_path(path.clone())?;
+        assert!(store.recovery_backup().is_some());
+        assert!(!store.get_config().login);
+        assert_eq!(store.get_theme(), "light");
+        for newer in [
+            r#"{"version":99}"#,
+            r#"{"version":99,"font_size":"changed"}"#,
+            r#"{"version":4294967296}"#,
+        ] {
+            std::fs::write(&path, newer)?;
+            assert!(ConfigStore::with_path(path.clone()).is_err());
+            assert_eq!(std::fs::read_to_string(&path)?, newer);
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_tts_selections_keep_native_speech_and_unrelated_settings() {

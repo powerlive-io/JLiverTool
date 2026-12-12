@@ -288,7 +288,22 @@ fn main() -> Result<()> {
     // Initialize logging with file output
     // Keep the guard alive for the duration of the program
     let (_log_guard, log_filter) = init_logging(&data_dir)?;
-    let config = ConfigStore::new().inspect_err(|e| error!("Failed to load config: {e:#}"))?;
+    let config = ConfigStore::new().inspect_err(|e| {
+        error!("Failed to load config: {e:#}");
+        let _ = Notification::new()
+            .summary("JLiverTool 无法安全加载配置")
+            .body(&format!("原文件未被覆盖。请检查配置目录和应用版本。{e}"))
+            .show();
+    })?;
+    if let Some(backup) = config.recovery_backup() {
+        let _ = Notification::new()
+            .summary("JLiverTool 配置异常")
+            .body(&format!(
+                "无法读取的设置已恢复默认值。原文件已备份至 {}，可能含有登录信息，请勿分享。",
+                backup.display()
+            ))
+            .show();
+    }
     log_filter.apply(&config.get_config().log_level);
     let config = Arc::new(RwLock::new(config));
 
