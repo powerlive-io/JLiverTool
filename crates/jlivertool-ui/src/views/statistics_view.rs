@@ -310,6 +310,12 @@ impl StatisticsView {
         cx.notify();
     }
 
+    pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        self.stats = TimeBasedStats::default();
+        self.time_series.clear();
+        cx.notify();
+    }
+
     /// Refresh statistics from database
     pub fn refresh_stats(&mut self) {
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {

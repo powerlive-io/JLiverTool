@@ -574,14 +574,17 @@ impl Database {
         Ok(danmus)
     }
 
-    /// Clear all data for a room
-    #[allow(dead_code)]
-    pub fn clear_room_data(&self, room_id: u64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM danmus WHERE room_id = ?1", params![room_id as i64])?;
-        conn.execute("DELETE FROM gifts WHERE room_id = ?1", params![room_id as i64])?;
-        conn.execute("DELETE FROM guards WHERE room_id = ?1", params![room_id as i64])?;
-        conn.execute("DELETE FROM superchats WHERE room_id = ?1", params![room_id as i64])?;
+    /// Settings clears the entire local history, including archived records.
+    pub fn clear_all_history(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM danmus;
+             DELETE FROM gifts;
+             DELETE FROM guards;
+             DELETE FROM superchats;",
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -636,17 +639,13 @@ impl Database {
         Ok(())
     }
 
-    /// Clear all gifts for a room
-    pub fn clear_gifts(&self, room_id: u64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM gifts WHERE room_id = ?1", params![room_id as i64])?;
-        Ok(())
-    }
-
-    /// Clear all guards for a room
-    pub fn clear_guards(&self, room_id: u64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM guards WHERE room_id = ?1", params![room_id as i64])?;
+    /// The gift panel only clears the current room's gifts and guards.
+    pub fn clear_room_gifts(&self, room_id: u64) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM gifts WHERE room_id = ?1", params![room_id as i64])?;
+        tx.execute("DELETE FROM guards WHERE room_id = ?1", params![room_id as i64])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1083,6 +1082,46 @@ mod tests {
     fn test_database_creation() {
         let db = Database::in_memory().unwrap();
         assert!(db.get_recent_gifts(12345, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_clear_is_atomic_and_panel_actions_remain_room_scoped() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "INSERT INTO danmus (room_id,sender_uid,sender_uname,content,timestamp)
+                 VALUES (1,1,'a','hello',1),(2,2,'b','world',2);
+             INSERT INTO gifts (id,room_id,sender_uid,sender_uname,gift_id,gift_name,gift_price,coin_type,action,num,timestamp,archived)
+                 SELECT id,room_id,sender_uid,sender_uname,1,'flower',100,'gold','send',1,timestamp,1 FROM danmus;
+             INSERT INTO guards (id,room_id,sender_uid,sender_uname,num,unit,guard_level,price,timestamp)
+                 SELECT id,room_id,sender_uid,sender_uname,1,'month',3,100,timestamp FROM danmus;
+             INSERT INTO superchats (id,room_id,sender_uid,sender_uname,message,price,start_time,end_time,timestamp)
+                 SELECT id,room_id,sender_uid,sender_uname,content,30,1,2,timestamp FROM danmus;
+             CREATE TRIGGER fail_clear BEFORE DELETE ON superchats
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )?;
+        let counts = |room: u64| {
+            db.conn.lock().query_row(
+                "SELECT (SELECT count(*) FROM danmus WHERE room_id=?1),
+                        (SELECT count(*) FROM gifts WHERE room_id=?1),
+                        (SELECT count(*) FROM guards WHERE room_id=?1),
+                        (SELECT count(*) FROM superchats WHERE room_id=?1)",
+                [room],
+                |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )
+        };
+        assert!(db.clear_all_history().is_err());
+        assert_eq!(counts(1)?, [1; 4]);
+        assert_eq!(counts(2)?, [1; 4]);
+        db.conn.lock().execute_batch("DROP TRIGGER fail_clear")?;
+        db.clear_room_gifts(1)?;
+        assert_eq!(counts(1)?, [1, 0, 0, 1]);
+        db.clear_superchats(1)?;
+        assert_eq!(counts(1)?, [1, 0, 0, 0]);
+        assert_eq!(counts(2)?, [1; 4]);
+        db.clear_all_history()?;
+        assert_eq!(counts(1)?, [0; 4]);
+        assert_eq!(counts(2)?, [0; 4]);
+        Ok(())
     }
 
     #[test]

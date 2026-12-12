@@ -307,11 +307,16 @@ impl GiftView {
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        // Delete from database
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            let _ = db.clear_gifts(room_id);
-            let _ = db.clear_guards(room_id);
+            if let Err(error) = db.clear_room_gifts(room_id) {
+                tracing::warn!("Failed to clear gift history: {error}");
+                return;
+            }
         }
+        self.reset_history(cx);
+    }
+
+    pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
         self.gift_list.clear();
         self.invalidate_cache();
         cx.notify();

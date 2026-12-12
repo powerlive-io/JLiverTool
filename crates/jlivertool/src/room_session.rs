@@ -258,9 +258,14 @@ impl RoomSession {
                         })
                     });
                 }
-                RoomCommand::ClearAllData => match self.database.clear_room_data(room) {
+                // Serialize the deletion and its UI event with live writes. A session
+                // change still invalidates an outstanding destructive confirmation.
+                RoomCommand::ClearAllData => match self.database.clear_all_history() {
                     Ok(()) => self.publish(RoomEvent::DataCleared),
-                    Err(e) => warn!("Failed to clear room data: {e}"),
+                    Err(e) => {
+                        warn!("Failed to clear local history: {e}");
+                        self.publish(RoomEvent::DataClearFailed);
+                    }
                 },
                 // Keep user actions ordered. Switching rooms can still interrupt
                 // the request and prevents an old RTMP response from escaping.

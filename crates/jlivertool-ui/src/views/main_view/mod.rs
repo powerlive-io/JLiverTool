@@ -422,9 +422,7 @@ impl MainView {
 
             view.on_clear_data({
                 let tx = command_tx.clone();
-                move |session, _window, _cx| {
-                    let _ = tx.send(RoomCommand::ClearAllData.in_session(session));
-                }
+                move |session| tx.send(RoomCommand::ClearAllData.in_session(session)).is_ok()
             });
 
             view.on_open_data_folder({

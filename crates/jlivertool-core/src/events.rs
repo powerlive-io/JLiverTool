@@ -62,6 +62,7 @@ pub enum RoomEvent {
         page: u32,
     },
     DataCleared,
+    DataClearFailed,
     Warning(WarningMessage),
     CutOff(CutOffMessage),
 }
@@ -285,6 +286,7 @@ impl EventBus {
                 RoomEvent::AudienceListFetched { .. } => "audience_list_fetched",
                 RoomEvent::GuardListFetched { .. } => "guard_list_fetched",
                 RoomEvent::DataCleared => "data_cleared",
+                RoomEvent::DataClearFailed => "data_clear_failed",
                 RoomEvent::Warning(_) => "warning",
                 RoomEvent::CutOff(_) => "cut_off",
             },

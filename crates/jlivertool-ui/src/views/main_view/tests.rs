@@ -114,6 +114,62 @@ fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut 
 }
 
 #[gpui::test]
+fn clear_history_resets_all_panels_only_after_commit(cx: &mut TestAppContext) {
+    use jlivertool_core::database::Database;
+    use std::sync::Arc;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let db = Arc::new(Database::in_memory().unwrap());
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.clone());
+        main
+    });
+    let send = |event: RoomEvent| events.send(event.in_session(1)).unwrap();
+    events.send(snapshot(1, 111, 1)).unwrap();
+    let DisplayMessage::Gift(mut gift) = MainView::debug_message("gift", "old").unwrap() else {
+        unreachable!()
+    };
+    let DisplayMessage::SuperChat(sc) = MainView::debug_message("sc", "old").unwrap() else {
+        unreachable!()
+    };
+    send(RoomEvent::NewGift(gift.clone()));
+    send(RoomEvent::NewSuperChat(sc));
+    main.update(cx, |m, cx| m.process_events(cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    click(window, "高级设置");
+    click(window, "clear-data-btn");
+    click(window, "confirm-clear-data-btn");
+    assert!(commands.try_iter().any(|cmd| matches!(
+        cmd,
+        UiCommand::Room { session: 1, command: RoomCommand::ClearAllData }
+    )));
+    send(RoomEvent::DataClearFailed);
+    main.update(window, |m, cx| m.process_events(cx));
+    let counts = |m: &MainView, cx: &gpui::App| {
+        (
+            m.feed.read(cx).visible_messages().count(),
+            m.gift_view.read(cx).mobile_records().len(),
+            m.superchat_view.read(cx).mobile_records().len(),
+        )
+    };
+    assert_eq!(main.read_with(window, counts), (2, 1, 1));
+
+    // A new write can already be on disk when the UI drains the clear event.
+    send(RoomEvent::DataCleared);
+    gift.room = 111;
+    gift.id = "after".into();
+    db.insert_gift(&gift).unwrap();
+    send(RoomEvent::NewGift(gift));
+    main.update(window, |m, cx| m.process_events(cx));
+    assert_eq!(main.read_with(window, counts), (1, 1, 0));
+    assert_eq!(db.get_recent_gifts(111, 10).unwrap()[0].id, "after");
+}
+
+#[gpui::test]
 fn reconnect_reapplies_live_status_without_clearing_the_feed(cx: &mut TestAppContext) {
     cx.update(gpui::init);
     let (events, rx) = mpsc::channel();
