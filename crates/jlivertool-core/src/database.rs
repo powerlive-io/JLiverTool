@@ -692,31 +692,44 @@ impl Database {
 /// Gift statistics
 #[derive(Debug, Clone, Default)]
 pub struct GiftStats {
+    /// Paid gift total in thousandths of a yuan.
     pub total_paid_gifts: u64,
+    /// Guard purchase total in thousandths of a yuan.
     pub total_guards: u64,
+    /// SuperChat total in whole yuan.
     pub total_superchats: u64,
 }
 
 impl GiftStats {
-    /// Get total value in CNY (price is in 1/1000 yuan for gifts/guards, 1/100 for SC)
+    /// Get total value in CNY.
     pub fn total_value_cny(&self) -> f64 {
-        (self.total_paid_gifts as f64 / 1000.0)
-            + (self.total_guards as f64 / 1000.0)
-            + (self.total_superchats as f64 / 100.0)
+        (self.total_paid_gifts as f64 + self.total_guards as f64) / 1000.0
+            + self.total_superchats as f64
     }
 }
 
 /// Time-based statistics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeBasedStats {
     pub danmu_count: u64,
+    /// Number of paid gift and guard events, not the number of items.
     pub gift_count: u64,
-    pub gift_value: u64,  // in 1/1000 yuan
+    pub gift_value: u64, // in 1/1000 yuan
     pub superchat_count: u64,
-    pub superchat_value: u64,  // in yuan (no division needed)
+    pub superchat_value: u64, // in yuan (no division needed)
 }
 
 impl TimeBasedStats {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            danmu_count: row.get(0)?,
+            gift_count: row.get(1)?,
+            gift_value: row.get(2)?,
+            superchat_count: row.get(3)?,
+            superchat_value: row.get(4)?,
+        })
+    }
+
     /// Get gift value in CNY
     pub fn gift_value_cny(&self) -> f64 {
         self.gift_value as f64 / 1000.0
@@ -725,169 +738,6 @@ impl TimeBasedStats {
     /// Get superchat value in CNY (already in yuan)
     pub fn superchat_value_cny(&self) -> f64 {
         self.superchat_value as f64
-    }
-}
-
-impl Database {
-    /// Get statistics for a specific time period
-    /// `since_timestamp` is the Unix timestamp to start counting from
-    pub fn get_time_based_stats(&self, room_id: u64, since_timestamp: i64) -> Result<TimeBasedStats> {
-        let conn = self.conn.lock();
-
-        // Danmu count
-        let danmu_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM danmus WHERE room_id = ?1 AND timestamp >= ?2",
-            params![room_id as i64, since_timestamp],
-            |row| row.get(0),
-        )?;
-
-        // Gift count and value (only paid gifts)
-        let (gift_count, gift_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(gift_price * num), 0) FROM gifts WHERE room_id = ?1 AND timestamp >= ?2 AND coin_type = 'gold'",
-            params![room_id as i64, since_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        // Guard count and value (guards are always paid)
-        let (guard_count, guard_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(price), 0) FROM guards WHERE room_id = ?1 AND timestamp >= ?2",
-            params![room_id as i64, since_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        // Superchat count and value
-        let (sc_count, sc_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(price), 0) FROM superchats WHERE room_id = ?1 AND timestamp >= ?2",
-            params![room_id as i64, since_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        Ok(TimeBasedStats {
-            danmu_count: danmu_count as u64,
-            gift_count: (gift_count + guard_count) as u64,
-            gift_value: (gift_value + guard_value) as u64,
-            superchat_count: sc_count as u64,
-            superchat_value: sc_value as u64,
-        })
-    }
-
-    /// Get time-series statistics for charting
-    /// Returns a vector of (timestamp, danmu_count, gift_value, sc_value) for each time bucket
-    /// `bucket_seconds` determines the granularity of the data points
-    pub fn get_time_series_stats(
-        &self,
-        room_id: u64,
-        since_timestamp: i64,
-        bucket_seconds: i64,
-    ) -> Result<Vec<TimeSeriesPoint>> {
-        use std::collections::HashMap;
-
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().timestamp();
-
-        // Calculate number of buckets
-        let total_seconds = now - since_timestamp;
-        let num_buckets = (total_seconds / bucket_seconds).max(1) as usize;
-
-        // Use GROUP BY queries to aggregate all buckets at once (4 queries instead of 4*num_buckets)
-
-        // Danmu counts by bucket
-        let mut danmu_buckets: HashMap<i64, u64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COUNT(*) as cnt
-                 FROM danmus WHERE room_id = ?2 AND timestamp >= ?3
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, since_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, count)) = row {
-                    danmu_buckets.insert(bucket, count as u64);
-                }
-            }
-        }
-
-        // Gift values by bucket (only paid gifts)
-        let mut gift_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(gift_price * num), 0) as val
-                 FROM gifts WHERE room_id = ?2 AND timestamp >= ?3 AND coin_type = 'gold'
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, since_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    gift_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Guard values by bucket
-        let mut guard_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(price), 0) as val
-                 FROM guards WHERE room_id = ?2 AND timestamp >= ?3
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, since_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    guard_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Superchat values by bucket
-        let mut sc_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(price), 0) as val
-                 FROM superchats WHERE room_id = ?2 AND timestamp >= ?3
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, since_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    sc_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Build result vector from aggregated data
-        let mut points: Vec<TimeSeriesPoint> = Vec::with_capacity(num_buckets);
-        for i in 0..num_buckets {
-            let bucket_start = since_timestamp + (i as i64 * bucket_seconds);
-            // Align bucket_start to bucket boundary for lookup
-            let bucket_key = (bucket_start / bucket_seconds) * bucket_seconds;
-
-            let danmu_count = danmu_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let gift_value = gift_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let guard_value = guard_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let sc_value = sc_buckets.get(&bucket_key).copied().unwrap_or(0);
-
-            points.push(TimeSeriesPoint {
-                timestamp: bucket_start,
-                danmu_count,
-                gift_value: (gift_value + guard_value) as u64,
-                superchat_value: sc_value as u64,
-            });
-        }
-
-        Ok(points)
     }
 }
 
@@ -912,54 +762,65 @@ impl TimeSeriesPoint {
     }
 }
 
+// NULL marks a different event type, so COUNT(column) includes zero-value events.
+// Both summary and chart use the same room, time, payment and quantity rules.
+const STATS_SELECT: &str = "
+    WITH events(timestamp, danmu, gift, sc) AS (
+        SELECT timestamp, 1, NULL, NULL FROM danmus
+        WHERE room_id = ?1 AND timestamp BETWEEN ?2 AND ?3
+        UNION ALL
+        SELECT timestamp, NULL, gift_price * num, NULL FROM gifts
+        WHERE room_id = ?1 AND timestamp BETWEEN ?2 AND ?3 AND coin_type = 'gold'
+        UNION ALL
+        SELECT timestamp, NULL, price, NULL FROM guards
+        WHERE room_id = ?1 AND timestamp BETWEEN ?2 AND ?3
+        UNION ALL
+        SELECT timestamp, NULL, NULL, price FROM superchats
+        WHERE room_id = ?1 AND timestamp BETWEEN ?2 AND ?3
+    )
+    SELECT COUNT(danmu), COUNT(gift), COALESCE(SUM(gift), 0),
+           COUNT(sc), COALESCE(SUM(sc), 0)";
+
 impl Database {
-    /// Get statistics for a specific time range
+    /// Statistics from `since_timestamp` through the current Unix second, inclusive.
+    pub fn get_time_based_stats(
+        &self,
+        room_id: u64,
+        since_timestamp: i64,
+    ) -> Result<TimeBasedStats> {
+        self.get_time_based_stats_range(room_id, since_timestamp, chrono::Utc::now().timestamp())
+    }
+
+    /// Chart from `since_timestamp` through the current Unix second, inclusive.
+    pub fn get_time_series_stats(
+        &self,
+        room_id: u64,
+        since_timestamp: i64,
+        bucket_seconds: i64,
+    ) -> Result<Vec<TimeSeriesPoint>> {
+        self.get_time_series_stats_range(
+            room_id,
+            since_timestamp,
+            chrono::Utc::now().timestamp(),
+            bucket_seconds,
+        )
+    }
+
+    /// Statistics for the inclusive Unix-second range `[start_timestamp, end_timestamp]`.
     pub fn get_time_based_stats_range(
         &self,
         room_id: u64,
         start_timestamp: i64,
         end_timestamp: i64,
     ) -> Result<TimeBasedStats> {
-        let conn = self.conn.lock();
-
-        // Danmu count
-        let danmu_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM danmus WHERE room_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3",
+        Ok(self.conn.lock().query_row(
+            &format!("{STATS_SELECT} FROM events"),
             params![room_id as i64, start_timestamp, end_timestamp],
-            |row| row.get(0),
-        )?;
-
-        // Gift count and value (only paid gifts)
-        let (gift_count, gift_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(gift_price * num), 0) FROM gifts WHERE room_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3 AND coin_type = 'gold'",
-            params![room_id as i64, start_timestamp, end_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        // Guard count and value (guards are always paid)
-        let (guard_count, guard_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(price), 0) FROM guards WHERE room_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3",
-            params![room_id as i64, start_timestamp, end_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        // Superchat count and value
-        let (sc_count, sc_value): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(price), 0) FROM superchats WHERE room_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3",
-            params![room_id as i64, start_timestamp, end_timestamp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        Ok(TimeBasedStats {
-            danmu_count: danmu_count as u64,
-            gift_count: (gift_count + guard_count) as u64,
-            gift_value: (gift_value + guard_value) as u64,
-            superchat_count: sc_count as u64,
-            superchat_value: sc_value as u64,
-        })
+            TimeBasedStats::from_row,
+        )?)
     }
 
-    /// Get time-series statistics for a specific time range
+    /// Chart for an inclusive range. Use [`Self::get_stats_snapshot`] when also displaying totals.
     pub fn get_time_series_stats_range(
         &self,
         room_id: u64,
@@ -967,110 +828,70 @@ impl Database {
         end_timestamp: i64,
         bucket_seconds: i64,
     ) -> Result<Vec<TimeSeriesPoint>> {
-        use std::collections::HashMap;
+        let (_, points) =
+            self.get_stats_snapshot(room_id, start_timestamp, end_timestamp, bucket_seconds)?;
+        Ok(points)
+    }
 
-        let conn = self.conn.lock();
-
-        // Calculate number of buckets
-        let total_seconds = end_timestamp - start_timestamp;
-        let num_buckets = (total_seconds / bucket_seconds).max(1) as usize;
-
-        // Danmu counts by bucket
-        let mut danmu_buckets: HashMap<i64, u64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COUNT(*) as cnt
-                 FROM danmus WHERE room_id = ?2 AND timestamp >= ?3 AND timestamp <= ?4
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, start_timestamp, end_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, count)) = row {
-                    danmu_buckets.insert(bucket, count as u64);
-                }
-            }
+    /// Read totals and chart together in one SQLite statement. Both endpoints are
+    /// inclusive. Buckets start at `start_timestamp` and include empty buckets and
+    /// the final partial bucket, even when only the end second falls in it.
+    pub fn get_stats_snapshot(
+        &self,
+        room_id: u64,
+        start_timestamp: i64,
+        end_timestamp: i64,
+        bucket_seconds: i64,
+    ) -> Result<(TimeBasedStats, Vec<TimeSeriesPoint>)> {
+        anyhow::ensure!(bucket_seconds > 0, "bucket size must be positive");
+        let mut totals = TimeBasedStats::default();
+        let mut points = Vec::new();
+        if end_timestamp < start_timestamp {
+            return Ok((totals, points));
         }
 
-        // Gift values by bucket (only paid gifts)
-        let mut gift_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(gift_price * num), 0) as val
-                 FROM gifts WHERE room_id = ?2 AND timestamp >= ?3 AND timestamp <= ?4 AND coin_type = 'gold'
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, start_timestamp, end_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    gift_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Guard values by bucket
-        let mut guard_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(price), 0) as val
-                 FROM guards WHERE room_id = ?2 AND timestamp >= ?3 AND timestamp <= ?4
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, start_timestamp, end_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    guard_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Superchat values by bucket
-        let mut sc_buckets: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT (timestamp / ?1) * ?1 as bucket, COALESCE(SUM(price), 0) as val
-                 FROM superchats WHERE room_id = ?2 AND timestamp >= ?3 AND timestamp <= ?4
-                 GROUP BY bucket"
-            )?;
-            let rows = stmt.query_map(
-                params![bucket_seconds, room_id as i64, start_timestamp, end_timestamp],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            )?;
-            for row in rows {
-                if let Ok((bucket, value)) = row {
-                    sc_buckets.insert(bucket, value);
-                }
-            }
-        }
-
-        // Build result vector from aggregated data
-        let mut points: Vec<TimeSeriesPoint> = Vec::with_capacity(num_buckets);
-        for i in 0..num_buckets {
-            let bucket_start = start_timestamp + (i as i64 * bucket_seconds);
-            let bucket_key = (bucket_start / bucket_seconds) * bucket_seconds;
-
-            let danmu_count = danmu_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let gift_value = gift_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let guard_value = guard_buckets.get(&bucket_key).copied().unwrap_or(0);
-            let sc_value = sc_buckets.get(&bucket_key).copied().unwrap_or(0);
-
+        let span = end_timestamp
+            .checked_sub(start_timestamp)
+            .ok_or_else(|| anyhow::anyhow!("statistics range too large"))?;
+        let last_bucket = span / bucket_seconds;
+        points.try_reserve_exact(usize::try_from(last_bucket as u64 + 1)?)?;
+        for i in 0..=last_bucket {
             points.push(TimeSeriesPoint {
-                timestamp: bucket_start,
-                danmu_count,
-                gift_value: (gift_value + guard_value) as u64,
-                superchat_value: sc_value as u64,
+                timestamp: start_timestamp + i * bucket_seconds,
+                ..Default::default()
             });
         }
 
-        Ok(points)
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "{STATS_SELECT}, (timestamp - ?2) / ?4 AS bucket FROM events GROUP BY bucket"
+        ))?;
+        let mut rows = stmt.query(params![
+            room_id as i64,
+            start_timestamp,
+            end_timestamp,
+            bucket_seconds
+        ])?;
+        while let Some(row) = rows.next()? {
+            let stats = TimeBasedStats::from_row(row)?;
+            let point = &mut points[row.get::<_, usize>(5)?];
+            point.danmu_count = stats.danmu_count;
+            point.gift_value = stats.gift_value;
+            point.superchat_value = stats.superchat_value;
+
+            totals.danmu_count += stats.danmu_count;
+            totals.gift_count += stats.gift_count;
+            totals.gift_value = totals
+                .gift_value
+                .checked_add(stats.gift_value)
+                .ok_or_else(|| anyhow::anyhow!("gift total overflow"))?;
+            totals.superchat_count += stats.superchat_count;
+            totals.superchat_value = totals
+                .superchat_value
+                .checked_add(stats.superchat_value)
+                .ok_or_else(|| anyhow::anyhow!("superchat total overflow"))?;
+        }
+        Ok((totals, points))
     }
 }
 
@@ -1121,6 +942,143 @@ mod tests {
         db.clear_all_history()?;
         assert_eq!(counts(1)?, [0; 4]);
         assert_eq!(counts(2)?, [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_buckets_match_paid_room_totals_and_cny_units() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp) VALUES
+                 (1,1,'a','before',102), (1,1,'a','start',103), (1,1,'a','last',112),
+                 (1,1,'a','next',113), (1,1,'a','end',137), (1,1,'a','after',138),
+                 (2,1,'a','other room',112);
+             INSERT INTO gifts (id, room_id, sender_uid, sender_uname, gift_id, gift_name,
+                                gift_price, coin_type, action, num, timestamp) VALUES
+                 ('a',1,1,'a',1,'gift',125,'gold','sent',3,112),
+                 ('b',1,1,'a',1,'gift',500,'gold','sent',1,113),
+                 ('c',1,1,'a',1,'gift',100,'gold','sent',1,137),
+                 ('d',1,1,'a',1,'gift',5000,'silver','sent',2,123),
+                 ('e',2,1,'a',1,'gift',5000,'gold','sent',2,123);
+             INSERT INTO guards (id, room_id, sender_uid, sender_uname, num, unit, guard_level,
+                                 price, timestamp) VALUES ('g',1,1,'a',3,'month',3,198125,113);
+             INSERT INTO superchats (id, room_id, sender_uid, sender_uname, message, price,
+                                     start_time, end_time, timestamp) VALUES
+                 ('s1',1,1,'a','sc',30,113,173,113), ('s2',1,1,'a','sc',50,137,197,137);",
+        )?;
+
+        let points = db.get_time_series_stats_range(1, 103, 137, 10)?;
+        assert_eq!(
+            points
+                .iter()
+                .map(|p| (p.timestamp, p.danmu_count, p.gift_value, p.superchat_value))
+                .collect::<Vec<_>>(),
+            [
+                (103, 2, 375, 0),
+                (113, 1, 198625, 30),
+                (123, 0, 0, 0),
+                (133, 1, 100, 50)
+            ]
+        );
+        assert_eq!(points[1].gift_value_cny(), 198.625);
+        assert_eq!(points[1].superchat_value_cny(), 30.0);
+
+        let totals = db.get_time_based_stats_range(1, 103, 137)?;
+        assert_eq!(
+            totals,
+            TimeBasedStats {
+                danmu_count: 4,
+                gift_count: 4,
+                gift_value: 199100,
+                superchat_count: 2,
+                superchat_value: 80,
+            }
+        );
+        let gifts = db.get_gift_stats(1)?;
+        assert_eq!(gifts.total_paid_gifts, 975);
+        assert_eq!(gifts.total_guards, 198125);
+        assert_eq!(gifts.total_superchats, 80);
+        assert_eq!(gifts.total_value_cny(), 279.1);
+        assert_eq!(
+            gifts.total_value_cny(),
+            totals.gift_value_cny() + totals.superchat_value_cny()
+        );
+
+        for width in [1, 7, 10, 17, 35, 60] {
+            let (stats, series) = db.get_stats_snapshot(1, 103, 137, width)?;
+            assert_eq!(stats, totals);
+            assert_eq!(
+                series.iter().map(|p| p.danmu_count).sum::<u64>(),
+                stats.danmu_count
+            );
+            assert_eq!(
+                series.iter().map(|p| p.gift_value).sum::<u64>(),
+                stats.gift_value
+            );
+            assert_eq!(
+                series.iter().map(|p| p.superchat_value).sum::<u64>(),
+                stats.superchat_value
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inclusive_endpoint_can_be_a_bucket_on_its_own() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp) VALUES
+                 (1,1,'a','before',119), (1,1,'a','end',120), (1,1,'a','after',121);",
+        )?;
+        for start in [100, 110, 120] {
+            let (stats, points) = db.get_stats_snapshot(1, start, 120, 10)?;
+            assert_eq!(stats, db.get_time_based_stats_range(1, start, 120)?);
+            assert_eq!(points.len(), ((120 - start) / 10 + 1) as usize);
+            let last = points.last().unwrap();
+            assert_eq!((last.timestamp, last.danmu_count), (120, 1));
+        }
+        let (empty, points) = db.get_stats_snapshot(1, i64::MAX, i64::MAX, 10)?;
+        assert_eq!(empty, TimeBasedStats::default());
+        assert_eq!(points[0].timestamp, i64::MAX);
+        assert!(db.get_time_series_stats_range(1, 120, 119, 10)?.is_empty());
+        assert!(db.get_time_series_stats_range(1, 100, 120, 0).is_err());
+        assert!(db.get_time_series_stats_range(1, 100, 120, -1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_amounts_do_not_silently_drop_buckets() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "INSERT INTO guards (id, room_id, sender_uid, sender_uname, num, unit,
+                                 guard_level, price, timestamp) VALUES
+                 ('a',1,1,'a',1,'month',3,198000,10),
+                 ('b',1,1,'a',1,'month',3,1.5,20);",
+        )?;
+        assert!(db.get_time_based_stats_range(1, 10, 20).is_err());
+        assert!(db.get_stats_snapshot(1, 10, 20, 10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preset_includes_recent_events_but_not_future_rows() -> Result<()> {
+        let db = Database::in_memory()?;
+        let now = chrono::Utc::now().timestamp();
+        let start = now - 299;
+        db.conn.lock().execute(
+            "INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp) VALUES
+                 (1,1,'a','old',?1-1), (1,1,'a','start',?1), (1,1,'a','now',?2),
+                 (1,1,'a','future',?2+3600)",
+            params![start, now],
+        )?;
+        let (stats, points) = db.get_stats_snapshot(1, start, now, 10)?;
+        assert_eq!(stats.danmu_count, 2);
+        assert_eq!(points.len(), 30);
+        assert_eq!(points[0].danmu_count, 1);
+        assert_eq!(points[29].danmu_count, 1);
+        assert_eq!(db.get_time_based_stats(1, start)?, stats);
+        let series = db.get_time_series_stats(1, start, 10)?;
+        assert_eq!(series.iter().map(|p| p.danmu_count).sum::<u64>(), 2);
         Ok(())
     }
 

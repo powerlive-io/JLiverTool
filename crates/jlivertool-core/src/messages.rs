@@ -206,6 +206,15 @@ pub struct GiftMessage {
 }
 
 impl GiftMessage {
+    pub fn total_coins(&self) -> u128 {
+        u128::from(self.gift_info.price) * u128::from(self.num)
+    }
+
+    /// Only gold gifts contribute to paid totals, matching the history queries.
+    pub fn paid_milli_yuan(&self) -> Option<u128> {
+        (self.gift_info.coin_type == "gold").then(|| self.total_coins())
+    }
+
     /// Parse a gift message from raw WebSocket body
     pub fn from_raw(body: &Value, room_id: u64) -> Option<Self> {
         let Some(data) = body.get("data") else {

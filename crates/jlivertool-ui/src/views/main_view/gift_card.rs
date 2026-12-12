@@ -22,14 +22,13 @@ impl GiftRecord<'_> {
     /// item; the guard event already carries the amount for the purchase.
     pub(in crate::views) fn total_milli_yuan(self) -> u128 {
         match self {
-            Self::Gift(g) if g.gift_info.coin_type == "silver" => 0,
-            Self::Gift(g) => u128::from(g.gift_info.price) * u128::from(g.num),
+            Self::Gift(g) => g.paid_milli_yuan().unwrap_or_default(),
             Self::Guard(g) => u128::from(g.price),
         }
     }
 
     fn price_label(self) -> String {
-        if matches!(self, Self::Gift(g) if g.gift_info.coin_type == "silver") {
+        if matches!(self, Self::Gift(g) if g.paid_milli_yuan().is_none()) {
             return "免费".into();
         }
         let total = self.total_milli_yuan();

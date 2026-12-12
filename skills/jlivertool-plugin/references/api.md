@@ -152,7 +152,10 @@ WebSocket 是否处于 `OPEN` 状态。适合定时刷新页面上的连接指�
     uname: 'Xinrea',
     gift_name: '小心心',
     num: 1,
-    price: 0,              // 本次总价值（元，整数，按单价×数量/1000 向下取整）
+    coin_type: 'gold',     // 原始币种，silver 为免费礼物
+    price_milli_yuan: 100, // 付费总额（千分之一元，整数）
+    price_cny: 0.1,        // 付费总额（元）
+    price: 0,              // 旧字段：原始单价×数量/1000 向下取整
     timestamp: 1784649531
   }
 }
@@ -161,10 +164,13 @@ WebSocket 是否处于 `OPEN` 状态。适合定时刷新页面上的连接指�
 ### NewGuard
 
 ```javascript
-{ type: 'NewGuard', data: { uid, uname, guard_level: 3, num: 1, price: 198, timestamp } }
+{ type: 'NewGuard', data: { uid, uname, guard_level: 3, num: 1, coin_type: 'gold',
+    price_milli_yuan: 198125, price_cny: 198.125, price: 198, timestamp } }
 ```
 
-`guard_level`：`1` 总督、`2` 提督、`3` 舰长；`num` 为月数；`price` 为本次价格（元，整数）。
+`guard_level`：`1` 总督、`2` 提督、`3` 舰长；`num` 为月数；`coin_type` 固定为 `gold`；`price` 保留整数元。
+
+礼物和大航海的 `price_cny`（元）和 `price_milli_yuan`（千分之一元）均为本次付费总额，不再乘 `num`。非 `gold` 礼物两者均为 0，旧字段 `price` 则可能非零。累计时先加整数再除以 1000。旧版缺少币种和精确金额，展示时可用 `data.price_cny ?? data.price`。
 
 ### NewSuperChat
 
