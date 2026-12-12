@@ -898,7 +898,7 @@ async fn handle_commands(
                         RoomCommand::FetchGuardList { request_id, page } => {
                             RoomEvent::GuardListFailed { request_id, page }
                         }
-                        RoomCommand::ClearAllData => RoomEvent::DataClearFailed,
+                        RoomCommand::ClearHistory(scope) => RoomEvent::DataClearFailed(scope),
                     };
                     let _ = event_tx.send(failure.in_session(session));
                 }

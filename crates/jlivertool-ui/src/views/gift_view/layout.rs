@@ -193,6 +193,7 @@ impl GiftView {
 
     fn confirm_clear(&self, window: &mut Window, cx: &mut Context<Self>) {
         let room_id = self.room_id;
+        let session = self.clear.as_ref().map(|clear| clear.session);
         let answer = window.prompt(
             PromptLevel::Warning,
             "清空当前直播间的本地记录？",
@@ -203,7 +204,7 @@ impl GiftView {
         cx.spawn(async move |view, cx| {
             if matches!(answer.await, Ok(1)) {
                 let _ = view.update(cx, |view, cx| {
-                    if view.room_id == room_id {
+                    if view.room_id == room_id && view.clear.as_ref().map(|c| c.session) == session {
                         view.clear_all(cx);
                     }
                 });

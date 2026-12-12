@@ -45,7 +45,7 @@ use crate::{
 #[cfg(not(target_family = "wasm"))]
 use gpui::*;
 #[cfg(not(target_family = "wasm"))]
-use jlivertool_core::{database::Database, events::{Event, RoomOperation}, types::RoomId};
+use jlivertool_core::{database::Database, events::{ClearScope, Event, RoomOperation}, types::RoomId};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     cell::{Cell, RefCell}, path::PathBuf, rc::Rc,
@@ -433,7 +433,10 @@ impl MainView {
 
             view.on_clear_data({
                 let tx = command_tx.clone();
-                move |session| tx.send(RoomCommand::ClearAllData.in_session(session)).is_ok()
+                move |session| {
+                    tx.send(RoomCommand::ClearHistory(ClearScope::AllHistory).in_session(session))
+                        .is_ok()
+                }
             });
 
             view.on_open_data_folder({

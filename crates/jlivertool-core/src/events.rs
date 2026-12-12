@@ -22,6 +22,13 @@ pub enum RoomOperation {
     StopLive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearScope {
+    AllHistory,
+    RoomGifts,
+    RoomSuperChats,
+}
+
 /// A room payload cannot enter the UI queue without its session number.
 #[derive(Debug, Clone)]
 pub enum RoomEvent {
@@ -80,8 +87,8 @@ pub enum RoomEvent {
         total_pages: u32,
     },
     GuardListFailed { request_id: u64, page: u32 },
-    DataCleared,
-    DataClearFailed,
+    DataCleared(ClearScope),
+    DataClearFailed(ClearScope),
     Warning(WarningMessage),
     CutOff(CutOffMessage),
 }
@@ -311,8 +318,8 @@ impl EventBus {
                 RoomEvent::AudienceListFailed { .. } => "audience_list_failed",
                 RoomEvent::GuardListFetched { .. } => "guard_list_fetched",
                 RoomEvent::GuardListFailed { .. } => "guard_list_failed",
-                RoomEvent::DataCleared => "data_cleared",
-                RoomEvent::DataClearFailed => "data_clear_failed",
+                RoomEvent::DataCleared(_) => "data_cleared",
+                RoomEvent::DataClearFailed(_) => "data_clear_failed",
                 RoomEvent::Warning(_) => "warning",
                 RoomEvent::CutOff(_) => "cut_off",
             },

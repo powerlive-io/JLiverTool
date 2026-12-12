@@ -6,7 +6,7 @@ use jlivertool_core::{
     bilibili::api::GuardListData,
     bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo},
     database::Database,
-    events::{Event, RoomEvent},
+    events::{ClearScope, Event, RoomEvent},
     tts::TtsManager,
     types::{default_room_id, Cookies, RoomId},
     BiliApi, ConfigStore,
@@ -327,13 +327,20 @@ impl RoomSession {
                 }
                 // Serialize the deletion and its UI event with live writes. A session
                 // change still invalidates an outstanding destructive confirmation.
-                RoomCommand::ClearAllData => match self.database.clear_all_history() {
-                    Ok(()) => self.publish(RoomEvent::DataCleared),
-                    Err(e) => {
-                        warn!("Failed to clear local history: {e}");
-                        self.publish(RoomEvent::DataClearFailed);
+                RoomCommand::ClearHistory(scope) => {
+                    let result = match scope {
+                        ClearScope::AllHistory => self.database.clear_all_history(),
+                        ClearScope::RoomGifts => self.database.clear_room_gifts(room),
+                        ClearScope::RoomSuperChats => self.database.clear_superchats(room),
+                    };
+                    match result {
+                        Ok(()) => self.publish(RoomEvent::DataCleared(scope)),
+                        Err(e) => {
+                            warn!("Failed to clear {scope:?}: {e}");
+                            self.publish(RoomEvent::DataClearFailed(scope));
+                        }
                     }
-                },
+                }
                 // Keep writes ordered, but never retry one with replacement credentials.
                 RoomCommand::Authenticated { login, action } => {
                     run_action(self.login.clone(), login, |api| self.dispatch(api, login, action)).await;
@@ -479,6 +486,34 @@ mod tests {
             ..Cookies::default()
         }));
         Login { id, api }
+    }
+
+    #[tokio::test]
+    async fn panel_clears_ignore_previous_sessions_and_report_the_committed_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigStore::with_path(dir.path().join("config.json")).unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let (_login, rx) = watch::channel(login(0, None));
+        let session = RoomSession::new(
+            EventSender::new(tx, Arc::default()),
+            Arc::new(RwLock::new(config)),
+            rx,
+            Arc::new(Database::in_memory().unwrap()),
+            Arc::new(TtsManager::new()),
+        );
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        tx.send((0, RoomCommand::ClearHistory(ClearScope::AllHistory))).unwrap();
+        for scope in [ClearScope::RoomGifts, ClearScope::RoomSuperChats] {
+            tx.send((1, RoomCommand::ClearHistory(scope))).unwrap();
+        }
+        drop(tx);
+        session.commands(&mut commands).await;
+        for scope in [ClearScope::RoomGifts, ClearScope::RoomSuperChats] {
+            assert!(matches!(events.try_recv(), Ok(Event::Room {
+                session: 1, event: RoomEvent::DataCleared(s),
+            }) if s == scope));
+        }
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use gpui::component::v_flex;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use jlivertool_core::database::Database;
+use jlivertool_core::events::ClearScope;
 use jlivertool_core::messages::SuperChatMessage;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ pub struct SuperChatView {
     scroll_handle: ScrollHandle,
     opacity: f32,
     database: Option<Arc<Database>>,
-    room_id: Option<u64>,
+    clear: Option<super::PanelClear>,
     failed_action: Option<&'static str>,
     show_clear_confirm: bool,
     show_archived: bool,
@@ -36,7 +37,7 @@ impl SuperChatView {
             scroll_handle: ScrollHandle::new(),
             opacity: 1.0,
             database: None,
-            room_id: None,
+            clear: None,
             failed_action: None,
             show_clear_confirm: false,
             show_archived: false,
@@ -65,20 +66,35 @@ impl SuperChatView {
         cx.notify();
     }
 
+    pub(crate) fn bind_clear(&mut self, clear: super::PanelClear, cx: &mut Context<Self>) {
+        self.clear = Some(clear);
+        self.show_clear_confirm = false;
+        cx.notify();
+    }
+
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            if let Err(error) = db.clear_superchats(room_id) {
-                tracing::warn!("Failed to clear SC history: {error}");
-                self.show_clear_confirm = false;
-                self.failed_action = Some("清空");
-                cx.notify();
-                return;
-            }
+        self.show_clear_confirm = false;
+        if self.database.is_none() && self.clear.is_none() {
+            self.reset_history(cx);
+        } else if !self.clear.as_mut().is_some_and(|c| c.request(ClearScope::RoomSuperChats)) {
+            self.clear_failed(cx);
+        } else {
+            cx.notify();
         }
-        self.reset_history(cx);
+    }
+
+    pub(crate) fn clear_failed(&mut self, cx: &mut Context<Self>) {
+        if let Some(clear) = &mut self.clear {
+            clear.pending = false;
+        }
+        self.failed_action = Some("清空");
+        cx.notify();
     }
 
     pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(clear) = &mut self.clear {
+            clear.pending = false;
+        }
         self.failed_action = None;
         self.show_clear_confirm = false;
         self.sc_list.clear();
@@ -88,7 +104,6 @@ impl SuperChatView {
     /// Load historical superchats from database
     pub fn load_from_database(&mut self, db: &Arc<Database>, room_id: u64, cx: &mut Context<Self>) {
         self.database = Some(db.clone());
-        self.room_id = Some(room_id);
         self.failed_action = None;
         self.show_clear_confirm = false;
         self.sc_list.clear();

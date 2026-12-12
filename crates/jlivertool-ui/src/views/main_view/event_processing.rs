@@ -2,7 +2,7 @@
 
 use super::{DanmuRowOptions, DisplayMessage, MainView};
 use gpui::Context;
-use jlivertool_core::events::{Event, RoomEvent};
+use jlivertool_core::events::{ClearScope, Event, RoomEvent};
 
 impl MainView {
     fn process_room_event(&mut self, session: u64, event: RoomEvent, cx: &mut Context<Self>) {
@@ -25,6 +25,15 @@ impl MainView {
                 let owner_uid = room_id.owner_uid();
                 let is_new_room = self.room.as_ref().map(|r| r.real_id()) != Some(real_id);
                 let new_session = session != self.room_session;
+                if new_session || is_new_room {
+                    let clear = || crate::views::PanelClear {
+                        session,
+                        tx: self.command_tx.clone(),
+                        pending: false,
+                    };
+                    self.gift_view.update(cx, |view, _| view.clear = Some(clear()));
+                    self.superchat_view.update(cx, |view, cx| view.bind_clear(clear(), cx));
+                }
                 if new_session {
                     self.reset_composer(cx);
                     self.room_session = session;
@@ -189,19 +198,27 @@ impl MainView {
                 self.audience_view
                     .update(cx, |view, cx| view.set_guard_list(request_id, page, None, cx));
             }
-            RoomEvent::DataCleared => {
+            RoomEvent::DataCleared(scope) => {
                 // Only reset projections. A second DELETE could erase records
                 // received since the backend committed the transaction.
-                self.selected_user.borrow_mut().take();
-                self.feed.update(cx, |feed, cx| feed.clear(cx));
-                self.gift_view.update(cx, |view, cx| view.reset_history(cx));
-                self.superchat_view.update(cx, |view, cx| view.reset_history(cx));
+                if scope == ClearScope::AllHistory {
+                    self.selected_user.borrow_mut().take();
+                    self.feed.update(cx, |feed, cx| feed.clear(cx));
+                    self.setting_view.update(cx, |view, cx| view.finish_clear(true, cx));
+                }
+                if matches!(scope, ClearScope::AllHistory | ClearScope::RoomGifts) {
+                    self.gift_view.update(cx, |view, cx| view.reset_history(cx));
+                }
+                if matches!(scope, ClearScope::AllHistory | ClearScope::RoomSuperChats) {
+                    self.superchat_view.update(cx, |view, cx| view.reset_history(cx));
+                }
                 self.statistics_view.update(cx, |view, cx| view.reset_history(cx));
-                self.setting_view.update(cx, |view, cx| view.finish_clear(true, cx));
             }
-            RoomEvent::DataClearFailed => {
-                self.setting_view.update(cx, |view, cx| view.finish_clear(false, cx));
-            }
+            RoomEvent::DataClearFailed(scope) => match scope {
+                ClearScope::AllHistory => self.setting_view.update(cx, |v, cx| v.finish_clear(false, cx)),
+                ClearScope::RoomGifts => self.gift_view.update(cx, |v, cx| v.clear_failed(cx)),
+                ClearScope::RoomSuperChats => self.superchat_view.update(cx, |v, cx| v.clear_failed(cx)),
+            },
             RoomEvent::RoomChange(room_change) => {
                 if !room_change.title.is_empty() {
                     self.room_title = room_change.title.clone();
