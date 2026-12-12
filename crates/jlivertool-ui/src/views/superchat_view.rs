@@ -16,6 +16,10 @@ use std::sync::Arc;
 
 const MAX_SC_COUNT: usize = 500;
 
+fn history_key(sc: &SuperChatMessage) -> (i64, &str) {
+    (sc.timestamp, &sc.id)
+}
+
 pub struct SuperChatView {
     sc_list: VecDeque<SuperChatMessage>,
     scroll_handle: ScrollHandle,
@@ -54,16 +58,34 @@ impl SuperChatView {
         }
         let should_auto_scroll = self.is_at_bottom();
 
-        self.sc_list.push_back(sc);
-        while self.sc_list.len() > MAX_SC_COUNT {
-            self.sc_list.pop_front();
+        // Match get_recent_superchats: archive status affects display, not retention.
+        if self.sc_list.len() == MAX_SC_COUNT {
+            let (index, oldest) = self
+                .sc_list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, row)| history_key(row))
+                .unwrap();
+            if history_key(&sc) <= history_key(oldest) {
+                return;
+            }
+            self.sc_list.remove(index);
         }
+        self.insert_in_display_order(sc);
 
         if should_auto_scroll {
             self.scroll_handle.scroll_to_bottom();
         }
 
         cx.notify();
+    }
+
+    fn insert_in_display_order(&mut self, sc: SuperChatMessage) {
+        let key = (!sc.archived, history_key(&sc));
+        let index = self
+            .sc_list
+            .partition_point(|row| (!row.archived, history_key(row)) < key);
+        self.sc_list.insert(index, sc);
     }
 
     pub(crate) fn bind_clear(&mut self, clear: super::PanelClear, cx: &mut Context<Self>) {
@@ -108,21 +130,11 @@ impl SuperChatView {
         self.show_clear_confirm = false;
         self.sc_list.clear();
 
-        // Load recent superchats
-        if let Ok(superchats) = db.get_recent_superchats(room_id, MAX_SC_COUNT) {
-            for sc in superchats {
-                self.sc_list.push_back(sc);
-            }
+        if let Ok(mut superchats) = db.get_recent_superchats(room_id, MAX_SC_COUNT) {
+            // SQLite already ordered each group by (timestamp, id).
+            superchats.sort_by_key(|sc| !sc.archived);
+            self.sc_list = superchats.into();
         }
-
-        // Sort by archived status first (archived at front), then by timestamp
-        let mut sorted: Vec<SuperChatMessage> = self.sc_list.drain(..).collect();
-        sorted.sort_by(|a, b| match (a.archived, b.archived) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.timestamp.cmp(&b.timestamp),
-        });
-        self.sc_list = sorted.into_iter().collect();
 
         // Scroll to bottom
         if !self.sc_list.is_empty() {
@@ -139,10 +151,10 @@ impl SuperChatView {
 
     /// Toggle archived status for a superchat by ID
     pub fn toggle_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(sc) = self.sc_list.iter_mut().find(|sc| sc.id == id) else {
+        let Some(index) = self.sc_list.iter().position(|sc| sc.id == id) else {
             return;
         };
-        let archived = !sc.archived;
+        let archived = !self.sc_list[index].archived;
         if let Some(db) = &self.database {
             if let Err(error) = db.set_superchat_archived(id, archived) {
                 tracing::warn!("Failed to update SC archive state: {error}");
@@ -152,16 +164,9 @@ impl SuperChatView {
             }
         }
         self.failed_action = None;
+        let mut sc = self.sc_list.remove(index).unwrap();
         sc.archived = archived;
-
-        // Re-sort the list (archived items at front)
-        let mut sorted: Vec<SuperChatMessage> = self.sc_list.drain(..).collect();
-        sorted.sort_by(|a, b| match (a.archived, b.archived) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.timestamp.cmp(&b.timestamp),
-        });
-        self.sc_list = sorted.into_iter().collect();
+        self.insert_in_display_order(sc);
 
         cx.notify();
     }
@@ -521,21 +526,104 @@ impl WindowFrameContent for SuperChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::SuperChatView;
+    use super::{DisplayMessage, SuperChatView};
     use gpui::{component::Root, AppContext, Modifiers, TestAppContext};
     use jlivertool_core::{database::Database, messages::SuperChatMessage};
     use serde_json::json;
     use std::sync::Arc;
 
     fn sample_sc() -> SuperChatMessage {
+        sc_at(1, 1)
+    }
+
+    fn sc_at(id: u64, timestamp: i64) -> SuperChatMessage {
         SuperChatMessage::from_raw(
             &json!({"data": {
-                "id": 1, "uid": 42, "user_info": {"uname": "小满"},
-                "message": "留言", "price": 30, "start_time": 1, "end_time": 60
+                "id": id, "uid": 42, "user_info": {"uname": "小满"},
+                "message": "留言", "price": 30, "start_time": timestamp, "end_time": timestamp + 59
             }}),
             7,
         )
         .unwrap()
+    }
+
+    fn mobile_ids(view: &SuperChatView) -> Vec<String> {
+        view.mobile_records()
+            .into_iter()
+            .map(|record| match record {
+                DisplayMessage::SuperChat(sc) => sc.id,
+                _ => panic!("unexpected non-SC record"),
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn latest_500_keep_recent_archives_and_match_reload_at_the_cutoff(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        for n in 1..=500 {
+            db.insert_superchat(&sc_at(1000 + n, n as i64)).unwrap();
+        }
+        db.set_superchat_archived("1500", true).unwrap();
+        cx.new(SuperChatView::new).update(cx, |view, cx| {
+            view.load_from_database(&db, 7, cx);
+            let newest = sc_at(1501, 501);
+            db.insert_superchat(&newest).unwrap();
+            view.add_superchat(newest, cx);
+            assert_eq!(view.sc_list.len(), 500);
+            assert_eq!(view.sc_list[0].id, "1500");
+            assert!(view.sc_list[0].archived);
+            assert_eq!(view.sc_list[1].id, "1002");
+
+            // An older arrival and a lower text ID tied at the cutoff both lose.
+            for delayed in [sc_at(1502, 1), sc_at(10, 2)] {
+                db.insert_superchat(&delayed).unwrap();
+                view.add_superchat(delayed, cx);
+                assert_eq!(view.sc_list.len(), 500);
+                assert_eq!(view.sc_list[1].id, "1002");
+            }
+
+            // SQLite IDs are TEXT: "9" beats "1002" at the same timestamp.
+            let winner = sc_at(9, 2);
+            db.insert_superchat(&winner).unwrap();
+            view.add_superchat(winner, cx);
+            let expected: Vec<_> = [9]
+                .into_iter()
+                .chain(1003..1500)
+                .chain([1501])
+                .map(|id| id.to_string())
+                .collect();
+            assert_eq!(mobile_ids(view), expected);
+            let live = view.sc_list.clone();
+            view.load_from_database(&db, 7, cx);
+            assert_eq!(view.sc_list, live);
+            assert_eq!(mobile_ids(view), expected);
+        });
+    }
+
+    #[gpui::test]
+    fn delayed_and_tied_superchats_stay_sorted_across_archive_toggles(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        cx.new(SuperChatView::new).update(cx, |view, cx| {
+            view.load_from_database(&db, 7, cx);
+            for sc in [sc_at(9, 2), sc_at(3, 3), sc_at(10, 2), sc_at(1, 1)] {
+                db.insert_superchat(&sc).unwrap();
+                view.add_superchat(sc, cx);
+            }
+            assert_eq!(mobile_ids(view), ["1", "10", "9", "3"]);
+            view.toggle_archived("9", cx);
+            view.toggle_archived("10", cx);
+            assert_eq!(mobile_ids(view), ["1", "3"]);
+            view.show_archived = true;
+            assert_eq!(mobile_ids(view), ["10", "9", "1", "3"]);
+            view.load_from_database(&db, 7, cx);
+            assert_eq!(mobile_ids(view), ["10", "9", "1", "3"]);
+            view.toggle_archived("10", cx);
+            assert_eq!(mobile_ids(view), ["9", "1", "10", "3"]);
+            view.toggle_archived("9", cx);
+            assert_eq!(mobile_ids(view), ["1", "10", "9", "3"]);
+        });
     }
 
     #[gpui::test]
