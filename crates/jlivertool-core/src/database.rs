@@ -507,20 +507,39 @@ impl Database {
         since: i64,
         limit: usize,
     ) -> Result<Vec<DanmuMessage>> {
+        self.get_danmu_history(room_id, since, limit, i64::MAX)
+    }
+
+    /// IDs are AUTOINCREMENT across all rooms, even when history is cleared.
+    pub fn danmu_high_water_mark(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM danmus", [], |row| {
+            row.get(0)
+        })?)
+    }
+
+    /// Restore the newest `limit` rows through `max_id` inclusive, oldest first.
+    pub fn get_danmu_history(
+        &self,
+        room_id: u64,
+        since: i64,
+        limit: usize,
+        max_id: i64,
+    ) -> Result<Vec<DanmuMessage>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT sender_uid, sender_uname, sender_face,
                     medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
                     content, is_special
              FROM danmus
-             WHERE room_id = ?1 AND timestamp >= ?2
+             WHERE room_id = ?1 AND timestamp >= ?2 AND id <= ?3
              ORDER BY timestamp DESC, id DESC
-             LIMIT ?3",
+             LIMIT ?4",
         )?;
 
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut danmus = stmt
-            .query_map(params![room_id as i64, since, limit], |row| {
+            .query_map(params![room_id as i64, since, max_id, limit], |row| {
                 Ok(DanmuMessage {
                     sender: Sender {
                         uid: row.get::<_, i64>(0)? as u64,
@@ -1128,6 +1147,7 @@ mod tests {
     #[test]
     fn restore_keeps_the_latest_rows_inside_the_room_and_time_window() -> Result<()> {
         let db = Database::in_memory()?;
+        let empty = db.danmu_high_water_mark()?;
         db.conn.lock().execute_batch(
             "WITH seed(room, label, ts) AS (VALUES
                  (1,'expired',9), (1,'cutoff',10), (1,'a',11),
@@ -1146,6 +1166,17 @@ mod tests {
         assert_eq!(contents(10)?, ["cutoff", "a", "b", "c"]);
         assert_eq!(contents(2)?, ["b", "c"]);
         assert!(contents(0)?.is_empty());
+
+        assert!(db.get_danmu_history(1, 10, 2, empty)?.is_empty());
+        let boundary = db.danmu_high_water_mark()?;
+        let live = db.get_recent_danmus(1, 1)?.pop().unwrap();
+        db.insert_danmu(1, &live)?;
+        let restored = db.get_danmu_history(1, 10, 2, boundary)?;
+        assert_eq!(
+            restored.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert_eq!(contents(2)?, ["c", "c"]);
         Ok(())
     }
 

@@ -19,6 +19,7 @@ impl MainView {
                 title,
                 live_status,
                 area_id,
+                danmu_high_water,
             } => {
                 let real_id = room_id.real_id();
                 let owner_uid = room_id.owner_uid();
@@ -70,7 +71,7 @@ impl MainView {
                         let since = chrono::Utc::now().timestamp() - 30 * 60;
                         let limit = self.feed.read(cx).limit();
                         if let Ok(recent_danmus) =
-                            db.get_recent_danmus_since(real_id, since, limit)
+                            db.get_danmu_history(real_id, since, limit, danmu_high_water)
                         {
                             self.feed.update(cx, |feed, cx| {
                                 feed.follow_tail(cx);
