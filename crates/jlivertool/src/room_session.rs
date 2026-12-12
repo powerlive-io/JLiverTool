@@ -144,6 +144,8 @@ pub(super) struct RoomSession {
     config: Arc<RwLock<ConfigStore>>,
     login: watch::Receiver<Login>,
     refresh: watch::Sender<Option<Refresh>>,
+    // Separate from pending readbacks: a read may finish before the HTTP action.
+    socket_live: watch::Sender<bool>,
     database: Arc<Database>,
     tts: Arc<TtsManager>,
 }
@@ -164,6 +166,7 @@ impl RoomSession {
             config,
             login,
             refresh: watch::Sender::new(None),
+            socket_live: watch::Sender::new(false),
             database,
             tts,
         }
@@ -180,8 +183,11 @@ impl RoomSession {
         }
         self.refresh.send_if_modified(|pending| {
             match &event {
-                RoomEvent::LiveStart => pending.get_or_insert_default().live = Some(true),
-                RoomEvent::LiveEnd => pending.get_or_insert_default().live = Some(false),
+                RoomEvent::LiveStart | RoomEvent::LiveEnd => {
+                    let live = matches!(event, RoomEvent::LiveStart);
+                    self.socket_live.send_replace(live);
+                    pending.get_or_insert_default().live = Some(live);
+                }
                 RoomEvent::RoomChange(change) => {
                     // An explicit ID needs no lookup by itself. If another
                     // lookup is pending, supersede it with the latest values.
@@ -474,6 +480,7 @@ impl RoomSession {
 
     async fn dispatch(&self, api: BiliApi, login: u64, action: RoomAction) {
         let room = self.room.real_id();
+        let socket = self.socket_live.subscribe();
         let result = match &action {
             RoomAction::SendDanmu { message, .. } => {
                 api.send_danmu(room, message, 1, 16777215, 25).await.map(|_| None)
@@ -484,7 +491,7 @@ impl RoomSession {
             RoomAction::StopLive => api.stop_live(room).await.map(|_| None),
             RoomAction::StartLive { area_v2 } => api.start_live(room, *area_v2).await.map(Some),
         };
-        self.finish_action(login, action, result);
+        self.finish_action(login, action, result, &socket);
     }
 
     fn finish_action(
@@ -492,11 +499,27 @@ impl RoomSession {
         login: u64,
         action: RoomAction,
         result: Result<Option<StartLiveResponse>>,
+        socket: &watch::Receiver<bool>,
     ) {
         // Serialize publication with a simultaneous login transition.
         let current = self.login.borrow();
         if current.id != login {
             return;
+        }
+        // A conflicting announcement supersedes the entire live action, including
+        // its RTMP credentials. Matching LIVE still permits the stream key.
+        let succeeded = match &result {
+            Ok(Some(response)) => response.code == 0
+                && !response.data.as_ref().is_some_and(|data| data.need_face_auth),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if succeeded && socket.has_changed().unwrap_or(false) {
+            match &action {
+                RoomAction::StartLive { .. } if !*socket.borrow() => return,
+                RoomAction::StopLive if *socket.borrow() => return,
+                _ => {}
+            }
         }
         let operation = action.operation();
         let result = result.and_then(|response| match response {
@@ -709,6 +732,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_socket_status_supersedes_late_live_completions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, events) = test_session(&dir);
+        let socket = session.socket_live.subscribe();
+        session.publish_room_change(4, RoomEvent::LiveEnd);
+        events.try_recv().unwrap();
+        let response = StartLiveResponse {
+            code: 0, message: String::new(),
+            data: serde_json::from_value(json!({"rtmp":{"addr":"old","code":"old"}})).unwrap(),
+        };
+        session.finish_action(4, RoomAction::StartLive { area_v2: 3 }, Ok(Some(response)), &socket);
+        assert!(events.try_recv().is_err());
+        assert_eq!(session.refresh.borrow().as_ref().unwrap().live, Some(false));
+
+        let socket = session.socket_live.subscribe();
+        session.publish_room_change(4, RoomEvent::LiveStart);
+        events.try_recv().unwrap();
+        session.refresh.send_replace(None); // readback already completed
+        session.finish_action(4, RoomAction::StopLive, Ok(None), &socket);
+        assert!(events.try_recv().is_err());
+        assert!(session.refresh.borrow().is_none());
+    }
+
+    #[tokio::test]
     async fn only_successful_room_writes_trigger_readback_even_without_rtmp() {
         let dir = tempfile::tempdir().unwrap();
         let (session, login_tx, events) = test_session(&dir);
@@ -717,6 +764,7 @@ mod tests {
             id, RoomAction::StartLive { area_v2: 3 }, Ok(Some(StartLiveResponse {
                 code, message: String::new(), data: serde_json::from_value(data).unwrap(),
             })),
+            &session.socket_live.subscribe(),
         );
         let finished = |expected, ok| assert!(matches!(events.try_recv(), Ok(Event::Room {
             session: 1, event: RoomEvent::ActionFinished { login: 4, operation, success },
@@ -740,10 +788,10 @@ mod tests {
         assert!(matches!(*requests.borrow_and_update(), Some(Refresh {
             live: Some(true), area: Some(ExpectedArea::Id(88)), ..
         })));
-        session.finish_action(4, RoomAction::StopLive, Ok(None));
+        session.finish_action(4, RoomAction::StopLive, Ok(None), &session.socket_live.subscribe());
         finished(RoomOperation::StopLive, true);
         assert_eq!(requests.borrow_and_update().as_ref().unwrap().live, Some(false));
-        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None));
+        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None), &session.socket_live.subscribe());
         finished(RoomOperation::UpdateRoomTitle, true);
         assert_eq!(requests.borrow_and_update().as_ref().unwrap().title.as_deref(), Some("new"));
         login_tx.send(login(5, Some(10))).unwrap();
