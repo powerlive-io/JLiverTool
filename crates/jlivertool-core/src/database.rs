@@ -455,7 +455,7 @@ impl Database {
                     COALESCE(archived, 0) as archived
              FROM superchats
              WHERE room_id = ?1
-             ORDER BY timestamp DESC
+             ORDER BY timestamp DESC, id DESC
              LIMIT ?2",
         )?;
 
