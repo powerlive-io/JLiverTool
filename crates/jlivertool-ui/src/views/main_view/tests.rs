@@ -48,6 +48,29 @@ fn snapshot_at(session: u64, room: u64, live_status: u8, danmu_high_water: i64) 
     .in_session(session)
 }
 
+fn audience_fetches(commands: &mpsc::Receiver<UiCommand>, expected: &[(u64, u32)]) -> Vec<u64> {
+    let (pages, ids): (Vec<_>, Vec<_>) = commands.try_iter().filter_map(|cmd| {
+        let UiCommand::Room { session, command } = cmd else { return None };
+        match command {
+            RoomCommand::FetchAudienceList { request_id } => Some(((session, 0), request_id)),
+            RoomCommand::FetchGuardList { request_id, page } => Some(((session, page), request_id)),
+            _ => None,
+        }
+    }).unzip();
+    assert_eq!(pages, expected);
+    ids
+}
+
+fn guards(session: u64, request_id: u64, page: u32) -> Event {
+    RoomEvent::GuardListFetched {
+        request_id,
+        list: vec![serde_json::from_value(json!({"uid": page})).unwrap()],
+        total: 80,
+        page,
+        total_pages: 3,
+    }.in_session(session)
+}
+
 #[gpui::test]
 fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut TestAppContext) {
     cx.update(gpui::init);
@@ -59,22 +82,14 @@ fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut 
     click(window, "main-menu");
     window.simulate_keystrokes("down enter");
     let handle = main.read_with(window, |m, _| m.audience_window.unwrap());
-    let fetches = || commands.try_iter().filter_map(|cmd| match cmd {
-        UiCommand::Room { session, command: RoomCommand::FetchAudienceList } => Some((session, 0)),
-        UiCommand::Room { session, command: RoomCommand::FetchGuardList { page } } => Some((session, page)),
-        _ => None,
-    }).collect::<Vec<_>>();
-    assert_eq!(fetches(), [(1, 0), (1, 1)]);
+    let first = audience_fetches(&commands, &[(1, 0), (1, 1)]);
     let mut audience = VisualTestContext::from_window(handle, window);
     click(&mut audience, "tab-guards");
-    let guards = |session, page| {
-        RoomEvent::GuardListFetched { list: vec![], total: 80, page }.in_session(session)
-    };
-    events.send(guards(1, 1)).unwrap();
+    events.send(guards(1, first[1], 1)).unwrap();
     main.update(window, |m, cx| m.process_events(cx));
     audience.run_until_parked();
     click(&mut audience, "load-more-btn");
-    assert_eq!(fetches(), [(1, 2)]);
+    let more = audience_fetches(&commands, &[(1, 2)]);
 
     let message = |session| {
         RoomEvent::NewDanmu(
@@ -87,17 +102,19 @@ fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut 
     events.send(snapshot(2, 222, 0)).unwrap();
     events.send(snapshot(1, 111, 1)).unwrap();
     events.send(RoomEvent::LiveStart.in_session(1)).unwrap();
-    events.send(guards(1, 2)).unwrap();
+    events.send(guards(1, more[0], 2)).unwrap();
     events.send(message(1)).unwrap();
     main.update(window, |m, cx| m.process_events(cx));
-    assert_eq!(fetches(), [(2, 0), (2, 1)]);
+    let second = audience_fetches(&commands, &[(2, 0), (2, 1)]);
+    events.send(guards(1, second[1], 1)).unwrap();
+    main.update(window, |m, cx| m.process_events(cx));
     audience.run_until_parked();
     assert!(audience.debug_bounds("load-more-btn").is_none());
-    events.send(guards(2, 1)).unwrap();
+    events.send(guards(2, second[1], 1)).unwrap();
     main.update(window, |m, cx| m.process_events(cx));
     audience.run_until_parked();
     click(&mut audience, "load-more-btn");
-    assert_eq!(fetches(), [(2, 2)]);
+    audience_fetches(&commands, &[(2, 2)]);
     assert!(visible_messages(&main, window).is_empty());
     main.read_with(window, |m, _| {
         assert_eq!(m.room_title, "room 222");
@@ -110,12 +127,61 @@ fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut 
     events.send(RoomEvent::ConnectionStatus { connected: true }.in_session(1)).unwrap();
     events.send(RoomEvent::UpdateOnline { count: 42 }.in_session(2)).unwrap();
     main.update(window, |m, cx| m.process_events(cx));
-    assert_eq!(fetches(), [(3, 0), (3, 1)]);
-    main.read_with(window, |m, cx| {
+    let third = audience_fetches(&commands, &[(3, 0), (3, 1)]);
+    main.update(window, |m, cx| {
         assert_eq!((m.live_status, m.connected, m.online_count), (1, false, 0));
-        m.audience_view.read(cx).fetch_data();
+        m.audience_view.update(cx, super::AudienceView::fetch_data);
     });
-    assert_eq!(fetches(), [(3, 0), (3, 1)]);
+    let refresh = audience_fetches(&commands, &[(3, 0), (3, 1)]);
+    assert_ne!(third, refresh);
+}
+
+#[gpui::test]
+fn audience_tabs_retry_independently_and_ignore_stale_or_wrong_pages(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 1)).unwrap();
+    main.update(cx, |m, cx| m.process_events(cx));
+    let view = main.read_with(cx, |m, _| m.audience_view.clone());
+    view.update(cx, super::AudienceView::fetch_data);
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(view, w, cx));
+    let flush = |window: &mut VisualTestContext| {
+        main.update(window, |m, cx| m.process_events(cx));
+        window.run_until_parked();
+    };
+    let send = |event: RoomEvent| events.send(event.in_session(1)).unwrap();
+    let first = audience_fetches(&commands, &[(1, 0), (1, 1)]);
+    send(RoomEvent::AudienceListFailed { request_id: first[0] });
+    events.send(guards(1, first[1], 1)).unwrap();
+    flush(window);
+    click(window, "retry-list-btn");
+    let rank = audience_fetches(&commands, &[(1, 0)])[0];
+    assert_ne!(rank, first[0]);
+    click(window, "tab-guards");
+    click(window, "load-more-btn");
+    let more = audience_fetches(&commands, &[(1, 2)])[0];
+
+    send(RoomEvent::AudienceListFetched { request_id: rank, list: vec![] });
+    send(RoomEvent::GuardListFailed { request_id: more, page: 1 });
+    flush(window);
+    assert!(window.debug_bounds("load-more-btn").is_none());
+    assert!(window.debug_bounds("retry-list-btn").is_none());
+    send(RoomEvent::GuardListFailed { request_id: more, page: 2 });
+    flush(window);
+    click(window, "retry-list-btn");
+    let retry = audience_fetches(&commands, &[(1, 2)])[0];
+    assert_ne!(retry, more);
+
+    events.send(guards(1, more, 2)).unwrap();
+    events.send(guards(1, retry, 3)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("load-more-btn").is_none());
+    events.send(guards(1, retry, 2)).unwrap();
+    flush(window);
+    click(window, "load-more-btn");
+    audience_fetches(&commands, &[(1, 3)]);
 }
 
 #[gpui::test]

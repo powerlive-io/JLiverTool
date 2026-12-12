@@ -9,6 +9,7 @@ use gpui::component::h_flex;
 use gpui::component::scroll::Scrollbar;
 use gpui::component::v_flex;
 use jlivertool_core::bilibili::api::{GuardListItem, OnlineGoldRankItem};
+use std::collections::HashSet;
 
 /// Guard icon URLs from Bilibili CDN
 const GUARD_ICON_1: &str = "https://i0.hdslb.com/bfs/activity-plat/static/20211222/627754775478985e330c25a90ec7baf0/icon-guard1.png@44w_44h.webp";
@@ -42,16 +43,39 @@ pub enum AudienceTab {
     Guards,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadState {
+    Idle,
+    More { page: u32 },
+    Loading { request_id: u64, page: u32 },
+    Failed { page: u32 },
+}
+
+impl LoadState {
+    fn finish(&mut self, request_id: u64, page: u32, success: bool) -> bool {
+        if *self != (Self::Loading { request_id, page }) {
+            return false;
+        }
+        *self = if success {
+            Self::Idle
+        } else {
+            Self::Failed { page }
+        };
+        true
+    }
+}
+
 pub struct AudienceView {
     current_tab: AudienceTab,
+    next_request_id: u64,
+    audience_state: LoadState,
     audience_list: Vec<OnlineGoldRankItem>,
+    guard_state: LoadState,
     guard_list: Vec<GuardListItem>,
     guard_total: u32,
-    guard_page: u32,
     scroll_handle_audience: UniformListScrollHandle,
     scroll_handle_guards: UniformListScrollHandle,
     opacity: f32,
-    is_loading: bool,
     commands: std::sync::mpsc::Sender<UiCommand>,
     session: u64,
 }
@@ -60,14 +84,15 @@ impl AudienceView {
     pub fn new(commands: std::sync::mpsc::Sender<UiCommand>) -> Self {
         Self {
             current_tab: AudienceTab::Audience,
+            next_request_id: 1,
+            audience_state: LoadState::Idle,
             audience_list: Vec::new(),
+            guard_state: LoadState::Idle,
             guard_list: Vec::new(),
             guard_total: 0,
-            guard_page: 1,
             scroll_handle_audience: UniformListScrollHandle::new(),
             scroll_handle_guards: UniformListScrollHandle::new(),
             opacity: 1.0,
-            is_loading: false,
             commands,
             session: 0,
         }
@@ -78,53 +103,92 @@ impl AudienceView {
         cx.notify();
     }
 
-    pub fn set_audience_list(&mut self, list: Vec<OnlineGoldRankItem>, cx: &mut Context<Self>) {
-        self.audience_list = list;
-        self.is_loading = false;
+    pub fn set_audience_list(
+        &mut self,
+        request_id: u64,
+        list: Option<Vec<OnlineGoldRankItem>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.audience_state.finish(request_id, 1, list.is_some()) {
+            return;
+        }
+        if let Some(list) = list {
+            self.audience_list = list;
+        }
         cx.notify();
     }
 
     pub fn set_guard_list(
         &mut self,
-        list: Vec<GuardListItem>,
-        total: u32,
+        request_id: u64,
         page: u32,
+        result: Option<(Vec<GuardListItem>, u32, u32)>,
         cx: &mut Context<Self>,
     ) {
-        if page == 1 {
-            self.guard_list = list;
-        } else {
-            self.guard_list.extend(list);
+        if !self.guard_state.finish(request_id, page, result.is_some()) {
+            return;
         }
-        self.guard_total = total;
-        self.guard_page = page;
-        self.is_loading = false;
+        if let Some((list, total, total_pages)) = result {
+            if page == 1 {
+                self.guard_list.clear();
+            }
+            // Ranks can shift between requests, and top3 can overlap the first page.
+            let mut seen: HashSet<_> = self.guard_list.iter().map(|item| item.uid).collect();
+            let before = self.guard_list.len();
+            self.guard_list
+                .extend(list.into_iter().filter(|item| seen.insert(item.uid)));
+            self.guard_total = total;
+            let count = self.guard_list.len();
+            // An overlapping page can contain only known UIDs. Prefer the
+            // server's page count; use progress as a fallback when omitted.
+            let has_more = if total_pages > 0 {
+                page < total_pages
+            } else {
+                count > before && count < total as usize
+            };
+            if has_more {
+                self.guard_state = LoadState::More { page: page + 1 };
+            }
+        }
         cx.notify();
     }
 
     pub fn set_session(&mut self, session: u64, cx: &mut Context<Self>) {
         self.session = session;
+        self.audience_state = LoadState::Idle;
         self.audience_list.clear();
+        self.guard_state = LoadState::Idle;
         self.guard_list.clear();
         self.guard_total = 0;
-        self.guard_page = 1;
-        self.is_loading = false;
         self.scroll_handle_audience = UniformListScrollHandle::new();
         self.scroll_handle_guards = UniformListScrollHandle::new();
         cx.notify();
     }
 
-    pub fn fetch_data(&self) {
-        let _ = self
-            .commands
-            .send(RoomCommand::FetchAudienceList.in_session(self.session));
-        self.fetch_guards(1);
+    pub fn fetch_data(&mut self, cx: &mut Context<Self>) {
+        self.fetch(AudienceTab::Audience, 1);
+        self.fetch(AudienceTab::Guards, 1);
+        cx.notify();
     }
 
-    fn fetch_guards(&self, page: u32) {
-        let _ = self
-            .commands
-            .send(RoomCommand::FetchGuardList { page }.in_session(self.session));
+    fn fetch(&mut self, tab: AudienceTab, page: u32) {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let (state, command) = match tab {
+            AudienceTab::Audience => (
+                &mut self.audience_state,
+                RoomCommand::FetchAudienceList { request_id },
+            ),
+            AudienceTab::Guards => (
+                &mut self.guard_state,
+                RoomCommand::FetchGuardList { request_id, page },
+            ),
+        };
+        *state = if self.commands.send(command.in_session(self.session)).is_ok() {
+            LoadState::Loading { request_id, page }
+        } else {
+            LoadState::Failed { page }
+        };
     }
 
     fn render_toolbar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -223,12 +287,10 @@ impl AudienceView {
             .child(Scrollbar::vertical(&scroll_handle))
     }
 
-    fn render_guard_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_guard_list(&self) -> impl IntoElement {
         let guard_list = self.guard_list.clone();
         let item_count = guard_list.len();
         let scroll_handle = self.scroll_handle_guards.clone();
-        let has_more = self.guard_list.len() < self.guard_total as usize;
-        let is_loading = self.is_loading;
 
         v_flex()
             .id("guard-container")
@@ -258,43 +320,54 @@ impl AudienceView {
                     )
                     .child(Scrollbar::vertical(&scroll_handle)),
             )
-            // Load more button
-            .when(has_more && !is_loading, |el| {
-                el.child(
-                    div()
-                        .id("load-more-btn")
-                        .debug_selector(|| "load-more-btn".into())
-                        .w_full()
-                        .h(px(36.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .bg(Colors::bg_hover())
-                        .hover(|s| s.bg(Colors::bg_secondary()))
-                        .text_size(px(12.0))
-                        .text_color(Colors::accent())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.is_loading = true;
-                            this.fetch_guards(this.guard_page + 1);
-                            cx.notify();
-                        }))
-                        .child("加载更多"),
-                )
-            })
-            .when(is_loading, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .h(px(36.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
+    }
+
+    fn active_state(&self) -> LoadState {
+        match self.current_tab {
+            AudienceTab::Audience => self.audience_state,
+            AudienceTab::Guards => self.guard_state,
+        }
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tab = self.current_tab;
+        let state = self.active_state();
+        let footer = h_flex()
+            .w_full()
+            .h(px(36.0))
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0));
+        let (id, label, page) = match state {
+            LoadState::Loading { .. } => {
+                return Some(
+                    footer
                         .text_color(Colors::text_muted())
-                        .child("加载中..."),
-                )
-            })
+                        .child("加载中...")
+                        .into_any_element(),
+                );
+            }
+            LoadState::Failed { page } => ("retry-list-btn", "加载失败，点击重试", page),
+            LoadState::More { page } => ("load-more-btn", "加载更多", page),
+            LoadState::Idle => return None,
+        };
+        Some(
+            footer
+                .id(id)
+                .debug_selector(move || id.into())
+                .cursor_pointer()
+                .bg(Colors::bg_hover())
+                .hover(|s| s.bg(Colors::bg_secondary()))
+                .text_color(Colors::accent())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if this.current_tab == tab && this.active_state() == state {
+                        this.fetch(tab, page);
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+                .into_any_element(),
+        )
     }
 }
 
@@ -312,8 +385,9 @@ impl Render for AudienceView {
                 el.child(self.render_audience_list(window, cx))
             })
             .when(current_tab == AudienceTab::Guards, |el| {
-                el.child(self.render_guard_list(window, cx))
+                el.child(self.render_guard_list())
             })
+            .children(self.render_footer(cx))
     }
 }
 
@@ -566,5 +640,60 @@ impl Render for GuardItemView {
                     .text_color(guard_color)
                     .child(guard_name),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudienceTab, AudienceView, LoadState};
+    use gpui::{AppContext, TestAppContext};
+    use std::sync::mpsc;
+
+    fn pending(state: LoadState) -> u64 {
+        let LoadState::Loading { request_id, .. } = state else {
+            panic!("expected a pending request, got {state:?}");
+        };
+        request_id
+    }
+
+    #[gpui::test]
+    fn audience_refresh_supersedes_both_lists_and_guard_pages_append_once(cx: &mut TestAppContext) {
+        let (tx, _commands) = mpsc::channel();
+        let view = cx.new(|_| AudienceView::new(tx));
+        let rows = |uids: &[u64]| {
+            uids.iter()
+                .map(|uid| serde_json::from_value(serde_json::json!({"uid": uid})).unwrap())
+                .collect()
+        };
+        view.update(cx, |view, cx| {
+            view.fetch_data(cx);
+            let old_rank = pending(view.audience_state);
+            let old_guards = pending(view.guard_state);
+            view.fetch_data(cx);
+            let rank = pending(view.audience_state);
+            let guards = pending(view.guard_state);
+            view.set_audience_list(old_rank, None, cx);
+            view.set_guard_list(old_guards, 1, Some((rows(&[9]), 1, 1)), cx);
+            assert!(view.guard_list.is_empty());
+            assert_eq!(pending(view.audience_state), rank);
+
+            view.set_guard_list(guards, 1, Some((rows(&[1, 1, 2]), 3, 0)), cx);
+            assert_eq!(view.guard_state, LoadState::More { page: 2 });
+            view.fetch(AudienceTab::Guards, 2);
+            view.set_guard_list(pending(view.guard_state), 2, None, cx);
+            assert_eq!(view.guard_list.len(), 2);
+            assert_eq!(view.guard_total, 3);
+            view.fetch(AudienceTab::Guards, 2);
+            let retry = pending(view.guard_state);
+            view.set_guard_list(retry, 2, Some((rows(&[1, 2]), 3, 3)), cx);
+            assert_eq!(view.guard_state, LoadState::More { page: 3 });
+            view.fetch(AudienceTab::Guards, 3);
+            view.set_guard_list(pending(view.guard_state), 3, Some((rows(&[2, 3]), 3, 3)), cx);
+            view.set_guard_list(retry, 2, Some((rows(&[4]), 4, 3)), cx);
+            let ids: Vec<_> = view.guard_list.iter().map(|item| item.uid).collect();
+            assert_eq!(ids, [1, 2, 3]);
+            assert_eq!(view.guard_state, LoadState::Idle);
+            assert_eq!(view.guard_total, 3);
+        });
     }
 }

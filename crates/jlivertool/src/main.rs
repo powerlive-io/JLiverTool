@@ -883,11 +883,23 @@ async fn handle_commands(
             }
             UiCommand::Room { session, command } => {
                 if let Err(error) = room_tx.send((session, command)) {
-                    if let jlivertool_ui::app::RoomCommand::Authenticated { login, action } = error.0.1 {
-                        let _ = event_tx.send(RoomEvent::ActionFinished {
-                            login, operation: action.operation(), success: false,
-                        }.in_session(session));
-                    }
+                    use jlivertool_ui::app::RoomCommand;
+                    let (_, command) = error.0;
+                    let failure = match command {
+                        RoomCommand::Authenticated { login, action } => RoomEvent::ActionFinished {
+                            login,
+                            operation: action.operation(),
+                            success: false,
+                        },
+                        RoomCommand::FetchAudienceList { request_id } => {
+                            RoomEvent::AudienceListFailed { request_id }
+                        }
+                        RoomCommand::FetchGuardList { request_id, page } => {
+                            RoomEvent::GuardListFailed { request_id, page }
+                        }
+                        RoomCommand::ClearAllData => RoomEvent::DataClearFailed,
+                    };
+                    let _ = event_tx.send(failure.in_session(session));
                 }
             }
             UiCommand::UpdateWindowSettings {

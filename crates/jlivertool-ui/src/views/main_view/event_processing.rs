@@ -37,7 +37,7 @@ impl MainView {
                     self.audience_view.update(cx, |view, cx| {
                         view.set_session(session, cx);
                         if visible {
-                            view.fetch_data();
+                            view.fetch_data(cx);
                         }
                     });
                 }
@@ -172,13 +172,22 @@ impl MainView {
                 self.setting_view
                     .update(cx, |view, cx| view.show_face_auth_dialog(qr_url, cx));
             }
-            RoomEvent::AudienceListFetched { list } => {
+            RoomEvent::AudienceListFetched { request_id, list } => {
                 self.audience_view
-                    .update(cx, |view, cx| view.set_audience_list(list, cx));
+                    .update(cx, |view, cx| view.set_audience_list(request_id, Some(list), cx));
             }
-            RoomEvent::GuardListFetched { list, total, page } => {
+            RoomEvent::AudienceListFailed { request_id } => {
                 self.audience_view
-                    .update(cx, |view, cx| view.set_guard_list(list, total, page, cx));
+                    .update(cx, |view, cx| view.set_audience_list(request_id, None, cx));
+            }
+            RoomEvent::GuardListFetched { request_id, list, total, page, total_pages } => {
+                self.audience_view.update(cx, |view, cx| {
+                    view.set_guard_list(request_id, page, Some((list, total, total_pages)), cx);
+                });
+            }
+            RoomEvent::GuardListFailed { request_id, page } => {
+                self.audience_view
+                    .update(cx, |view, cx| view.set_guard_list(request_id, page, None, cx));
             }
             RoomEvent::DataCleared => {
                 // Only reset projections. A second DELETE could erase records

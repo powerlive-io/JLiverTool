@@ -3,6 +3,7 @@
 use super::{handle_message, mock_event, EventSender, Login, MockRng};
 use anyhow::{bail, Context, Result};
 use jlivertool_core::{
+    bilibili::api::GuardListData,
     bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo},
     database::Database,
     events::{Event, RoomEvent},
@@ -12,10 +13,10 @@ use jlivertool_core::{
 };
 use jlivertool_ui::app::{RoomAction, RoomCommand};
 use parking_lot::RwLock;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc::UnboundedReceiver, watch},
-    task::JoinSet,
+    task::{Id, JoinSet},
     time::{sleep, timeout},
 };
 use tracing::{info, warn};
@@ -23,6 +24,57 @@ use tracing::{info, warn};
 const INITIAL_DELAY: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(3);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct AudienceQueries {
+    tasks: JoinSet<Result<RoomEvent>>,
+    // Keep the request identity outside the task so even a JoinError ends loading.
+    failures: HashMap<Id, RoomEvent>,
+}
+
+impl AudienceQueries {
+    fn spawn(
+        &mut self,
+        failure: RoomEvent,
+        query: impl Future<Output = Result<RoomEvent>> + Send + 'static,
+    ) {
+        let task = self.tasks.spawn(query);
+        self.failures.insert(task.id(), failure);
+    }
+
+    async fn next(&mut self) -> Option<RoomEvent> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok(completed) => completed,
+            Err(error) => (error.id(), Err(error.into())),
+        };
+        let failure = self.failures.remove(&id).expect("registered audience task");
+        Some(result.unwrap_or_else(|error| {
+            warn!("Audience query failed: {error}");
+            failure
+        }))
+    }
+}
+
+fn guard_page(request_id: u64, page: u32, data: GuardListData) -> Result<RoomEvent> {
+    // `now` is the current page (zero when omitted); `page` counts all pages.
+    if page == 0 || (data.info.now != 0 && data.info.now != page) {
+        bail!("Requested guard page {page}, received {}", data.info.now);
+    }
+    let list = if page == 1 {
+        let mut list = data.top3;
+        list.extend(data.list);
+        list
+    } else {
+        data.list
+    };
+    Ok(RoomEvent::GuardListFetched {
+        request_id,
+        list,
+        total: data.info.num,
+        page,
+        total_pages: data.info.page,
+    })
+}
 
 #[derive(Default)]
 struct Snapshot {
@@ -238,18 +290,14 @@ impl RoomSession {
     }
 
     async fn commands(&self, commands: &mut UnboundedReceiver<(u64, RoomCommand)>) {
-        let mut queries = JoinSet::new();
+        let mut queries = AudienceQueries::default();
         let room = self.room.real_id();
         let owner = self.room.owner_uid();
         loop {
             let (session, command) = tokio::select! {
                 cmd = commands.recv() => match cmd { Some(cmd) => cmd, None => return },
-                Some(result) = queries.join_next(), if !queries.is_empty() => {
-                    match result {
-                        Ok(Ok(event)) => self.publish(event),
-                        Ok(Err(e)) => warn!("Audience query failed: {e}"),
-                        Err(e) => warn!("Audience task failed: {e}"),
-                    }
+                Some(event) = queries.next() => {
+                    self.publish(event);
                     continue;
                 }
             };
@@ -257,25 +305,25 @@ impl RoomSession {
                 continue; // Queued before the UI observed the switch.
             }
             match command {
-                RoomCommand::FetchAudienceList => {
+                RoomCommand::FetchAudienceList { request_id } => {
                     let api = self.login.borrow().api.clone();
-                    queries.spawn(async move {
+                    queries.spawn(RoomEvent::AudienceListFailed { request_id }, async move {
                         let data = api.get_online_gold_rank(room, owner, 1, 50).await?;
-                        Ok::<_, anyhow::Error>(RoomEvent::AudienceListFetched { list: data.item })
-                    });
-                }
-                RoomCommand::FetchGuardList { page } => {
-                    let api = self.login.borrow().api.clone();
-                    queries.spawn(async move {
-                        let data = api.get_guard_list(room, owner, page).await?;
-                        let mut list = data.top3;
-                        list.extend(data.list);
-                        Ok(RoomEvent::GuardListFetched {
-                            list,
-                            total: data.info.num,
-                            page,
+                        Ok(RoomEvent::AudienceListFetched {
+                            request_id,
+                            list: data.item,
                         })
                     });
+                }
+                RoomCommand::FetchGuardList { request_id, page } => {
+                    let api = self.login.borrow().api.clone();
+                    queries.spawn(
+                        RoomEvent::GuardListFailed { request_id, page },
+                        async move {
+                            let data = api.get_guard_list(room, owner, page).await?;
+                            guard_page(request_id, page, data)
+                        },
+                    );
                 }
                 // Serialize the deletion and its UI event with live writes. A session
                 // change still invalidates an outstanding destructive confirmation.
@@ -533,6 +581,72 @@ mod tests {
             let (result, ()) = tokio::join!(connection, changes);
             assert_eq!(result, None);
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audience_queries_report_failures_with_the_original_request_and_page() {
+        let mut queries = AudienceQueries::default();
+        queries.spawn(RoomEvent::AudienceListFailed { request_id: 4 }, async {
+            bail!("offline")
+        });
+        assert!(matches!(
+            queries.next().await,
+            Some(RoomEvent::AudienceListFailed { request_id: 4 })
+        ));
+
+        queries.spawn(
+            RoomEvent::GuardListFailed {
+                request_id: 5,
+                page: 2,
+            },
+            async {
+                let data = serde_json::from_str(r#"{"info":{"now":1}}"#)?;
+                guard_page(5, 2, data)
+            },
+        );
+        assert!(matches!(
+            queries.next().await,
+            Some(RoomEvent::GuardListFailed {
+                request_id: 5,
+                page: 2
+            })
+        ));
+
+        queries.spawn(RoomEvent::AudienceListFailed { request_id: 6 }, pending());
+        queries.tasks.abort_all();
+        assert!(matches!(
+            queries.next().await,
+            Some(RoomEvent::AudienceListFailed { request_id: 6 })
+        ));
+        assert!(queries.next().await.is_none());
+    }
+
+    #[test]
+    fn audience_guard_top_three_only_precede_the_first_page() {
+        for (page, expected) in [(1, vec![1, 2]), (2, vec![2])] {
+            let data = serde_json::from_value(serde_json::json!({
+                "top3": [{"uid": 1}],
+                "list": [{"uid": 2}],
+                "info": {"now": page, "page": 3, "num": 80}
+            }))
+            .unwrap();
+            let RoomEvent::GuardListFetched {
+                request_id,
+                list,
+                total,
+                page: received,
+                total_pages,
+            } = guard_page(7, page, data).unwrap()
+            else {
+                panic!("expected guard page");
+            };
+            assert_eq!((request_id, total, received), (7, 80, page));
+            assert_eq!(total_pages, 3);
+            assert_eq!(
+                list.iter().map(|item| item.uid).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

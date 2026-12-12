@@ -1186,7 +1186,7 @@ impl MainView {
         }
 
         if self.room.is_some() {
-            self.audience_view.read(cx).fetch_data();
+            self.audience_view.update(cx, AudienceView::fetch_data);
         }
 
         let danmu_view = self.feed.clone();
@@ -1503,7 +1503,7 @@ impl MainView {
             self.audience_window = Some(handle.into());
 
             if self.room.is_some() {
-                self.audience_view.read(cx).fetch_data();
+                self.audience_view.update(cx, AudienceView::fetch_data);
             }
         }
     }
