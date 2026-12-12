@@ -218,10 +218,46 @@ fn generate_minute_options() -> Vec<String> {
     (0..60).map(|m| format!("{:02}", m)).collect()
 }
 
+/// Owned by the rendered panel, not by the long-lived StatisticsView.
+struct RefreshClock {
+    _visibility: Subscription,
+    visible: bool,
+    timer: Option<Task<()>>,
+}
+
+impl RefreshClock {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            _visibility: cx.observe_window_visibility(window, |clock, visibility, _, cx| {
+                clock.visible = visibility.is_visible();
+                clock.timer = None;
+                if clock.visible {
+                    cx.notify();
+                }
+            }),
+            visible: window.is_visible(),
+            timer: None,
+        }
+    }
+
+    fn schedule_next(&mut self, cx: &mut Context<Self>) {
+        let delay = cx.background_executor().timer(Duration::from_secs(10));
+        self.timer = Some(cx.spawn(async move |clock, cx| {
+            delay.await;
+            let _ = clock.update(cx, |clock, cx| {
+                clock.timer = None;
+                cx.notify();
+            });
+        }));
+    }
+}
+
 /// Statistics view state
 pub struct StatisticsView {
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
+    refresh_generation: u64,
+    refreshing: bool,
     period: StatsPeriod,
     stats: TimeBasedStats,
     time_series: Vec<TimeSeriesPoint>,
@@ -248,27 +284,12 @@ pub struct StatisticsView {
 }
 
 impl StatisticsView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        // Start auto-refresh timer (every 10 seconds)
-        cx.spawn(
-            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_secs(10)).await;
-                let result = cx.update(|cx| {
-                    this.update(cx, |view, cx| {
-                        view.refresh_stats();
-                        cx.notify();
-                    })
-                });
-                if result.is_err() {
-                    break;
-                }
-            },
-        )
-        .detach();
-
+    pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             database: None,
             room_id: None,
+            refresh_generation: 0,
+            refreshing: false,
             period: StatsPeriod::OneHour,
             stats: TimeBasedStats::default(),
             time_series: Vec::new(),
@@ -294,13 +315,22 @@ impl StatisticsView {
 
     /// Set the database reference
     pub fn set_database(&mut self, db: Arc<Database>) {
-        self.database = Some(db);
+        if self
+            .database
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &db))
+        {
+            self.database = Some(db);
+            self.invalidate_stats();
+        }
     }
 
     /// Set the current room ID
     pub fn set_room_id(&mut self, room_id: Option<u64>, cx: &mut Context<Self>) {
-        self.room_id = room_id;
-        self.refresh_stats();
+        if self.room_id != room_id {
+            self.room_id = room_id;
+            self.invalidate_stats();
+        }
         cx.notify();
     }
 
@@ -311,47 +341,81 @@ impl StatisticsView {
     }
 
     pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
-        self.stats = TimeBasedStats::default();
-        self.time_series.clear();
+        self.invalidate_stats();
         cx.notify();
     }
 
-    /// Refresh statistics from database
-    pub fn refresh_stats(&mut self) {
-        if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            let (start, end, bucket_seconds) = if self.use_custom_range {
-                let (Some(start_date), Some(end_date)) =
-                    (self.custom_start_date, self.custom_end_date)
-                else {
-                    return;
-                };
-                let start = naive_date_time_to_timestamp(
-                    start_date,
-                    self.custom_start_hour,
-                    self.custom_start_minute,
-                );
-                let end = naive_date_time_to_timestamp(
-                    end_date,
-                    self.custom_end_hour,
-                    self.custom_end_minute,
-                );
-                if end < start {
+    fn invalidate_stats(&mut self) {
+        self.refresh_generation += 1;
+        self.stats = TimeBasedStats::default();
+        self.time_series.clear();
+    }
+
+    fn query_range(&self, now: i64) -> Option<(i64, i64, i64)> {
+        if !self.use_custom_range {
+            let start = now - self.period.total_seconds() + 1;
+            return Some((start, now, self.period.bucket_seconds()));
+        }
+        let start = naive_date_time_to_timestamp(
+            self.custom_start_date?,
+            self.custom_start_hour,
+            self.custom_start_minute,
+        );
+        let end = naive_date_time_to_timestamp(
+            self.custom_end_date?,
+            self.custom_end_hour,
+            self.custom_end_minute,
+        );
+        (end >= start).then(|| (start, end, calculate_bucket_seconds(end - start)))
+    }
+
+    fn refresh_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(db), Some(room_id)) = (&self.database, self.room_id) else {
+            return;
+        };
+        // A new selection gets an immediate refresh instead of the previous timer.
+        let generation = self.refresh_generation;
+        let clock = window.use_keyed_state(("stats-refresh", generation), cx, RefreshClock::new);
+        let state = clock.read(cx);
+        if self.refreshing || !state.visible || state.timer.is_some() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let Some((start, end, bucket)) = self.query_range(now) else {
+            return;
+        };
+
+        // SQLite may still be running after the panel disappears. Keep the single-flight
+        // guard on the shared view, but don't keep the panel or its timer alive.
+        self.refreshing = true;
+        let clock = clock.downgrade();
+        let db = db.clone();
+        let query =
+            cx.background_spawn(async move { db.get_stats_snapshot(room_id, start, end, bucket) });
+        cx.spawn(async move |view, cx| {
+            let result = query.await;
+            let _ = view.update(cx, |view, cx| {
+                view.refreshing = false;
+                // A new room, range or host may have been waiting for this query.
+                cx.notify();
+                if generation != view.refresh_generation {
                     return;
                 }
-                (start, end, calculate_bucket_seconds(end - start))
-            } else {
-                // Include the current second in exactly one period of samples.
-                let end = chrono::Utc::now().timestamp();
-                let start = end - self.period.total_seconds() + 1;
-                (start, end, self.period.bucket_seconds())
-            };
-
-            if let Ok((stats, series)) = db.get_stats_snapshot(room_id, start, end, bucket_seconds)
-            {
-                self.stats = stats;
-                self.time_series = series;
-            }
-        }
+                let Some(clock) = clock.upgrade().filter(|clock| clock.read(cx).visible) else {
+                    return;
+                };
+                clock.update(cx, RefreshClock::schedule_next);
+                // Custom controls can change before the user clicks Apply.
+                if view.query_range(now) != Some((start, end, bucket)) {
+                    return;
+                }
+                if let Ok((stats, series)) = result {
+                    view.stats = stats;
+                    view.time_series = series;
+                }
+            });
+        })
+        .detach();
     }
 
     /// Render period selector
@@ -381,7 +445,7 @@ impl StatisticsView {
                     .child(period.label())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.period = period;
-                        this.refresh_stats();
+                        this.invalidate_stats();
                         cx.notify();
                     }))
             }))
@@ -412,7 +476,7 @@ impl StatisticsView {
                     .child("预设")
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.use_custom_range = false;
-                        this.refresh_stats();
+                        this.invalidate_stats();
                         cx.notify();
                     })),
             )
@@ -435,6 +499,7 @@ impl StatisticsView {
                     .child("自定义")
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.use_custom_range = true;
+                        this.invalidate_stats();
                         cx.notify();
                     })),
             )
@@ -723,7 +788,7 @@ impl StatisticsView {
                         .hover(|s| s.opacity(0.8))
                         .child("应用")
                         .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.refresh_stats();
+                            this.invalidate_stats();
                             cx.notify();
                         })),
                 ),
@@ -993,6 +1058,7 @@ impl Render for StatisticsView {
         } else {
             None
         };
+        self.refresh_stats(window, cx);
 
         v_flex()
             .size_full()
@@ -1060,5 +1126,142 @@ impl Render for StatisticsView {
 impl WindowFrameContent for StatisticsView {
     fn window_opacity(&self) -> f32 {
         self.opacity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    // The dashboard keeps the view alive, but only renders the selected tab.
+    struct Tabs {
+        stats: Entity<StatisticsView>,
+        selected: bool,
+    }
+
+    impl Render for Tabs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .when(self.selected, |el| el.child(self.stats.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn refresh_follows_render_and_window_visibility(cx: &mut TestAppContext) {
+        cx.update(gpui::component::init);
+        let stats = cx.new(StatisticsView::new);
+        stats.update(cx, |view, cx| {
+            view.set_database(Arc::new(Database::in_memory().unwrap()));
+            view.set_room_id(Some(1), cx);
+        });
+        cx.dispatcher.advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        assert!(stats.read_with(cx, |view, _| view.time_series.is_empty()));
+
+        let (tabs, window) = cx.add_window_view(|_, _| Tabs {
+            stats: stats.clone(),
+            selected: true,
+        });
+        // Even an empty database returns 30 buckets on every one-hour refresh.
+        let take_buckets = |cx: &mut VisualTestContext| {
+            stats.update(cx, |view, _| std::mem::take(&mut view.time_series).len())
+        };
+        let tick = |cx: &mut VisualTestContext, seconds| {
+            cx.dispatcher.advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+            take_buckets(cx)
+        };
+        assert_eq!(take_buckets(window), 30);
+        stats.update(window, |view, cx| view.set_opacity(0.9, cx));
+        assert_eq!(tick(window, 9), 0);
+        assert_eq!(tick(window, 1), 30);
+
+        window.simulate_visibility_change(WindowVisibility::Hidden);
+        assert_eq!(tick(window, 20), 0);
+        window.simulate_visibility_change(WindowVisibility::Visible);
+        assert_eq!(tick(window, 0), 30);
+        window.simulate_visibility_change(WindowVisibility::Hidden);
+        stats.update(window, |view, cx| view.set_room_id(Some(2), cx));
+        assert_eq!(tick(window, 20), 0);
+        window.simulate_visibility_change(WindowVisibility::Visible);
+        assert_eq!(tick(window, 0), 30);
+
+        tabs.update(window, |tabs, cx| {
+            tabs.selected = false;
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert_eq!(tick(window, 20), 0);
+        tabs.update(window, |tabs, cx| {
+            tabs.selected = true;
+            cx.notify();
+        });
+        assert_eq!(tick(window, 0), 30);
+        window.update(|window, _| window.remove_window());
+        assert_eq!(tick(window, 20), 0);
+    }
+
+    #[gpui::test]
+    fn room_and_range_changes_wait_for_the_running_query(cx: &mut TestAppContext) {
+        cx.update(gpui::component::init);
+        let (stats, window) = cx.add_window_view(|_, cx| StatisticsView::new(cx));
+        let db = Arc::new(Database::in_memory().unwrap());
+        let _observe = window.update(|_, cx| {
+            cx.observe(&stats, |stats, cx| {
+                let buckets = stats.read(cx).time_series.len();
+                assert!(matches!(buckets, 0 | 7), "published old one-hour range");
+            })
+        });
+        window.update(|window, cx| {
+            stats.update(cx, |view, cx| {
+                view.set_database(db.clone());
+                view.set_room_id(Some(1), cx);
+            });
+            // Draw synchronously without polling the background executor.
+            let _ = window.draw(cx);
+            assert!(stats.read(cx).refreshing);
+            // Only this test, the view and the single pending query may hold the DB.
+            assert_eq!(Arc::strong_count(&db), 3);
+            stats.update(cx, |view, cx| {
+                view.set_room_id(Some(2), cx);
+                view.period = StatsPeriod::OneWeek;
+                view.invalidate_stats();
+            });
+            let _ = window.draw(cx);
+            assert_eq!(Arc::strong_count(&db), 3, "no overlapping query");
+        });
+        window.run_until_parked();
+        window.read(|cx| {
+            let view = stats.read(cx);
+            assert!(!view.refreshing);
+            assert_eq!(view.time_series.len(), 7);
+        });
+    }
+
+    #[gpui::test]
+    fn reset_rejects_an_in_flight_snapshot_for_the_same_room_and_range(cx: &mut TestAppContext) {
+        cx.update(gpui::component::init);
+        let (stats, window) = cx.add_window_view(|_, cx| StatisticsView::new(cx));
+        window.update(|window, cx| {
+            stats.update(cx, |view, cx| {
+                view.set_database(Arc::new(Database::in_memory().unwrap()));
+                view.set_room_id(Some(1), cx);
+            });
+            let _ = window.draw(cx);
+            stats.update(cx, |view, cx| {
+                assert!(view.refreshing);
+                view.reset_history(cx);
+                // Don't let a fresh query obscure what the old one published.
+                view.database = None;
+            });
+        });
+        window.run_until_parked();
+        window.read(|cx| {
+            let view = stats.read(cx);
+            assert!(!view.refreshing);
+            assert!(view.time_series.is_empty());
+        });
     }
 }
