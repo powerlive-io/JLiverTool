@@ -31,7 +31,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{error, info, warn};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::{fmt, prelude::*, reload, EnvFilter, Registry};
 
 /// Get the data directory for the application
 fn get_data_dir() -> PathBuf {
@@ -40,8 +41,43 @@ fn get_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+struct LogFilter(Option<reload::Handle<EnvFilter, Registry>>);
+
+impl LogFilter {
+    fn layer(rust_log: Option<&str>) -> (reload::Layer<EnvFilter, Registry>, Self) {
+        // An explicit RUST_LOG owns the filter for the entire session.
+        if let Some(filter) = rust_log
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|value| EnvFilter::try_new(value).ok())
+        {
+            let (layer, _) = reload::Layer::new(filter);
+            return (layer, Self(None));
+        }
+
+        // Keep config load warnings visible before we know the saved level.
+        let (layer, handle) = reload::Layer::new(Self::app_filter("warn"));
+        (layer, Self(Some(handle)))
+    }
+
+    fn app_filter(level: &str) -> EnvFilter {
+        let level = level
+            .parse::<tracing::Level>()
+            .unwrap_or(tracing::Level::INFO);
+        // Target directives match prefixes, including jlivertool_core, _ui and _plugin.
+        EnvFilter::new(format!("error,jlivertool={level}"))
+    }
+
+    fn apply(&self, level: &str) {
+        if let Some(handle) = &self.0 {
+            if let Err(e) = handle.reload(Self::app_filter(level)) {
+                error!("Failed to update log level: {e}");
+            }
+        }
+    }
+}
+
 /// Initialize logging with both console and file output
-fn init_logging(data_dir: &PathBuf) -> Result<tracing_appender::non_blocking::WorkerGuard> {
+fn init_logging(data_dir: &PathBuf) -> Result<(WorkerGuard, LogFilter)> {
     // Create logs directory
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir)?;
@@ -51,19 +87,15 @@ fn init_logging(data_dir: &PathBuf) -> Result<tracing_appender::non_blocking::Wo
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     // Set up the subscriber with both console and file output
-    let env_filter = EnvFilter::from_default_env()
-        .add_directive("jlivertool=info".parse()?)
-        .add_directive("jlivertool_core=info".parse()?)
-        .add_directive("jlivertool_ui=info".parse()?)
-        .add_directive("jlivertool_plugin=info".parse()?);
+    let (layer, log_filter) = LogFilter::layer(std::env::var("RUST_LOG").ok().as_deref());
 
     tracing_subscriber::registry()
-        .with(env_filter)
+        .with(layer)
         .with(fmt::layer().with_writer(std::io::stdout))
         .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
         .init();
 
-    Ok(guard)
+    Ok((guard, log_filter))
 }
 
 /// Event sender wrapper that sets a flag when events are sent
@@ -255,7 +287,10 @@ fn main() -> Result<()> {
 
     // Initialize logging with file output
     // Keep the guard alive for the duration of the program
-    let _log_guard = init_logging(&data_dir)?;
+    let (_log_guard, log_filter) = init_logging(&data_dir)?;
+    let config = ConfigStore::new().inspect_err(|e| error!("Failed to load config: {e:#}"))?;
+    log_filter.apply(&config.get_config().log_level);
+    let config = Arc::new(RwLock::new(config));
 
     info!("========================================");
     info!("JLiverTool v{}", env!("CARGO_PKG_VERSION"));
@@ -295,8 +330,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // Shared API client and config
-    let config = Arc::new(RwLock::new(ConfigStore::new()?));
+    // Shared API client
     let api = Arc::new(RwLock::new(BiliApi::new()?));
 
     // Initialize plugin manager (note: plugins are loaded but webview windows
@@ -492,6 +526,7 @@ fn main() -> Result<()> {
                 plugin_manager_clone,
                 db_clone_for_commands,
                 mock_messages_enabled,
+                log_filter,
             )
             .await;
         });
@@ -643,6 +678,21 @@ async fn check_initial_login(
     }
 }
 
+fn update_advanced_settings(
+    config: &ConfigStore,
+    max_danmu: usize,
+    log_level: &str,
+    log_filter: &LogFilter,
+) {
+    if let Err(e) = config.set("max_danmu_count", max_danmu) {
+        error!("Failed to save max_danmu_count: {}", e);
+    }
+    if let Err(e) = config.set("log_level", log_level) {
+        error!("Failed to save log_level: {}", e);
+    }
+    log_filter.apply(log_level);
+}
+
 /// Handle UI commands
 async fn handle_commands(
     command_rx: mpsc::Receiver<UiCommand>,
@@ -653,6 +703,7 @@ async fn handle_commands(
     plugin_manager: Arc<parking_lot::Mutex<PluginManager>>,
     database: Arc<Database>,
     mock_messages_enabled: bool,
+    log_filter: LogFilter,
 ) {
     let (switch_tx, switch_rx) = tokio::sync::watch::channel(0);
     let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
@@ -1122,13 +1173,7 @@ async fn handle_commands(
                     "Updating advanced settings: max_danmu={}, log_level={}",
                     max_danmu, log_level
                 );
-                let config_write = config.write();
-                if let Err(e) = config_write.set("max_danmu_count", max_danmu) {
-                    error!("Failed to save max_danmu_count: {}", e);
-                }
-                if let Err(e) = config_write.set("log_level", &log_level) {
-                    error!("Failed to save log_level: {}", e);
-                }
+                update_advanced_settings(&config.write(), max_danmu, &log_level, &log_filter);
             }
             UiCommand::OpenDataFolder => {
                 info!("Opening data folder");
@@ -1409,4 +1454,77 @@ fn emit_gift(
         gift.num,
     ));
     session.publish(RoomEvent::NewGift(gift));
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+
+    fn capture(rust_log: Option<&str>, run: impl FnOnce(&LogFilter)) -> String {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let (layer, filter) = LogFilter::layer(rust_log);
+        let subscriber = tracing_subscriber::registry().with(layer).with(
+            fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_target(false)
+                .with_level(false)
+                .with_writer(output.reopen().unwrap()),
+        );
+        tracing::subscriber::with_default(subscriber, || run(&filter));
+        std::fs::read_to_string(output.path()).unwrap()
+    }
+
+    fn emit_events() {
+        tracing::debug!(target: "jlivertool_core::api", "core");
+        info!(target: "jlivertool_ui", "ui");
+        warn!(target: "jlivertool_plugin", "plugin");
+        error!("app");
+        warn!(target: "dependency", "external");
+    }
+
+    #[test]
+    fn saved_level_and_live_settings_filter_the_same_callsites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        ConfigStore::with_path(path.clone())
+            .unwrap()
+            .set("log_level", "error")
+            .unwrap();
+
+        let output = capture(None, |filter| {
+            warn!(target: "jlivertool_core::config", "startup");
+            let config = ConfigStore::with_path(path.clone()).unwrap();
+            filter.apply(&config.get_config().log_level);
+            emit_events();
+            update_advanced_settings(&config, 500, "debug", filter);
+            emit_events();
+        });
+        assert_eq!(output, "startup\napp\ncore\nui\nplugin\napp\n");
+        let saved = ConfigStore::with_path(path).unwrap().get_config();
+        assert_eq!(saved.log_level, "debug");
+        assert_eq!(saved.max_danmu_count, 500);
+    }
+
+    #[test]
+    fn invalid_setting_falls_back_to_info_and_can_be_changed_to_warn() {
+        let output = capture(Some(""), |filter| {
+            filter.apply("debug,dependency=trace");
+            emit_events();
+            filter.apply("warn");
+            emit_events();
+        });
+        assert_eq!(output, "ui\nplugin\napp\nplugin\napp\n");
+    }
+
+    #[test]
+    fn rust_log_overrides_startup_and_live_levels() {
+        let output = capture(Some("warn,jlivertool_core=debug"), |filter| {
+            filter.apply("error");
+            emit_events();
+            filter.apply("debug");
+            emit_events();
+        });
+        assert_eq!(output, "core\nplugin\napp\nexternal\n".repeat(2));
+    }
 }
