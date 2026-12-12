@@ -509,6 +509,58 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn qr_verification_retry_ignores_stale_results_and_preserves_restored_login(cx: &mut TestAppContext) {
+    use jlivertool_core::bilibili::api::QrCodeStatus;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    let deliver = |event, window: &mut VisualTestContext| {
+        events.send(event).unwrap();
+        main.update(window, |view, cx| view.process_events(cx));
+        window.run_until_parked();
+    };
+    let status = |request_id, status| Event::QrLoginStatus { request_id, status };
+
+    click(window, "qr-login-btn");
+    let UiCommand::RequestQrLogin { request_id: scan } = commands.try_recv().unwrap() else {
+        panic!("expected QR login");
+    };
+    deliver(status(scan, QrCodeStatus::Verifying), window);
+    assert!(window.debug_bounds("refresh-qr-btn").is_none());
+    deliver(status(scan, QrCodeStatus::VerificationUnavailable), window);
+    deliver(status(scan, QrCodeStatus::Success), window);
+    deliver(Event::LoginStatusChanged { login: 1, logged_in: true, user_info: None }, window);
+    assert!(commands.try_recv().is_err());
+
+    click(window, "refresh-qr-btn");
+    let UiCommand::RetryQrVerification { previous_id, request_id: retry } = commands.try_recv().unwrap() else {
+        panic!("expected verification without a second scan");
+    };
+    assert_eq!(previous_id, scan);
+    assert_ne!(retry, scan);
+    deliver(status(scan, QrCodeStatus::Success), window);
+    assert!(window.debug_bounds("refresh-qr-btn").is_none());
+    deliver(status(retry, QrCodeStatus::Rejected), window);
+    deliver(status(retry, QrCodeStatus::Success), window);
+    assert!(commands.try_recv().is_err());
+
+    click(window, "refresh-qr-btn");
+    let UiCommand::RequestQrLogin { request_id } = commands.try_recv().unwrap() else {
+        panic!("rejected sessions require a fresh scan");
+    };
+    deliver(status(request_id, QrCodeStatus::VerificationUnavailable), window);
+    click(window, "cancel-qr-btn");
+    assert!(matches!(commands.try_recv(), Ok(UiCommand::CancelQrLogin { request_id: id }) if id == request_id));
+    assert!(window.debug_bounds("logout-link").is_some());
+    assert!(main.read_with(window, |view, _| view.logged_in && view.login == 1));
+    assert!(commands.try_recv().is_err());
+}
+
+#[gpui::test]
 fn obs_settings_pick_the_source_for_the_footer_toggle(cx: &mut TestAppContext) {
     use gpui::{px, size};
     use jlivertool_core::obs::{Mixer, ObsCommand, ObsConnection, ObsState};
