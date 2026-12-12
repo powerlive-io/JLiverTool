@@ -138,6 +138,8 @@ pub enum Event {
         logged_in: bool,
         user_info: Option<UserInfoData>,
     },
+    /// Local persistence failure or retry result, not a session change.
+    LoginPersistence { login: u64, saved: bool },
 
     OnlineGiftTypesFetched {
         request_id: u64,
@@ -328,6 +330,7 @@ impl EventBus {
             Event::ConfigLoaded { .. } => "config_loaded",
             Event::ObsState(_) => "obs_state",
             Event::LoginStatusChanged { .. } => "login_status_changed",
+            Event::LoginPersistence { .. } => "login_persistence",
             Event::OnlineGiftsFetched { .. } => "online_gifts_fetched",
             Event::OnlineGiftTypesFetched { .. } => "online_gift_types_fetched",
             Event::RequestQrLogin => "request_qr_login",

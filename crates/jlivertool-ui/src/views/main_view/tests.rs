@@ -376,6 +376,39 @@ fn live_credentials_require_both_sessions_without_resetting_the_feed(cx: &mut Te
 }
 
 #[gpui::test]
+fn account_save_retry_tracks_login_and_logout_without_repeating_auth(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    let deliver = |event, window: &mut VisualTestContext| {
+        events.send(event).unwrap();
+        main.update(window, |view, cx| view.process_events(cx));
+        window.run_until_parked();
+    };
+    let retry = "retry-login-persistence";
+    for (login, logged_in) in [(1, true), (2, false)] {
+        deliver(Event::LoginStatusChanged { login, logged_in, user_info: None }, window);
+        assert!(window.debug_bounds(retry).is_none());
+        deliver(Event::LoginPersistence { login, saved: false }, window);
+        deliver(Event::LoginPersistence { login: login - 1, saved: true }, window);
+        click(window, retry);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(UiCommand::RetryLoginPersistence { login: id }) if id == login
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(window.debug_bounds("logout-link").is_some(), logged_in);
+    }
+    deliver(Event::LoginPersistence { login: 2, saved: true }, window);
+    deliver(Event::LoginPersistence { login: 1, saved: false }, window);
+    assert!(window.debug_bounds(retry).is_none());
+    assert!(window.debug_bounds("qr-login-btn").is_some());
+}
+
+#[gpui::test]
 fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppContext) {
     use jlivertool_core::bilibili::api::QrCodeStatus;
 

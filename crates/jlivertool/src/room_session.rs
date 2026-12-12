@@ -485,7 +485,7 @@ mod tests {
             buvid3: format!("device-{id}"),
             ..Cookies::default()
         }));
-        Login { id, api }
+        Login { id, ..Login::guest(api) }
     }
 
     #[tokio::test]

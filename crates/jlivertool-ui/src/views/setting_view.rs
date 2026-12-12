@@ -250,6 +250,7 @@ pub struct AccountState {
     pub user_info: Option<UserInfoData>,
     pub qr_request_id: Option<u64>,
     pub qr_status: Option<QrCodeStatus>,
+    persistence_failed: bool,
 }
 
 /// Configuration values for loading/setting config
@@ -804,11 +805,17 @@ impl SettingView {
         self.clear_rtmp_info(cx);
         self.account.logged_in = logged_in;
         self.account.user_info = user_info;
+        self.account.persistence_failed = false;
         // Startup verification can restore a session during a scan. Keep it as
         // the fallback on cancel, without cancelling the user's newer request.
         if logged_in && self.account.qr_request_id.is_none() {
             self.account.qr_status = None;
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_login_persistence(&mut self, saved: bool, cx: &mut Context<Self>) {
+        self.account.persistence_failed = !saved;
         cx.notify();
     }
 
@@ -993,6 +1000,31 @@ impl SettingView {
             v_flex()
                 .w_full()
                 .child(self.render_section_title(IconName::CircleUser, "账号设置"))
+                .when(account.persistence_failed, |section| {
+                    let login = self.scope.login;
+                    let (message, retry) = if account.logged_in {
+                        ("已登录，但未能保存登录信息。重启后可能恢复旧账号或需要重新登录。", "重试保存")
+                    } else {
+                        ("已在本机退出，但未能清除磁盘上的登录信息。重启后可能自动登录。", "重试清除")
+                    };
+                    section.child(
+                        h_flex()
+                            .gap_2()
+                            .text_size(px(12.0))
+                            .child(div().flex_1().text_color(Colors::warning()).child(message))
+                            .child(
+                                div()
+                                    .id("retry-login-persistence")
+                                    .debug_selector(|| "retry-login-persistence".into())
+                                    .cursor_pointer()
+                                    .text_color(Colors::accent())
+                                    .child(retry)
+                                    .on_click(cx.listener(move |view, _, _, _| {
+                                        view.send_login_command(UiCommand::RetryLoginPersistence { login });
+                                    })),
+                            ),
+                    )
+                })
                 .child(if account.logged_in && !show_qr {
                 // Logged in state
                 let user_info = account.user_info.clone();
