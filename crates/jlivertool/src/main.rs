@@ -67,8 +67,7 @@ fn init_logging(data_dir: &PathBuf) -> Result<tracing_appender::non_blocking::Wo
 enum BackendCommand {
     /// Change to a new room
     ChangeRoom(RoomId),
-    /// Stop the backend (reserved for future use)
-    #[allow(dead_code)]
+    /// Stop the backend
     Stop,
 }
 
@@ -1659,12 +1658,8 @@ async fn run_backend(
         // Create WebSocket connection
         let (ws, mut ws_event_rx) = BiliWebSocket::new(ws_info);
 
-        // Spawn WebSocket connection task
-        let ws_handle = tokio::spawn(async move {
-            if let Err(e) = ws.connect().await {
-                error!("WebSocket connection error: {}", e);
-            }
-        });
+        // Connection errors are delivered through ws_event_rx.
+        let ws_handle = tokio::spawn(async move { ws.connect().await });
 
         // Handle WebSocket events and backend commands
         let event_tx_clone = event_tx.clone();
@@ -1672,20 +1667,17 @@ async fn run_backend(
         let tts_clone = tts_manager.clone();
         let room_id = current_room.real_id();
 
-        let mut should_reconnect = false;
-        let mut new_room: Option<RoomId> = None;
-
-        loop {
+        let command = loop {
             tokio::select! {
                 // Handle WebSocket events
                 event = ws_event_rx.recv() => {
                     match event {
                         Some(WsEvent::Connected) => {
                             info!("WebSocket connected");
-                            let _ = event_tx_clone.send(Event::ConnectionStatus { connected: true });
                         }
                         Some(WsEvent::Authenticated) => {
                             info!("WebSocket authenticated");
+                            let _ = event_tx_clone.send(Event::ConnectionStatus { connected: true });
                             reconnect_delay = INITIAL_RECONNECT_DELAY;
                         }
                         Some(WsEvent::HeartbeatReply(count)) => {
@@ -1702,55 +1694,35 @@ async fn run_backend(
                                 handle_message(cmd, &body, room_id, &event_tx_clone, &db_clone, &tts_clone);
                             }
                         }
-                        Some(WsEvent::Disconnected) => {
+                        Some(WsEvent::Disconnected) | None => {
                             info!("WebSocket disconnected");
-                            let _ = event_tx_clone.send(Event::ConnectionStatus { connected: false });
-                            // Reconnect to same room
-                            should_reconnect = true;
-                            break;
+                            break None;
                         }
                         Some(WsEvent::Error(err)) => {
                             error!("WebSocket error: {}", err);
-                        }
-                        None => {
-                            // Channel closed, reconnect
-                            should_reconnect = true;
-                            break;
                         }
                     }
                 }
                 // Handle backend commands
                 cmd = backend_cmd_rx.recv() => {
-                    match cmd {
-                        Some(BackendCommand::ChangeRoom(room)) => {
-                            info!("Received room change command to {}", room.real_id());
-                            new_room = Some(room);
-                            break;
-                        }
-                        Some(BackendCommand::Stop) => {
-                            info!("Received stop command");
-                            ws_handle.abort();
-                            return Ok(());
-                        }
-                        None => {
-                            // Command channel closed, stop
-                            ws_handle.abort();
-                            return Ok(());
-                        }
-                    }
+                    break Some(cmd.unwrap_or(BackendCommand::Stop));
                 }
             }
-        }
+        };
 
-        // Abort the WebSocket task
+        // A room change stops consuming the old room's events, including Disconnected.
         ws_handle.abort();
+        let _ = ws_handle.await;
+        let _ = event_tx.send(Event::ConnectionStatus { connected: false });
 
-        // Update current room if changed
-        if let Some(room) = new_room {
-            current_room = room;
-            reconnect_delay = INITIAL_RECONNECT_DELAY;
-        } else if should_reconnect {
-            wait_before_reconnect(&mut reconnect_delay).await;
+        match command {
+            Some(BackendCommand::ChangeRoom(room)) => {
+                info!("Changing WebSocket room to {}", room.real_id());
+                current_room = room;
+                reconnect_delay = INITIAL_RECONNECT_DELAY;
+            }
+            Some(BackendCommand::Stop) => return Ok(()),
+            None => wait_before_reconnect(&mut reconnect_delay).await,
         }
     }
 }
