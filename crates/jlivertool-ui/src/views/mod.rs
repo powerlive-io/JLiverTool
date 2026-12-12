@@ -24,3 +24,18 @@ pub use statistics_view::StatisticsView;
 pub use superchat_view::SuperChatView;
 pub use window_wrapper::WindowBoundsTracker;
 pub(crate) use window_wrapper::WindowFrame;
+
+fn history_error_banner(action: &'static str) -> impl gpui::IntoElement {
+    use crate::theme::Colors;
+    use gpui::*;
+
+    div()
+        .debug_selector(|| "history-error".into())
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .bg(Colors::error().opacity(0.1))
+        .text_size(px(12.0))
+        .text_color(Colors::error())
+        .child(format!("{action}失败：无法更新本地记录，请重试。"))
+}

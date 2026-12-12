@@ -92,6 +92,7 @@ pub struct GiftView {
     opacity: f32,
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
+    failed_action: Option<&'static str>,
     filtered_cache: Option<GiftRows>,
 }
 
@@ -113,6 +114,7 @@ impl GiftView {
             opacity: 1.0,
             database: None,
             room_id: None,
+            failed_action: None,
             filtered_cache: None,
         }
     }
@@ -310,6 +312,8 @@ impl GiftView {
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
             if let Err(error) = db.clear_room_gifts(room_id) {
                 tracing::warn!("Failed to clear gift history: {error}");
+                self.failed_action = Some("清空");
+                cx.notify();
                 return;
             }
         }
@@ -317,6 +321,7 @@ impl GiftView {
     }
 
     pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        self.failed_action = None;
         self.gift_list.clear();
         self.invalidate_cache();
         cx.notify();
@@ -326,6 +331,7 @@ impl GiftView {
     pub fn load_from_database(&mut self, db: &Arc<Database>, room_id: u64, cx: &mut Context<Self>) {
         self.database = Some(db.clone());
         self.room_id = Some(room_id);
+        self.failed_action = None;
         self.gift_list.clear();
 
         // Load recent gifts
@@ -378,26 +384,24 @@ impl GiftView {
 
     /// Toggle archived status for an entry by ID
     pub fn toggle_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        // Find the entry and toggle its archived status
-        for entry in self.gift_list.iter_mut() {
-            if entry.id() == id {
-                let new_archived = !entry.archived();
-                Rc::make_mut(entry).set_archived(new_archived);
-
-                // Update in database
-                if let Some(db) = &self.database {
-                    match entry.as_ref() {
-                        GiftEntry::Gift(_) => {
-                            let _ = db.set_gift_archived(id, new_archived);
-                        }
-                        GiftEntry::Guard(_) => {
-                            let _ = db.set_guard_archived(id, new_archived);
-                        }
-                    }
-                }
-                break;
+        let Some(entry) = self.gift_list.iter_mut().find(|entry| entry.id() == id) else {
+            return;
+        };
+        let archived = !entry.archived();
+        if let Some(db) = &self.database {
+            let result = match entry.as_ref() {
+                GiftEntry::Gift(_) => db.set_gift_archived(id, archived),
+                GiftEntry::Guard(_) => db.set_guard_archived(id, archived),
+            };
+            if let Err(error) = result {
+                tracing::warn!("Failed to update gift archive state: {error}");
+                self.failed_action = Some(if archived { "归档" } else { "恢复" });
+                cx.notify();
+                return;
             }
         }
+        self.failed_action = None;
+        Rc::make_mut(entry).set_archived(archived);
 
         // Re-sort the list (archived items at front)
         let mut sorted: Vec<_> = self.gift_list.drain(..).collect();
@@ -414,33 +418,23 @@ impl GiftView {
 
     /// Delete an entry by ID
     pub fn delete_entry(&mut self, id: &str, cx: &mut Context<Self>) {
-        // Find and remove the entry
-        let mut entry_type = None;
-        self.gift_list.retain(|entry| {
-            if entry.id() == id {
-                entry_type = Some(match entry.as_ref() {
-                    GiftEntry::Gift(_) => "gift",
-                    GiftEntry::Guard(_) => "guard",
-                });
-                false
-            } else {
-                true
-            }
-        });
-
-        // Delete from database
-        if let (Some(db), Some(etype)) = (&self.database, entry_type) {
-            match etype {
-                "gift" => {
-                    let _ = db.delete_gift(id);
-                }
-                "guard" => {
-                    let _ = db.delete_guard(id);
-                }
-                _ => {}
+        let Some(index) = self.gift_list.iter().position(|entry| entry.id() == id) else {
+            return;
+        };
+        if let Some(db) = &self.database {
+            let result = match self.gift_list[index].as_ref() {
+                GiftEntry::Gift(_) => db.delete_gift(id),
+                GiftEntry::Guard(_) => db.delete_guard(id),
+            };
+            if let Err(error) = result {
+                tracing::warn!("Failed to delete gift record: {error}");
+                self.failed_action = Some("删除");
+                cx.notify();
+                return;
             }
         }
-
+        self.failed_action = None;
+        self.gift_list.remove(index);
         self.invalidate_cache();
         cx.notify();
     }

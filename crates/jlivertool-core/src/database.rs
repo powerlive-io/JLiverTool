@@ -589,55 +589,51 @@ impl Database {
         Ok(())
     }
 
+    // A single-record action must match its primary key. Unlike a panel clear,
+    // a successful statement affecting no rows means the view is out of sync.
+    fn change_record(&self, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+        let changed = self.conn.lock().execute(sql, params)?;
+        anyhow::ensure!(changed == 1, "History record not found");
+        Ok(())
+    }
+
     /// Update archived status for a gift
     pub fn set_gift_archived(&self, id: &str, archived: bool) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        self.change_record(
             "UPDATE gifts SET archived = ?1 WHERE id = ?2",
             params![archived as i64, id],
-        )?;
-        Ok(())
+        )
     }
 
     /// Update archived status for a guard
     pub fn set_guard_archived(&self, id: &str, archived: bool) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        self.change_record(
             "UPDATE guards SET archived = ?1 WHERE id = ?2",
             params![archived as i64, id],
-        )?;
-        Ok(())
+        )
     }
 
     /// Update archived status for a superchat
     pub fn set_superchat_archived(&self, id: &str, archived: bool) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        self.change_record(
             "UPDATE superchats SET archived = ?1 WHERE id = ?2",
             params![archived as i64, id],
-        )?;
-        Ok(())
+        )
     }
 
     /// Delete a gift by ID
     pub fn delete_gift(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM gifts WHERE id = ?1", params![id])?;
-        Ok(())
+        self.change_record("DELETE FROM gifts WHERE id = ?1", params![id])
     }
 
     /// Delete a guard by ID
     pub fn delete_guard(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM guards WHERE id = ?1", params![id])?;
-        Ok(())
+        self.change_record("DELETE FROM guards WHERE id = ?1", params![id])
     }
 
     /// Delete a superchat by ID
     pub fn delete_superchat(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM superchats WHERE id = ?1", params![id])?;
-        Ok(())
+        self.change_record("DELETE FROM superchats WHERE id = ?1", params![id])
     }
 
     /// The gift panel only clears the current room's gifts and guards.
@@ -907,6 +903,18 @@ mod tests {
     }
 
     #[test]
+    fn individual_actions_require_a_matching_row() -> Result<()> {
+        let db = Database::in_memory()?;
+        assert!(db.set_gift_archived("missing", true).is_err());
+        assert!(db.set_guard_archived("missing", true).is_err());
+        assert!(db.set_superchat_archived("missing", false).is_err());
+        assert!(db.delete_gift("missing").is_err());
+        assert!(db.delete_guard("missing").is_err());
+        assert!(db.delete_superchat("missing").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn superchat_replay_preserves_original_and_local_archive() -> Result<()> {
         let db = Database::in_memory()?;
         let mut sc = SuperChatMessage::from_raw(
@@ -960,7 +968,15 @@ mod tests {
         assert!(db.clear_all_history().is_err());
         assert_eq!(counts(1)?, [1; 4]);
         assert_eq!(counts(2)?, [1; 4]);
-        db.conn.lock().execute_batch("DROP TRIGGER fail_clear")?;
+        assert!(db.clear_superchats(1).is_err());
+        db.conn.lock().execute_batch(
+            "DROP TRIGGER fail_clear;
+             CREATE TRIGGER fail_guard_clear BEFORE DELETE ON guards
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )?;
+        assert!(db.clear_room_gifts(1).is_err());
+        assert_eq!(counts(1)?, [1; 4], "gift deletion must roll back too");
+        db.conn.lock().execute_batch("DROP TRIGGER fail_guard_clear")?;
         db.clear_room_gifts(1)?;
         assert_eq!(counts(1)?, [1, 0, 0, 1]);
         db.clear_superchats(1)?;
