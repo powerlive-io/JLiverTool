@@ -20,6 +20,15 @@ const LIVE_API_BASE: &str = "https://api.live.bilibili.com";
 const WEB_API_BASE: &str = "https://api.bilibili.com";
 const QR_LOGIN_MAX_REDIRECTS: usize = 5;
 
+fn http_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        // Never replay a room write. QR login handles redirects explicitly.
+        .retry(reqwest::retry::never())
+        .redirect(redirect::Policy::none())
+}
+
 /// Common API response wrapper
 #[derive(Debug, Deserialize)]
 pub struct ApiResponse<T> {
@@ -353,7 +362,7 @@ impl BiliApi {
             header::HeaderValue::from_static("https://live.bilibili.com/"),
         );
 
-        let client = Client::builder()
+        let client = http_client_builder()
             .default_headers(headers)
             // Connection pool configuration for better performance
             .pool_max_idle_per_host(5)
@@ -648,8 +657,7 @@ impl BiliApi {
 
     /// Exchange the ticket URL returned by QR polling for account cookies.
     async fn resolve_qr_login(&self, login_url: &str) -> Result<Cookies> {
-        let client = Client::builder()
-            .redirect(redirect::Policy::none())
+        let client = http_client_builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .build()?;
         let mut current_url =
@@ -749,8 +757,42 @@ fn login_cookies_from_map(values: &HashMap<String, String>) -> Option<Cookies> {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_cookies_from_map, parse_set_cookie};
+    use super::{http_client_builder, login_cookies_from_map, parse_set_cookie, BiliApi};
     use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn logout_post_times_out_on_stalled_response_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/logout", listener.local_addr().unwrap());
+        let api = BiliApi {
+            client: http_client_builder().no_proxy().build().unwrap(),
+            cookies: None,
+            wbi_signer: Default::default(),
+        };
+        let request = tokio::spawn(async move {
+            api.post_form::<serde_json::Value>(&url, &HashMap::new())
+                .await
+        });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut method = [0; 4];
+        socket.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"POST");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            .await
+            .unwrap();
+
+        // Only fast-forward after the loopback connection is established.
+        tokio::time::pause();
+        let error = tokio::time::timeout(Duration::from_secs(20), request)
+            .await
+            .expect("the client must bound the entire response without retrying")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_timeout());
+    }
 
     #[tokio::test]
     async fn slash_input_is_rejected_before_login_or_network_access() {
