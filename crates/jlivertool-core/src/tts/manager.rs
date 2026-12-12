@@ -245,7 +245,7 @@ impl TtsManager {
                     }
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                tracing::info!("TTS (not implemented): {}", speech.text);
+                tracing::debug!("System TTS is unavailable on this platform");
                 Ok(())
             },
             || {

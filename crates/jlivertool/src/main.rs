@@ -9,6 +9,7 @@ mod qr_login;
 mod room_session;
 
 use anyhow::Result;
+use jlivertool_core::app_log;
 use jlivertool_core::bilibili::api::{BiliApi, NavData, UserInfoData};
 use jlivertool_core::config::ConfigStore;
 use jlivertool_core::database::Database;
@@ -24,7 +25,7 @@ use jlivertool_ui::{run_app_with_tray, PluginInfo, UiCommand};
 use notify_rust::Notification;
 use parking_lot::RwLock;
 use room_session::RoomSession;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -77,13 +78,11 @@ impl LogFilter {
 }
 
 /// Initialize logging with both console and file output
-fn init_logging(data_dir: &PathBuf) -> Result<(WorkerGuard, LogFilter)> {
-    // Create logs directory
-    let logs_dir = data_dir.join("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+fn init_logging(logs_dir: &Path) -> Result<(WorkerGuard, LogFilter)> {
+    std::fs::create_dir_all(logs_dir)?;
 
-    // Create a rolling file appender (daily rotation, keep 7 days)
-    let file_appender = tracing_appender::rolling::daily(&logs_dir, "jlivertool.log");
+    // Retention runs separately: prefix-based file limits can delete backups.
+    let file_appender = tracing_appender::rolling::daily(logs_dir, app_log::LOG_FILENAME);
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     // Set up the subscriber with both console and file output
@@ -287,7 +286,8 @@ fn main() -> Result<()> {
 
     // Initialize logging with file output
     // Keep the guard alive for the duration of the program
-    let (_log_guard, log_filter) = init_logging(&data_dir)?;
+    let logs_dir = data_dir.join("logs");
+    let (_log_guard, log_filter) = init_logging(&logs_dir)?;
     let config = ConfigStore::new().inspect_err(|e| {
         error!("Failed to load config: {e:#}");
         let _ = Notification::new()
@@ -515,6 +515,7 @@ fn main() -> Result<()> {
             .expect("Failed to create tokio runtime");
 
         runtime.block_on(async move {
+            tokio::spawn(app_log::maintain(logs_dir));
             handle_commands(
                 command_rx,
                 event_sender_clone,
@@ -970,14 +971,12 @@ async fn handle_commands(
                 }
             }
             UiCommand::FetchUserInfo { uid } => {
-                info!("Fetching user info for UID {}", uid);
                 let api_read = login.borrow().api.clone();
                 let event_tx = event_tx.clone();
 
                 tokio::spawn(async move {
                     match api_read.get_user_info(uid).await {
                         Ok(user_info) => {
-                            info!("User info fetched for {}: {}", uid, user_info.name);
                             let _ = event_tx.send(Event::UserInfoFetched { uid, user_info });
                         }
                         Err(e) => {
@@ -1351,25 +1350,17 @@ fn handle_message(
         "SEND_GIFT" => {
             if let Some(gift) = GiftMessage::from_raw(body, room_id) {
                 emit_gift(gift, session, database, tts_manager);
-            } else {
-                warn!("Failed to parse SEND_GIFT into GiftMessage, body={}", body);
             }
         }
         "SEND_GIFT_V2" => {
-            let gifts = GiftMessage::from_raw_v2(body, room_id);
-            if gifts.is_empty() {
-                warn!("Failed to parse SEND_GIFT_V2 into GiftMessage, body={}", body);
-            } else {
-                for gift in gifts {
-                    emit_gift(gift, session, database, tts_manager);
-                }
+            for gift in GiftMessage::from_raw_v2(body, room_id) {
+                emit_gift(gift, session, database, tts_manager);
             }
         }
         "USER_TOAST_MSG" => {
             if let Some(guard) = GuardMessage::from_raw(body, room_id) {
                 info!(
-                    "New guard: {} bought {} x{} (¥{:.2})",
-                    guard.sender.uname,
+                    "New guard: {} x{} (¥{:.2})",
                     jlivertool_core::types::guard_level_name(guard.guard_level),
                     guard.num,
                     guard.price as f64 / 1000.0
@@ -1388,10 +1379,7 @@ fn handle_message(
                     Ok(true) => {}
                     Err(e) => warn!("Failed to store superchat: {}", e),
                 }
-                info!(
-                    "New superchat: {} sent ¥{} - {}",
-                    sc.sender.uname, sc.price, sc.message
-                );
+                info!("New superchat: ¥{}", sc.price);
                 // TTS for superchat
                 tts_manager.speak(TtsMessage::superchat(
                     &sc.sender.uname,
@@ -1461,11 +1449,11 @@ fn handle_message(
         }
         // Gift-related cmds we currently ignore — log to detect protocol shifts.
         "COMBO_SEND" | "POPULARITY_RED_POCKET_NEW" | "POPULARITY_RED_POCKET_WINNER_LIST" => {
-            info!("Unhandled gift-related WS cmd={}: {}", cmd, body);
+            tracing::debug!("Unhandled gift-related WS cmd={base_cmd}");
         }
         _ => {
             if base_cmd.contains("GIFT") || base_cmd.contains("COMBO") {
-                info!("Unhandled gift-like WS cmd={}: {}", cmd, body);
+                tracing::debug!("Unhandled gift-like WS cmd={base_cmd}");
             }
         }
     }
@@ -1478,13 +1466,8 @@ fn emit_gift(
     tts_manager: &Arc<TtsManager>,
 ) {
     info!(
-        "New gift: {} {} {} x{} ({}, price={})",
-        gift.sender.uname,
-        gift.action,
-        gift.gift_info.name,
-        gift.num,
-        gift.gift_info.coin_type,
-        gift.gift_info.price
+        "New gift: id={} x{} ({}, price={})",
+        gift.gift_info.id, gift.num, gift.gift_info.coin_type, gift.gift_info.price
     );
     if let Err(e) = database.insert_gift(&gift) {
         warn!("Failed to store gift: {}", e);
@@ -1522,6 +1505,22 @@ mod logging_tests {
         warn!(target: "jlivertool_plugin", "plugin");
         error!("app");
         warn!(target: "dependency", "external");
+    }
+
+    #[test]
+    fn gift_parse_log_keeps_field_diagnostics_without_payloads() {
+        let body = serde_json::json!({"data": {
+            "uid": 42, "uname": "private-account", "giftId": "private-payload"
+        }});
+        let output = capture(None, |filter| {
+            filter.apply("info");
+            assert!(GiftMessage::from_raw(&body, 1).is_none());
+            assert!(GiftMessage::from_raw_v2(&body, 1).is_empty());
+        });
+        assert!(output.contains("giftId"));
+        assert!(output.contains("SEND_GIFT_V2"));
+        assert!(output.contains("pb"));
+        assert!(!output.contains("private-"));
     }
 
     #[test]

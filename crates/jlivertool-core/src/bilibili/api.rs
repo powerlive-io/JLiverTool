@@ -400,16 +400,14 @@ impl BiliApi {
     }
 
     /// Make a GET request
-    async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<ApiResponse<T>> {
+    async fn get<T: DeserializeOwned>(&self, url: &str) -> reqwest::Result<ApiResponse<T>> {
         let mut req = self.client.get(url);
 
         if let Some(ref cookies) = self.cookies {
             req = req.header(header::COOKIE, cookies.to_cookie_string());
         }
 
-        let resp = req.send().await?;
-        let body = resp.json::<ApiResponse<T>>().await?;
-        Ok(body)
+        req.send().await?.json().await
     }
 
     /// Make a POST request with form data
@@ -631,7 +629,10 @@ impl BiliApi {
     /// Generate QR code for login
     pub async fn qr_generate(&self) -> Result<QrCodeData> {
         let url = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate";
-        self.get::<QrCodeData>(url).await?.into_result()
+        self.get::<QrCodeData>(url)
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .into_result()
     }
 
     /// Poll QR code login status
@@ -640,7 +641,9 @@ impl BiliApi {
             "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}",
             qrcode_key
         );
-        let resp: ApiResponse<QrCodePollData> = self.get(&url).await?;
+        // Preserve request diagnostics without exposing the QR key or ticket URL.
+        let resp: ApiResponse<QrCodePollData> =
+            self.get(&url).await.map_err(reqwest::Error::without_url)?;
 
         if let Some(data) = resp.data {
             match data.code {
@@ -687,7 +690,7 @@ impl BiliApi {
                 request = request.header(header::COOKIE, cookie_header);
             }
 
-            let response = request.send().await?;
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
             for set_cookie in response.headers().get_all(header::SET_COOKIE) {
                 let set_cookie = set_cookie
                     .to_str()

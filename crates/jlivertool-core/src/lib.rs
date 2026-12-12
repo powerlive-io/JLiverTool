@@ -10,6 +10,8 @@
 //! - TTS (Text-to-Speech) support
 
 #[cfg(not(target_family = "wasm"))]
+pub mod app_log;
+#[cfg(not(target_family = "wasm"))]
 pub mod bilibili;
 #[cfg(not(target_family = "wasm"))]
 pub mod config;
