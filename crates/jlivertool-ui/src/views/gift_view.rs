@@ -334,36 +334,30 @@ impl GiftView {
         self.failed_action = None;
         self.gift_list.clear();
 
-        // Load recent gifts
-        if let Ok(gifts) = db.get_recent_gifts(room_id, MAX_GIFT_COUNT / 2) {
+        // Either table can supply the entire history window.
+        if let Ok(gifts) = db.get_recent_gifts(room_id, MAX_GIFT_COUNT) {
             for gift in gifts {
                 self.gift_list.push_back(Rc::new(GiftEntry::Gift(gift)));
             }
         }
 
-        // Load recent guards
-        if let Ok(guards) = db.get_recent_guards(room_id, MAX_GIFT_COUNT / 2) {
+        if let Ok(guards) = db.get_recent_guards(room_id, MAX_GIFT_COUNT) {
             for guard in guards {
                 self.gift_list.push_back(Rc::new(GiftEntry::Guard(guard)));
             }
         }
 
-        // Sort by archived status first (archived at front), then by timestamp
-        let mut sorted: Vec<_> = self.gift_list.drain(..).collect();
-        sorted.sort_by(|a, b| {
-            // Archived items come first (at the top/front of the list)
-            match (a.archived(), b.archived()) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.timestamp().cmp(&b.timestamp()),
-            }
-        });
-        self.gift_list = sorted.into_iter().collect();
+        // Match the queries' tie-breaker. Stable sorting keeps gifts first on exact ties.
+        self.gift_list
+            .make_contiguous()
+            .sort_by(|a, b| (a.timestamp(), a.id()).cmp(&(b.timestamp(), b.id())));
+        let excess = self.gift_list.len().saturating_sub(MAX_GIFT_COUNT);
+        self.gift_list.drain(..excess);
 
-        // Trim to max count
-        while self.gift_list.len() > MAX_GIFT_COUNT {
-            self.gift_list.pop_front();
-        }
+        // Archive state affects display order, not which records are restored.
+        self.gift_list
+            .make_contiguous()
+            .sort_by_key(|entry| !entry.archived());
 
         self.invalidate_cache();
 
