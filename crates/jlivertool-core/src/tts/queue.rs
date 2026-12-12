@@ -72,6 +72,10 @@ impl TtsQueue {
         self.queue.clear();
     }
 
+    pub(super) fn retain(&mut self, keep: impl Fn(&TtsMessageType) -> bool) {
+        self.queue.retain(|message| keep(&message.message_type));
+    }
+
     /// Find the index of the lowest priority message
     fn find_lowest_priority_index(&self) -> Option<usize> {
         self.queue

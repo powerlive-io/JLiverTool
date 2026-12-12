@@ -111,6 +111,9 @@ impl RoomSession {
             )
             .await;
             let Some((room, snapshot)) = next else { return };
+            if room.real_id() != self.room.real_id() {
+                self.tts.room_changed();
+            }
             self.id += 1;
             self.room = room;
             if let Err(e) = self.config.write().set_room(self.room.clone()) {

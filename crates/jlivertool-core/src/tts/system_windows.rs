@@ -1,9 +1,8 @@
 //! Windows native TTS using SAPI (Speech API)
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tracing::{debug, error, warn};
-use windows::core::BSTR;
+use windows::core::{Interface, BSTR};
+use windows::Win32::Foundation::S_FALSE;
 use windows::Win32::Media::Speech::{ISpVoice, SpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -12,13 +11,8 @@ use windows::Win32::System::Com::{
 /// Windows system TTS using SAPI
 pub struct SystemTts {
     voice: ISpVoice,
-    is_speaking: Arc<AtomicBool>,
     com_initialized: bool,
 }
-
-// Safety: ISpVoice is thread-safe when COM is properly initialized per-thread
-unsafe impl Send for SystemTts {}
-unsafe impl Sync for SystemTts {}
 
 impl SystemTts {
     /// Create a new SystemTts instance
@@ -49,13 +43,12 @@ impl SystemTts {
 
             Some(Self {
                 voice,
-                is_speaking: Arc::new(AtomicBool::new(false)),
                 com_initialized,
             })
         }
     }
 
-    /// Speak the given text with the specified volume
+    /// Start speaking without blocking the worker.
     pub fn speak(&self, text: &str, volume: f32) {
         unsafe {
             // Set volume (SAPI uses 0-100 scale)
@@ -67,21 +60,9 @@ impl SystemTts {
             // Convert text to BSTR
             let bstr = BSTR::from(text);
 
-            self.is_speaking.store(true, Ordering::SeqCst);
-
-            // Speak the text asynchronously, then wait for completion
             if let Err(e) = self.voice.Speak(&bstr, SPF_ASYNC.0 as u32, None) {
                 error!("Failed to speak: {:?}", e);
-                self.is_speaking.store(false, Ordering::SeqCst);
-                return;
             }
-
-            // Wait for speech to complete (INFINITE timeout)
-            if let Err(e) = self.voice.WaitUntilDone(u32::MAX) {
-                warn!("WaitUntilDone failed: {:?}", e);
-            }
-
-            self.is_speaking.store(false, Ordering::SeqCst);
         }
     }
 
@@ -94,13 +75,18 @@ impl SystemTts {
                 .voice
                 .Speak(&empty, (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32, None);
         }
-        self.is_speaking.store(false, Ordering::SeqCst);
     }
 
     /// Check if currently speaking
-    #[allow(dead_code)]
     pub fn is_speaking(&self) -> bool {
-        self.is_speaking.load(Ordering::SeqCst)
+        // The projected WaitUntilDone maps both S_OK and S_FALSE to Ok(()).
+        // Keep the raw HRESULT: S_FALSE means the zero-timeout poll timed out.
+        let status = unsafe { (self.voice.vtable().WaitUntilDone)(self.voice.as_raw(), 0) };
+        if status.is_err() {
+            warn!("WaitUntilDone failed: {:?}", status);
+            self.stop();
+        }
+        status == S_FALSE
     }
 }
 

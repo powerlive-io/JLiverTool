@@ -3,19 +3,12 @@
 use objc::runtime::{Class, Object, BOOL, YES};
 use objc::{msg_send, sel, sel_impl};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tracing::{debug, error};
 
 /// macOS system TTS using AVSpeechSynthesizer
 pub struct SystemTts {
     synthesizer: *mut Object,
-    is_speaking: Arc<AtomicBool>,
 }
-
-// Safety: AVSpeechSynthesizer is thread-safe for our usage pattern
-unsafe impl Send for SystemTts {}
-unsafe impl Sync for SystemTts {}
 
 impl SystemTts {
     /// Create a new SystemTts instance
@@ -32,14 +25,11 @@ impl SystemTts {
 
             debug!("AVSpeechSynthesizer created successfully");
 
-            Some(Self {
-                synthesizer,
-                is_speaking: Arc::new(AtomicBool::new(false)),
-            })
+            Some(Self { synthesizer })
         }
     }
 
-    /// Speak the given text with the specified volume
+    /// Start speaking without blocking the worker.
     pub fn speak(&self, text: &str, volume: f32) {
         unsafe {
             // Create NSString from text
@@ -74,7 +64,8 @@ impl SystemTts {
                 }
             };
 
-            let utterance: *mut Object = msg_send![utterance_cls, speechUtteranceWithString: ns_string];
+            let utterance: *mut Object =
+                msg_send![utterance_cls, speechUtteranceWithString: ns_string];
 
             if utterance.is_null() {
                 let _: () = msg_send![ns_string, release];
@@ -90,29 +81,15 @@ impl SystemTts {
 
             // Set voice to Chinese (zh-CN)
             if let Some(voice_cls) = Class::get("AVSpeechSynthesisVoice") {
-                let lang_str: *mut Object = msg_send![ns_string_cls, stringWithUTF8String: b"zh-CN\0".as_ptr()];
+                let lang_str: *mut Object =
+                    msg_send![ns_string_cls, stringWithUTF8String: b"zh-CN\0".as_ptr()];
                 let voice: *mut Object = msg_send![voice_cls, voiceWithLanguage: lang_str];
                 if !voice.is_null() {
                     let _: () = msg_send![utterance, setVoice: voice];
                 }
             }
 
-            // Speak
-            self.is_speaking.store(true, Ordering::SeqCst);
             let _: () = msg_send![self.synthesizer, speakUtterance: utterance];
-
-            // Wait for speech to complete
-            loop {
-                let speaking: BOOL = msg_send![self.synthesizer, isSpeaking];
-                if speaking != YES {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-
-            self.is_speaking.store(false, Ordering::SeqCst);
-
-            // Release NSString
             let _: () = msg_send![ns_string, release];
         }
     }
@@ -123,12 +100,12 @@ impl SystemTts {
             // AVSpeechBoundaryImmediate = 0
             let _: BOOL = msg_send![self.synthesizer, stopSpeakingAtBoundary: 0u64];
         }
-        self.is_speaking.store(false, Ordering::SeqCst);
     }
 
     /// Check if currently speaking
     pub fn is_speaking(&self) -> bool {
-        self.is_speaking.load(Ordering::SeqCst)
+        let speaking: BOOL = unsafe { msg_send![self.synthesizer, isSpeaking] };
+        speaking == YES
     }
 }
 
