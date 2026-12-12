@@ -163,10 +163,34 @@ impl FeedbackError {
     }
 }
 
+/// The entire allowlist for automatic diagnostics. Never add log-derived strings,
+/// including timestamps, targets, filenames or error messages.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedbackDiagnostics {
+    pub app: DiagnosticCounts,
+    pub connection: DiagnosticCounts,
+    pub core: DiagnosticCounts,
+    pub ui: DiagnosticCounts,
+    pub plugin: DiagnosticCounts,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticCounts {
+    pub warnings: u32,
+    pub errors: u32,
+}
+
+const DIAGNOSTICS_FILENAME: &str = "diagnostics-v1.txt";
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum AttachmentKind {
     Screenshot,
-    Log,
+    Diagnostics,
+    // Recognize the old on-disk format only to discard it, never to retry it.
+    #[serde(rename = "Log")]
+    LegacyLog,
 }
 
 /// Owns final attachment bytes rather than a mutable filesystem path. Its Debug
@@ -180,23 +204,23 @@ pub struct FeedbackAttachment {
 
 impl FeedbackAttachment {
     pub fn screenshot(filename: impl Into<String>, bytes: Vec<u8>) -> Result<Self, FeedbackError> {
-        Self::new(filename.into(), bytes, AttachmentKind::Screenshot)
-    }
-
-    pub fn log(filename: impl Into<String>, bytes: Vec<u8>) -> Result<Self, FeedbackError> {
-        Self::new(filename.into(), bytes, AttachmentKind::Log)
-    }
-
-    fn new(filename: String, bytes: Vec<u8>, kind: AttachmentKind) -> Result<Self, FeedbackError> {
         // Never send a local directory, even if a caller passes a complete path.
-        let filename = filename.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+        let filename = filename.into();
         let attachment = Self {
-            filename,
+            filename: filename.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
             bytes,
-            kind,
+            kind: AttachmentKind::Screenshot,
         };
         attachment.validate()?;
         Ok(attachment)
+    }
+
+    pub fn diagnostics(summary: &FeedbackDiagnostics) -> Self {
+        Self {
+            filename: DIAGNOSTICS_FILENAME.into(),
+            bytes: serde_json::to_vec(summary).expect("diagnostics contain only integer counts"),
+            kind: AttachmentKind::Diagnostics,
+        }
     }
 
     pub fn filename(&self) -> &str {
@@ -214,7 +238,7 @@ impl FeedbackAttachment {
             return Err(FeedbackError::validation("附件不能为空文件"));
         }
         if self.size() > MAX_FEEDBACK_FILE_BYTES {
-            return Err(FeedbackError::validation("截图和日志各自最大为 5 MiB"));
+            return Err(FeedbackError::validation("每个附件最大为 5 MiB"));
         }
         if self.filename.is_empty()
             || self.filename.len() > 255
@@ -229,14 +253,16 @@ impl FeedbackAttachment {
             .unwrap_or("")
             .to_ascii_lowercase();
         match self.kind {
-            AttachmentKind::Log => {
-                let text = std::str::from_utf8(&self.bytes).map_err(|_| {
-                    FeedbackError::validation("日志必须为 UTF-8 纯文本 .txt 或 .log 文件")
-                })?;
-                if !matches!(ext.as_str(), "txt" | "log") || !valid_text(text) {
-                    return Err(FeedbackError::validation(
-                        "日志必须为 UTF-8 纯文本 .txt 或 .log 文件，不能包含控制字符",
-                    ));
+            AttachmentKind::LegacyLog => {
+                return Err(FeedbackError::validation("旧版应用日志不能随反馈发送"));
+            }
+            AttachmentKind::Diagnostics => {
+                // A saved kind or filename is not proof that the bytes are safe.
+                // Require the exact canonical payload, even on a restored retry.
+                let summary = serde_json::from_slice::<FeedbackDiagnostics>(&self.bytes)
+                    .map_err(|_| FeedbackError::validation("诊断统计无效"))?;
+                if *self != Self::diagnostics(&summary) {
+                    return Err(FeedbackError::validation("诊断统计无效"));
                 }
             }
             AttachmentKind::Screenshot => {
@@ -273,7 +299,7 @@ impl FeedbackAttachment {
 
     fn mime_type(&self) -> &'static str {
         match self.kind {
-            AttachmentKind::Log => "text/plain; charset=utf-8",
+            AttachmentKind::Diagnostics | AttachmentKind::LegacyLog => "text/plain; charset=utf-8",
             AttachmentKind::Screenshot if self.bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
                 "image/png"
             }
@@ -296,6 +322,10 @@ pub struct FeedbackDraft {
 }
 
 impl FeedbackDraft {
+    pub fn current_os() -> String {
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+
     /// Validate form fields without decoding attachments or allocating a draft ID.
     pub fn validate_input(message: &str, email: &str) -> Result<(), FeedbackError> {
         let trimmed = message.trim();
@@ -358,6 +388,21 @@ impl FeedbackDraft {
         self.log.as_ref()
     }
 
+    /// A changed payload cannot be retried under the previous submission ID.
+    /// The store must persist this replacement before offering it to the user.
+    pub fn discard_legacy_log(&mut self) -> bool {
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.kind == AttachmentKind::LegacyLog)
+        {
+            self.log = None;
+            self.submission_id = Uuid::new_v4().to_string();
+            return true;
+        }
+        false
+    }
+
     /// Also check drafts loaded from disk instead of trusting deserialized input.
     pub fn validate(&self) -> Result<(), FeedbackError> {
         if !valid_uuid(&self.submission_id) {
@@ -369,18 +414,19 @@ impl FeedbackDraft {
                 "请输入有效邮箱地址，例如 user@example.com",
             ));
         }
+        // Retain previous release versions across upgrades, but don't accept
+        // arbitrary text in automatic metadata restored from disk.
         if self.app_version.len() > 100
-            || self.os.len() > 200
-            || !valid_text(&self.app_version)
-            || !valid_text(&self.os)
+            || self.os != Self::current_os()
+            || (self.app_version != env!("CARGO_PKG_VERSION")
+                && !semver::Version::parse(&self.app_version)
+                    .is_ok_and(|version| version.pre.is_empty() && version.build.is_empty()))
         {
-            return Err(FeedbackError::validation(
-                "软件版本或系统信息过长或包含无效字符",
-            ));
+            return Err(FeedbackError::validation("软件版本或系统信息无效"));
         }
         for (attachment, kind) in [
             (&self.screenshot, AttachmentKind::Screenshot),
-            (&self.log, AttachmentKind::Log),
+            (&self.log, AttachmentKind::Diagnostics),
         ] {
             if let Some(attachment) = attachment {
                 if attachment.kind != kind {
@@ -710,7 +756,7 @@ mod tests {
             "  无法播放 @a;\n请协助排查。  ",
             " user@example.com ",
             "3.2.0",
-            "macOS arm64",
+            FeedbackDraft::current_os(),
             screenshot,
             log,
         )
@@ -723,6 +769,12 @@ mod tests {
             .write_to(&mut buffer, ImageFormat::Png)
             .unwrap();
         buffer.into_inner()
+    }
+
+    fn diagnostics() -> FeedbackAttachment {
+        let mut summary = FeedbackDiagnostics::default();
+        summary.connection.errors = 2;
+        FeedbackAttachment::diagnostics(&summary)
     }
 
     fn prepared(max_file_bytes: u64, max_request_bytes: u64) -> String {
@@ -805,7 +857,14 @@ mod tests {
     #[test]
     fn validates_unicode_text_metadata_and_addresses() {
         let make = |message: &str, email: &str| {
-            FeedbackDraft::new(message, email, "3.2.0", "macOS", None, None)
+            FeedbackDraft::new(
+                message,
+                email,
+                "3.2.0",
+                FeedbackDraft::current_os(),
+                None,
+                None,
+            )
         };
         assert!(make(&"😀".repeat(5000), "").is_ok());
         assert!(make(&"😀".repeat(5001), "").is_err());
@@ -828,7 +887,12 @@ mod tests {
             assert!(FeedbackDraft::validate_input("hello", email).is_err());
         }
         assert!(make("hello", " first.last+feedback@example.com ").is_ok());
-        assert!(FeedbackDraft::new("hello", "", "版".repeat(34), "macOS", None, None).is_err());
+        let mut tampered = make("hello", "").unwrap();
+        tampered.os = "/Users/private".into();
+        assert!(tampered.validate().is_err());
+        tampered.os = FeedbackDraft::current_os();
+        tampered.app_version = "3.2.0+private".into();
+        assert!(tampered.validate().is_err());
         let first = make("hello", "").unwrap();
         let second = make("hello", "").unwrap();
         assert_ne!(first.submission_id(), second.submission_id());
@@ -852,14 +916,50 @@ mod tests {
             FeedbackAttachment::screenshot("screen.png", b"\x89PNG\r\n\x1a\n".to_vec()).is_err()
         );
         assert!(FeedbackAttachment::screenshot("screen.png", png(16385, 1)).is_err());
-        assert!(FeedbackAttachment::log("app.log", "中文\r\n\t日志".as_bytes().to_vec()).is_ok());
-        assert!(FeedbackAttachment::log("app.txt", vec![0xff]).is_err());
-        assert!(FeedbackAttachment::log("app.log", vec![0]).is_err());
-        assert!(FeedbackAttachment::log("app.zip", b"hello".to_vec()).is_err());
-        assert!(FeedbackAttachment::log("app.log", Vec::new()).is_err());
-        assert!(
-            FeedbackAttachment::log("app.log", vec![b'a'; MAX_FEEDBACK_FILE_BYTES + 1]).is_err()
-        );
+    }
+
+    #[test]
+    fn only_canonical_diagnostics_can_be_retried() {
+        let mut log = diagnostics();
+        assert!(log.validate().is_ok());
+        log.filename = "private-name.txt".into();
+        assert!(log.validate().is_err());
+        let mut log = diagnostics();
+        log.bytes.push(b' ');
+        assert!(log.validate().is_err());
+        let mut summary: Value = serde_json::from_slice(diagnostics().bytes()).unwrap();
+        summary["connection"]["url"] = Value::String("https://private.invalid".into());
+        log.bytes = serde_json::to_vec(&summary).unwrap();
+        assert!(log.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_retry_is_blocked_before_prepare_and_upload() {
+        let screenshot = FeedbackAttachment::screenshot("screen.png", png(1, 1)).unwrap();
+        let mut saved = draft(Some(screenshot.clone()), Some(diagnostics()));
+        let (base, server) =
+            mock_server(vec![MockResponse::json(200, prepared(5242880, 11534336))]).await;
+        let client = FeedbackClient::with_base_url(&base).unwrap();
+        let PreparedFeedback::Upload(upload) = client.prepare(&saved).await.unwrap() else {
+            panic!("expected token");
+        };
+        assert_eq!(server.await.unwrap().len(), 1);
+
+        saved.log = Some(FeedbackAttachment {
+            filename: "jlivertool.log".into(),
+            kind: AttachmentKind::LegacyLog,
+            bytes: b"private message".to_vec(),
+        });
+        for error in [
+            client.prepare(&saved).await.err().unwrap(),
+            client.upload(&saved, &upload).await.unwrap_err(),
+        ] {
+            assert_eq!(error.code, FeedbackErrorCode::ValidationError);
+        }
+        assert!(saved.discard_legacy_log());
+        assert!(saved.validate().is_ok());
+        assert!(saved.screenshot() == Some(&screenshot));
+        assert_ne!(saved.submission_id(), upload.submission_id);
     }
 
     #[tokio::test]
@@ -867,9 +967,7 @@ mod tests {
         for attachment_bits in 0..4 {
             let screenshot = (attachment_bits & 1 != 0)
                 .then(|| FeedbackAttachment::screenshot("screen.png", png(1, 1)).unwrap());
-            let log = (attachment_bits & 2 != 0).then(|| {
-                FeedbackAttachment::log("app.log", "固定日志\n".as_bytes().to_vec()).unwrap()
-            });
+            let log = (attachment_bits & 2 != 0).then(diagnostics);
             let draft = draft(screenshot, log);
             let receipt =
                 serde_json::json!({"id": RECEIPT_ID, "message": "反馈已收到"}).to_string();
@@ -930,6 +1028,10 @@ mod tests {
                 body.matches("name=\"log\"").count(),
                 usize::from(draft.log().is_some())
             );
+            if let Some(log) = draft.log() {
+                assert!(body.contains("filename=\"diagnostics-v1.txt\""));
+                assert!(body.contains(std::str::from_utf8(log.bytes()).unwrap()));
+            }
             assert!(!body.contains("name=\"app_id\""));
             assert!(!body.contains("name=\"submission_id\""));
         }
@@ -1038,14 +1140,8 @@ mod tests {
 
     #[tokio::test]
     async fn honors_server_file_and_exact_multipart_request_limits() {
-        for (max_file, max_request, log) in [
-            (
-                1,
-                11534336,
-                Some(FeedbackAttachment::log("app.log", b"text".to_vec()).unwrap()),
-            ),
-            (5242880, 5, None),
-        ] {
+        for (max_file, max_request, log) in [(1, 11534336, Some(diagnostics())), (5242880, 5, None)]
+        {
             let (base, server) = mock_server(vec![MockResponse::json(
                 200,
                 prepared(max_file, max_request),

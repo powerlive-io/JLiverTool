@@ -4,19 +4,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jlivertool_core::feedback::{FeedbackAttachment, MAX_FEEDBACK_FILE_BYTES};
+use jlivertool_core::feedback::{FeedbackAttachment, FeedbackDiagnostics};
 
-/// Captures the latest app log as fixed attachment bytes for a new submission.
-pub(super) fn capture_app_log(directory: &Path) -> Result<Option<FeedbackAttachment>, String> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("无法读取应用日志目录：{error}")),
-    };
+const MAX_SAMPLE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Diagnostics are optional: a missing or unreadable log must not block feedback.
+pub(super) fn capture_diagnostics(directory: &Path) -> Option<FeedbackAttachment> {
+    let path = latest_app_log(directory)?;
+    let mut file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    summarize(&mut file, metadata.len()).ok()?
+}
+
+fn latest_app_log(directory: &Path) -> Option<PathBuf> {
     let mut latest: Option<(String, PathBuf)> = None;
     let mut legacy = None;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("无法读取应用日志目录：{error}"))?;
+    for entry in fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
         let filename = entry.file_name();
         let Some(filename) = filename.to_str() else {
             continue;
@@ -25,11 +32,7 @@ pub(super) fn capture_app_log(directory: &Path) -> Result<Option<FeedbackAttachm
         if date.is_none() && filename != "jlivertool.log" {
             continue;
         }
-        if !entry
-            .file_type()
-            .map_err(|error| format!("无法读取应用日志信息：{error}"))?
-            .is_file()
-        {
+        if !entry.file_type().ok()?.is_file() {
             continue;
         }
         if let Some(date) = date {
@@ -45,30 +48,7 @@ pub(super) fn capture_app_log(directory: &Path) -> Result<Option<FeedbackAttachm
             legacy = Some(entry.path());
         }
     }
-    let Some(path) = latest.map(|(_, path)| path).or(legacy) else {
-        return Ok(None);
-    };
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("无法读取应用日志：{error}")),
-    };
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("无法读取应用日志信息：{error}"))?;
-    if !metadata.is_file() {
-        return Err("应用日志不是普通文件".into());
-    }
-    // Freeze the length before reading so concurrent appends are left for the
-    // next submission, and retries retain exactly these attachment bytes.
-    let bytes = read_log_snapshot(&mut file, metadata.len())
-        .map_err(|error| format!("无法读取应用日志：{error}"))?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    FeedbackAttachment::log("jlivertool.log", bytes)
-        .map(Some)
-        .map_err(|error| format!("无法附加应用日志：{}", error.user_message()))
+    latest.map(|(_, path)| path).or(legacy)
 }
 
 fn app_log_date(filename: &str) -> Option<&str> {
@@ -90,42 +70,57 @@ fn app_log_date(filename: &str) -> Option<&str> {
     }
 }
 
-fn read_log_snapshot(file: &mut File, snapshot_len: u64) -> io::Result<Vec<u8>> {
-    let start = snapshot_len.saturating_sub(MAX_FEEDBACK_FILE_BYTES as u64);
-    // Read one preceding byte to retain a complete first line when the size
-    // boundary happens to fall directly after a newline.
-    let read_start = start.saturating_sub(1);
-    let read_len = snapshot_len - read_start;
-    file.seek(SeekFrom::Start(read_start))?;
-    let mut bytes = Vec::with_capacity(read_len as usize);
-    file.take(read_len).read_to_end(&mut bytes)?;
-    if start > 0 && !bytes.is_empty() {
-        let mut discard = 1;
-        if bytes[0] != b'\n' {
-            if let Some(newline) = bytes[1..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .filter(|newline| newline + 2 < bytes.len())
-            {
-                discard = newline + 2;
-            } else {
-                // A single very long line can exceed the limit. Keep its tail
-                // and remove only a code point split by the byte boundary.
-                while discard < bytes.len() && discard < 4 && bytes[discard] & 0xc0 == 0x80 {
-                    discard += 1;
-                }
-            }
+fn summarize(file: &mut File, snapshot_len: u64) -> io::Result<Option<FeedbackAttachment>> {
+    // Read one preceding byte so we can skip a partial first line without
+    // dropping a complete line that starts exactly at the sample boundary.
+    let start = snapshot_len.saturating_sub(MAX_SAMPLE_BYTES + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((snapshot_len - start) as usize);
+    file.take(snapshot_len - start).read_to_end(&mut bytes)?;
+    let mut summary = FeedbackDiagnostics::default();
+    let mut found = false;
+    for line in bytes
+        .split_inclusive(|&b| b == b'\n')
+        .skip(usize::from(snapshot_len > MAX_SAMPLE_BYTES))
+    {
+        if !line.ends_with(b"\n") {
+            continue;
         }
-        bytes.drain(..discard);
-    }
-    // A writer can be partway through a UTF-8 character at the frozen end.
-    // Interior encoding errors remain errors during attachment validation.
-    if let Err(error) = std::str::from_utf8(&bytes) {
-        if error.error_len().is_none() {
-            bytes.truncate(error.valid_up_to());
+        // tracing_subscriber's file formatter: RFC3339 LEVEL target: message.
+        // Nothing from the line, not even the target name, is copied to the draft.
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(time), Some(level), Some(target)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !matches!(level, "WARN" | "ERROR") || chrono::DateTime::parse_from_rfc3339(time).is_err()
+        {
+            continue;
         }
+        let Some(target) = target.strip_suffix(':') else {
+            continue;
+        };
+        let mut path = target.split("::");
+        let counts = match (path.next(), path.next()) {
+            (Some("jlivertool"), Some("room_session"))
+            | (Some("jlivertool_core"), Some("bilibili")) => &mut summary.connection,
+            (Some("jlivertool"), _) => &mut summary.app,
+            (Some("jlivertool_core"), _) => &mut summary.core,
+            (Some("jlivertool_ui"), _) => &mut summary.ui,
+            (Some("jlivertool_plugin"), _) => &mut summary.plugin,
+            _ => continue,
+        };
+        if level == "WARN" {
+            counts.warnings += 1;
+        } else {
+            counts.errors += 1;
+        }
+        found = true;
     }
-    Ok(bytes)
+    Ok(found.then(|| FeedbackAttachment::diagnostics(&summary)))
 }
 
 #[cfg(test)]
@@ -160,7 +155,7 @@ mod tests {
         }
 
         fn capture(&self) -> Option<FeedbackAttachment> {
-            capture_app_log(&self.0).unwrap()
+            capture_diagnostics(&self.0)
         }
     }
 
@@ -170,20 +165,29 @@ mod tests {
         }
     }
 
+    const WARNING: &[u8] = b"2026-10-23T10:11:12.123456Z  WARN jlivertool: private\n";
+    const ERROR: &[u8] =
+        b"2026-10-23T10:11:12.123456Z ERROR jlivertool_core::bilibili::ws: private\n";
+
+    fn counts(attachment: &FeedbackAttachment) -> serde_json::Value {
+        serde_json::from_slice(attachment.bytes()).unwrap()
+    }
+
     #[test]
     fn selects_latest_daily_app_log_and_ignores_other_files() {
         let directory = TestDirectory::new();
-        directory.write("jlivertool.log.2026-10-23", b"latest app log\n");
-        directory.write("jlivertool.log.2026-10-22", b"older app log\n");
-        directory.write("jlivertool.log", b"legacy log written later\n");
+        directory.write("jlivertool.log.2026-10-23", WARNING);
+        directory.write("jlivertool.log.2026-10-22", ERROR);
+        directory.write("jlivertool.log", ERROR);
         directory.write("other.log.2026-10-24", b"another application\n");
         directory.write("jlivertool.log.2026-99-99", b"invalid date\n");
         directory.write("jlivertool.log.2026-10-24.backup", b"backup\n");
         fs::create_dir(directory.0.join("jlivertool.log.2026-10-25")).unwrap();
 
         let attachment = directory.capture().unwrap();
-        assert_eq!(attachment.filename(), "jlivertool.log");
-        assert_eq!(attachment.bytes(), b"latest app log\n");
+        assert_eq!(attachment.filename(), "diagnostics-v1.txt");
+        assert_eq!(counts(&attachment)["app"]["warnings"], 1);
+        assert_eq!(counts(&attachment)["connection"]["errors"], 0);
     }
 
     #[test]
@@ -191,83 +195,83 @@ mod tests {
         let directory = TestDirectory::new();
         directory.write("unrelated.log", b"unrelated\n");
         assert!(directory.capture().is_none());
-        directory.write("jlivertool.log", b"legacy app log\n");
-        assert_eq!(directory.capture().unwrap().bytes(), b"legacy app log\n");
+        directory.write("jlivertool.log", ERROR);
+        assert_eq!(
+            counts(&directory.capture().unwrap())["connection"]["errors"],
+            1
+        );
     }
 
     #[test]
     fn absent_or_empty_app_logs_do_not_add_an_attachment() {
         let directory = TestDirectory::new();
-        assert!(
-            capture_app_log(&directory.0.join("missing"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(capture_diagnostics(&directory.0.join("missing")).is_none());
         assert!(directory.capture().is_none());
-        directory.write("jlivertool.log.2026-10-22", b"old content\n");
+        directory.write("jlivertool.log.2026-10-22", ERROR);
         directory.write("jlivertool.log.2026-10-23", b"");
         assert!(directory.capture().is_none());
+        directory.write("jlivertool.log.2026-10-23", b"private text\n\xff\n");
+        assert!(directory.capture().is_none());
     }
 
     #[test]
-    fn includes_recent_complete_lines_within_the_attachment_limit() {
+    fn only_fixed_component_and_severity_counts_leave_the_log() {
         let directory = TestDirectory::new();
-        let line = b"old line\n";
-        let mut contents = line.repeat(MAX_FEEDBACK_FILE_BYTES / line.len() + 100);
-        contents.extend_from_slice(b"latest line\n");
-        directory.write("jlivertool.log", &contents);
-
-        let attachment = directory.capture().unwrap();
-        assert!(attachment.size() <= MAX_FEEDBACK_FILE_BYTES);
-        assert!(attachment.size() > MAX_FEEDBACK_FILE_BYTES - line.len());
-        assert!(attachment.bytes().starts_with(line));
-        assert!(attachment.bytes().ends_with(b"latest line\n"));
-    }
-
-    #[test]
-    fn long_line_tail_starts_on_a_utf8_character_boundary() {
-        let directory = TestDirectory::new();
-        let contents = format!("{}\n", "中".repeat(MAX_FEEDBACK_FILE_BYTES / 3 + 100));
+        let contents = "\
+2026-10-23T10:11:12Z  WARN jlivertool: uid=123456 room=654321 username=测试\n\
+2026-10-23T10:11:12Z ERROR jlivertool::room_session: Cookie: SESSDATA=secret\n\
+2026-10-23T10:11:12Z ERROR jlivertool_core::bilibili::ws: https://private.invalid/?token=secret\n\
+2026-10-23T10:11:12Z  WARN jlivertool_core::messages: 弹幕私密内容\n\
+2026-10-23T10:11:12Z ERROR jlivertool_ui::views::private: /Users/private/app.db\n\
+2026-10-23T10:11:12Z  WARN jlivertool_plugin::ipc: C:\\Users\\private\\plugin\r\n\
+2026-10-23T10:11:12Z  INFO jlivertool: ERROR jlivertool: ignored\n\
+2026-10-23T10:11:12Z ERROR jlivertool_fake: ignored\n\
+continuation ERROR jlivertool: ignored\n";
         directory.write("jlivertool.log", contents.as_bytes());
-
-        let attachment = directory.capture().unwrap();
-        let text = std::str::from_utf8(attachment.bytes()).unwrap();
-        assert_eq!(attachment.size(), MAX_FEEDBACK_FILE_BYTES - 1);
-        assert!(text.ends_with('\n'));
-        assert!(
-            text.trim_end_matches('\n')
-                .chars()
-                .all(|character| character == '中')
+        assert_eq!(
+            counts(&directory.capture().unwrap()),
+            serde_json::json!({
+                "app": {"warnings": 1, "errors": 0},
+                "connection": {"warnings": 0, "errors": 2},
+                "core": {"warnings": 1, "errors": 0},
+                "ui": {"warnings": 0, "errors": 1},
+                "plugin": {"warnings": 1, "errors": 0},
+            })
         );
+    }
+
+    #[test]
+    fn counts_only_complete_lines_in_the_bounded_tail() {
+        let directory = TestDirectory::new();
+        let mut contents = ERROR.to_vec();
+        contents.extend(vec![b'x'; MAX_SAMPLE_BYTES as usize]);
+        contents.extend_from_slice(b"\n\xff\n");
+        contents.extend_from_slice(WARNING);
+        contents.extend_from_slice(ERROR.trim_ascii_end());
+        directory.write("jlivertool.log", &contents);
+        let summary = counts(&directory.capture().unwrap());
+        assert_eq!(summary["app"]["warnings"], 1);
+        assert_eq!(summary["connection"]["errors"], 0);
     }
 
     #[test]
     fn frozen_length_excludes_bytes_appended_before_the_read() {
         let directory = TestDirectory::new();
-        directory.write("jlivertool.log", b"original log\n");
+        directory.write("jlivertool.log", WARNING);
         let path = directory.0.join("jlivertool.log");
         let mut reader = File::open(&path).unwrap();
         let frozen_length = reader.metadata().unwrap().len();
         let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
-        writer.write_all(b"new log after snapshot\n").unwrap();
-
-        assert_eq!(
-            read_log_snapshot(&mut reader, frozen_length).unwrap(),
-            b"original log\n"
-        );
+        writer.write_all(ERROR).unwrap();
+        let attachment = summarize(&mut reader, frozen_length).unwrap().unwrap();
+        assert_eq!(counts(&attachment)["app"]["warnings"], 1);
+        assert_eq!(counts(&attachment)["connection"]["errors"], 0);
     }
 
     #[test]
-    fn incomplete_utf8_at_the_frozen_end_is_omitted() {
-        let directory = TestDirectory::new();
-        directory.write("jlivertool.log", b"complete line\n\xe4\xb8");
-        assert_eq!(directory.capture().unwrap().bytes(), b"complete line\n");
-    }
-
-    #[test]
-    fn invalid_log_directory_returns_an_error() {
+    fn invalid_log_directory_skips_optional_diagnostics() {
         let directory = TestDirectory::new();
         directory.write("ordinary-file", b"content");
-        assert!(capture_app_log(&directory.0.join("ordinary-file")).is_err());
+        assert!(capture_diagnostics(&directory.0.join("ordinary-file")).is_none());
     }
 }

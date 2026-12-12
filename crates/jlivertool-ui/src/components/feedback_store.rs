@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Serialize};
 
 const DRAFT_FILE: &str = "feedback-draft.json";
 const RECEIPT_FILE: &str = "feedback-receipt.json";
-// JSON byte arrays can occupy four times the size of the two 5 MiB attachments.
+// Also accommodate legacy drafts with two 5 MiB attachments during migration.
 const MAX_STORED_BYTES: u64 = 48 * 1024 * 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -29,11 +29,17 @@ impl FeedbackStore {
             return Ok(None);
         }
         self.ensure_private_directory()?;
-        let draft: Option<FeedbackDraft> = self.read_json(&self.directory.join(DRAFT_FILE))?;
-        if let Some(draft) = &draft {
+        let Some(mut draft) = self.read_json::<FeedbackDraft>(&self.directory.join(DRAFT_FILE))?
+        else {
+            return Ok(None);
+        };
+        if draft.discard_legacy_log() {
+            // Replace the unsafe on-disk snapshot before it can become a retry.
+            self.save_draft(&draft)?;
+        } else {
             draft.validate().map_err(|error| error.to_string())?;
         }
-        Ok(draft)
+        Ok(Some(draft))
     }
 
     pub fn save_draft(&self, draft: &FeedbackDraft) -> Result<(), String> {
@@ -172,7 +178,7 @@ impl FeedbackStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jlivertool_core::feedback::FeedbackAttachment;
+    use jlivertool_core::feedback::{FeedbackAttachment, FeedbackDiagnostics};
 
     struct TestDirectory(PathBuf);
 
@@ -205,9 +211,11 @@ mod tests {
             "测试反馈内容",
             "test@example.com",
             "1.0.0",
-            "test operating system",
+            FeedbackDraft::current_os(),
             None,
-            Some(FeedbackAttachment::log("test.log", b"frozen log snapshot\n".to_vec()).unwrap()),
+            Some(FeedbackAttachment::diagnostics(
+                &FeedbackDiagnostics::default(),
+            )),
         )
         .unwrap()
     }
@@ -229,10 +237,46 @@ mod tests {
         let restored = directory.store().load_draft().unwrap().unwrap();
         assert!(restored == original);
         assert_eq!(restored.submission_id(), original.submission_id());
-        assert_eq!(restored.log().unwrap().bytes(), b"frozen log snapshot\n");
+        assert_eq!(
+            restored.log().unwrap().bytes(),
+            original.log().unwrap().bytes()
+        );
 
         directory.store().save_draft(&restored).unwrap();
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn legacy_log_is_removed_from_disk_and_submission_id_changes_only_once() {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        let original = draft();
+        let mut old = serde_json::to_value(&original).unwrap();
+        old["log"] = serde_json::json!({
+            "kind": "Log", "filename": "jlivertool.log",
+            "bytes": b"private user data and credentials".to_vec()
+        });
+        store.write_json(DRAFT_FILE, &old).unwrap();
+
+        let migrated = store.load_draft().unwrap().unwrap();
+        assert_ne!(migrated.submission_id(), original.submission_id());
+        assert_eq!(migrated.message(), original.message());
+        assert_eq!(migrated.email(), original.email());
+        assert!(migrated.log().is_none());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.0.join(DRAFT_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::to_value(&migrated).unwrap());
+        assert!(store.load_draft().unwrap().unwrap() == migrated);
+    }
+
+    #[test]
+    fn rejects_raw_bytes_disguised_as_current_diagnostics() {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        let mut saved = serde_json::to_value(draft()).unwrap();
+        saved["log"]["bytes"] = serde_json::json!(b"cookie=secret".to_vec());
+        store.write_json(DRAFT_FILE, &saved).unwrap();
+        assert!(store.load_draft().is_err());
     }
 
     #[test]

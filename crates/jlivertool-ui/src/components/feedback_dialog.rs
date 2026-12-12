@@ -1,14 +1,14 @@
-use super::{feedback_log::capture_app_log, feedback_store::FeedbackStore};
+use super::{feedback_log::capture_diagnostics, feedback_store::FeedbackStore};
 use crate::theme::Colors;
 use futures::{channel::mpsc, StreamExt};
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use gpui::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     v_flex, Disableable, FocusTrapElement,
 };
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use jlivertool_core::feedback::{
     FeedbackAttachment, FeedbackClient, FeedbackDraft, FeedbackError, FeedbackReceipt,
     PreparedFeedback,
@@ -389,22 +389,18 @@ fn freeze_draft(
     screenshot: Option<FeedbackAttachment>,
     log_directory: Option<PathBuf>,
 ) -> Result<FeedbackDraft, String> {
-    // A retry must reuse the original log bytes even while the app keeps writing.
+    // Retries reuse the frozen counts, even while the app keeps writing.
     if let Some(draft) = existing {
         return Ok(draft);
     }
-    let log = log_directory
-        .as_deref()
-        .map(capture_app_log)
-        .transpose()?
-        .flatten();
+    let diagnostics = log_directory.as_deref().and_then(capture_diagnostics);
     FeedbackDraft::new(
         message,
         email,
         env!("CARGO_PKG_VERSION"),
-        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        FeedbackDraft::current_os(),
         screenshot,
-        log,
+        diagnostics,
     )
     .map_err(|error| error.user_message())
 }
@@ -489,7 +485,7 @@ impl Render for FeedbackDialog {
                     }))
                     .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child("问题反馈"))
                     .when(!received, |this| this
-                        .child(div().text_size(px(12.0)).text_color(Colors::text_secondary()).child("版本、系统信息和应用日志会随反馈一同发送，不含敏感信息。"))
+                        .child(div().text_size(px(12.0)).text_color(Colors::text_secondary()).child("反馈会附带应用版本、操作系统和处理器架构。若能从本地日志统计到警告或错误，仅附带各模块的次数，不上传日志原文。请检查描述、邮箱和截图，避免泄露隐私。"))
                         .child(h_flex().justify_between().child("问题描述").child(div().text_size(px(12.0)).text_color(if chars > 5000 { Colors::error() } else { Colors::text_muted() }).child(format!("{chars} / 5000"))))
                         .child(Textarea::new(message).h(px(140.0)).disabled(locked).aria_label("问题描述"))
                         .child("联系邮箱（选填）")
@@ -530,12 +526,12 @@ impl Render for FeedbackDialog {
 #[cfg(test)]
 mod tests {
     use super::{freeze_draft, FeedbackDialog, FeedbackDraft};
-    use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
     use gpui::component::Root;
+    use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn new_feedback_captures_application_log_and_retries_retain_its_snapshot() {
+    fn retries_retain_only_frozen_counts_and_new_submissions_resample() {
         struct TestDirectory(std::path::PathBuf);
         impl Drop for TestDirectory {
             fn drop(&mut self) {
@@ -552,7 +548,11 @@ mod tests {
         )));
         std::fs::create_dir_all(&directory.0).unwrap();
         let file = directory.0.join("jlivertool.log.2026-10-23");
-        std::fs::write(&file, "当前运行日志\n").unwrap();
+        std::fs::write(
+            &file,
+            "2026-10-23T01:02:03Z  WARN jlivertool: private-token\n",
+        )
+        .unwrap();
         let freeze = |existing| {
             freeze_draft(
                 existing,
@@ -565,8 +565,17 @@ mod tests {
         };
 
         let original = freeze(None);
-        assert_eq!(original.log().unwrap().bytes(), "当前运行日志\n".as_bytes());
-        std::fs::write(&file, "日志已继续写入\n").unwrap();
+        let bytes = original.log().unwrap().bytes();
+        let summary: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(summary["app"]["warnings"], 1);
+        assert!(!std::str::from_utf8(bytes)
+            .unwrap()
+            .contains("private-token"));
+        std::fs::write(
+            &file,
+            "2026-10-23T01:02:04Z ERROR jlivertool: another-token\n",
+        )
+        .unwrap();
 
         let retry = freeze(Some(original.clone()));
         assert_eq!(retry.submission_id(), original.submission_id());
@@ -577,10 +586,10 @@ mod tests {
 
         let new_feedback = freeze(None);
         assert_ne!(new_feedback.submission_id(), original.submission_id());
-        assert_eq!(
-            new_feedback.log().unwrap().bytes(),
-            "日志已继续写入\n".as_bytes()
-        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(new_feedback.log().unwrap().bytes()).unwrap();
+        assert_eq!(summary["app"]["errors"], 1);
+        assert_eq!(summary["app"]["warnings"], 0);
     }
 
     fn dialog_window(cx: &mut TestAppContext) -> (Entity<FeedbackDialog>, &mut VisualTestContext) {
@@ -682,7 +691,15 @@ mod tests {
     fn busy_submission_rejects_duplicate_clicks_and_close(cx: &mut TestAppContext) {
         let (dialog, cx) = dialog_window(cx);
         show(&dialog, cx);
-        let pending = FeedbackDraft::new("已冻结的反馈", "", "1.0", "test OS", None, None).unwrap();
+        let pending = FeedbackDraft::new(
+            "已冻结的反馈",
+            "",
+            "1.0.0",
+            FeedbackDraft::current_os(),
+            None,
+            None,
+        )
+        .unwrap();
         cx.update(|_, cx| {
             dialog.update(cx, |dialog, cx| {
                 dialog.draft = Some(pending.clone());
