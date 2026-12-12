@@ -143,6 +143,99 @@ fn save_records(view: &GiftView, db: &Database) {
     }
 }
 
+fn history_pair() -> (GiftMessage, GuardMessage) {
+    let body = json!({"data": {
+        "uid": 1, "uname": "观众", "giftName": "花", "giftId": 1,
+        "username": "观众", "guard_level": 3
+    }});
+    (
+        GiftMessage::from_raw(&body, 1).unwrap(),
+        GuardMessage::from_raw(&body, 1).unwrap(),
+    )
+}
+
+#[gpui::test]
+fn restores_all_400_gifts_without_guards_in_the_room(cx: &mut TestAppContext) {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let (mut gift, mut guard) = history_pair();
+    for n in 1..=400 {
+        gift.id = format!("gift-{n}");
+        gift.timestamp = n;
+        db.insert_gift(&gift).unwrap();
+    }
+    gift.room = 2;
+    gift.id = "other".into();
+    gift.timestamp = 401;
+    guard.room = 2;
+    guard.timestamp = 402;
+    db.insert_gift(&gift).unwrap();
+    db.insert_guard(&guard).unwrap();
+
+    cx.new(GiftView::new).update(cx, |view, cx| {
+        view.load_from_database(&db, 1, cx);
+        assert!(view.gift_list.iter().map(|e| e.timestamp()).eq(1..=400));
+    });
+}
+
+#[gpui::test]
+fn restores_latest_500_across_tables_before_grouping_archived_rows(cx: &mut TestAppContext) {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let (mut gift, mut guard) = history_pair();
+    for n in 1..=600 {
+        if n % 3 == 0 {
+            guard.id = format!("guard-{n}");
+            guard.timestamp = n;
+            db.insert_guard(&guard).unwrap();
+        } else {
+            gift.id = format!("gift-{n}");
+            gift.timestamp = n;
+            db.insert_gift(&gift).unwrap();
+        }
+    }
+    db.set_gift_archived("gift-599", true).unwrap();
+    db.set_guard_archived("guard-600", true).unwrap();
+
+    cx.new(GiftView::new).update(cx, |view, cx| {
+        view.load_from_database(&db, 1, cx);
+        let expected = [599, 600].into_iter().chain(101..599);
+        assert!(view.gift_list.iter().map(|e| e.timestamp()).eq(expected));
+        assert_eq!(view.visible_entries().count(), 498);
+
+        gift.id = "gift-601".into();
+        gift.timestamp = 601;
+        view.add_gift(gift.clone(), cx);
+        guard.id = "guard-602".into();
+        guard.timestamp = 602;
+        view.add_guard(guard, cx);
+        gift.id = "delayed".into();
+        gift.timestamp = 100;
+        view.add_gift(gift, cx);
+        let expected = [599, 600].into_iter().chain(103..599).chain([601, 602]);
+        assert!(view.gift_list.iter().map(|e| e.timestamp()).eq(expected));
+        assert_eq!(view.mobile_records().len(), 498);
+    });
+}
+
+#[gpui::test]
+fn timestamp_ties_use_ids_at_both_query_and_combined_limits(cx: &mut TestAppContext) {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let (mut gift, mut guard) = history_pair();
+    gift.timestamp = 1;
+    guard.timestamp = 1;
+    for n in 0..=500 {
+        gift.id = format!("{n:03}-gift");
+        guard.id = format!("{n:03}-guard");
+        db.insert_gift(&gift).unwrap();
+        db.insert_guard(&guard).unwrap();
+    }
+
+    cx.new(GiftView::new).update(cx, |view, cx| {
+        view.load_from_database(&db, 1, cx);
+        let expected = (251..=500).flat_map(|n| [format!("{n}-gift"), format!("{n}-guard")]);
+        assert!(view.gift_list.iter().map(|e| e.id()).eq(expected));
+    });
+}
+
 #[gpui::test]
 fn missing_rows_leave_gift_filters_and_mobile_records_intact(cx: &mut TestAppContext) {
     let view = sample_records(cx);

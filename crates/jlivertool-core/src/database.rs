@@ -366,7 +366,7 @@ impl Database {
                     COALESCE(archived, 0) as archived
              FROM gifts
              WHERE room_id = ?1
-             ORDER BY timestamp DESC
+             ORDER BY timestamp DESC, id DESC
              LIMIT ?2",
         )?;
 
@@ -416,7 +416,7 @@ impl Database {
                     COALESCE(archived, 0) as archived
              FROM guards
              WHERE room_id = ?1
-             ORDER BY timestamp DESC
+             ORDER BY timestamp DESC, id DESC
              LIMIT ?2",
         )?;
 
