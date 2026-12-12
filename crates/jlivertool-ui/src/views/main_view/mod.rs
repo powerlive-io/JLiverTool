@@ -45,7 +45,7 @@ use crate::{
 #[cfg(not(target_family = "wasm"))]
 use gpui::*;
 #[cfg(not(target_family = "wasm"))]
-use jlivertool_core::{database::Database, events::Event, types::RoomId};
+use jlivertool_core::{database::Database, events::{Event, RoomOperation}, types::RoomId};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     cell::{Cell, RefCell}, path::PathBuf, rc::Rc,
@@ -86,6 +86,14 @@ fn debug_batch(args: &str) -> Option<(usize, &str)> {
     } else {
         Some((1, args))
     }
+}
+
+/// One outstanding send. The composer remains editable independently.
+#[cfg(not(target_family = "wasm"))]
+struct DanmuDraft {
+    request_id: u64,
+    text: String,
+    failed: bool,
 }
 
 /// Main window view state
@@ -145,8 +153,10 @@ pub struct MainView {
     input_state: Option<Entity<gpui::component::input::InputState>>,
     // Subscription for input events (must be kept alive)
     _input_subscription: Option<Subscription>,
-    // Flag to clear input on next render (using Rc<Cell> for sharing with callback)
-    pending_input_clear: Rc<Cell<bool>>,
+    pending_input_clear: Option<String>,
+    next_send: u64,
+    danmu_draft: Option<DanmuDraft>,
+    composer_error: Option<&'static str>,
     // Selected user for info card popup
     selected_user: SelectedUserState,
     // Last saved window bounds (to avoid saving on every frame)
@@ -210,8 +220,8 @@ impl MainView {
             view.set_obs_commands(command_tx.clone());
             view.set_login_commands(command_tx.clone());
 
-            view.on_change_room(move |room_id, _window, _cx| {
-                let _ = tx_room.send(UiCommand::ChangeRoom(room_id));
+            view.on_change_room(move |request_id, room_id| {
+                tx_room.send(UiCommand::ChangeRoom { request_id, room_id }).is_ok()
             });
 
             view.on_opacity_change({
@@ -256,14 +266,14 @@ impl MainView {
             view.on_start_live({
                 let tx = command_tx.clone();
                 move |scope, area_id, _window, _cx| {
-                    let _ = tx.send(RoomAction::StartLive { area_v2: area_id }.in_scope(scope));
+                    tx.send(RoomAction::StartLive { area_v2: area_id }.in_scope(scope)).is_ok()
                 }
             });
 
             view.on_stop_live({
                 let tx = command_tx.clone();
                 move |scope, _window, _cx| {
-                    let _ = tx.send(RoomAction::StopLive.in_scope(scope));
+                    tx.send(RoomAction::StopLive.in_scope(scope)).is_ok()
                 }
             });
 
@@ -436,7 +446,7 @@ impl MainView {
             view.on_room_title_change({
                 let tx = command_tx.clone();
                 move |scope, title, _window, _cx| {
-                    let _ = tx.send(RoomAction::UpdateRoomTitle(title).in_scope(scope));
+                    tx.send(RoomAction::UpdateRoomTitle(title).in_scope(scope)).is_ok()
                 }
             });
 
@@ -500,7 +510,10 @@ impl MainView {
             dashboard_view: None,
             input_state: None,
             _input_subscription: None,
-            pending_input_clear: Rc::new(Cell::new(false)),
+            pending_input_clear: None,
+            next_send: 0,
+            danmu_draft: None,
+            composer_error: None,
             selected_user,
             last_saved_bounds: None,
             regular_window_size: None,
@@ -670,10 +683,57 @@ impl MainView {
         self.feed.update(cx, |feed, cx| feed.push(message, cx));
     }
 
+    fn reset_composer(&mut self, cx: &App) {
+        self.danmu_draft = None;
+        self.composer_error = None;
+        self.pending_input_clear = self.input_state.as_ref().map(|input| input.read(cx).text().to_string());
+        self.pending_command_insert.borrow_mut().take();
+        self.show_command_popup.set(false);
+        self.selected_command_index.set(0);
+    }
+
+    fn send_danmu(&mut self, text: String) {
+        self.next_send += 1;
+        let request_id = self.next_send;
+        let action = RoomAction::SendDanmu { request_id, message: text.clone() };
+        let failed = self.command_tx.send(action.in_scope(self.action_scope())).is_err();
+        self.danmu_draft = Some(DanmuDraft { request_id, text, failed });
+    }
+
+    fn resolve_failed_send(&mut self, request_id: u64, retry: bool, cx: &mut Context<Self>) {
+        let Some(draft) = self.danmu_draft.take_if(|d| d.failed && d.request_id == request_id) else {
+            return;
+        };
+        if retry {
+            self.send_danmu(draft.text);
+        }
+        cx.notify();
+    }
+
+    fn finish_action(&mut self, operation: RoomOperation, success: bool, cx: &mut Context<Self>) {
+        if let RoomOperation::SendDanmu { request_id } = operation {
+            let Some(draft) = self.danmu_draft.as_mut() else { return };
+            if draft.request_id != request_id || draft.failed {
+                return;
+            }
+            if success {
+                self.danmu_draft = None;
+            } else {
+                draft.failed = true;
+            }
+        } else {
+            self.setting_view.update(cx, |view, cx| view.finish_action(operation, success, cx));
+        }
+    }
+
     /// Slash-prefixed input is reserved even when the command is unknown,
     /// incomplete, or unavailable. Leave unhandled drafts in the editor.
-    fn submit_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = text.trim();
+    fn submit_input(&mut self, input: &str, cx: &mut Context<Self>) {
+        // Enter can arrive after a scope change but before the editor redraws.
+        if self.pending_input_clear.as_deref() == Some(input) {
+            return;
+        }
+        let text = input.trim();
         if text.is_empty() {
             return;
         }
@@ -692,17 +752,34 @@ impl MainView {
             }
         } else {
             if self.room.is_none() || !self.logged_in {
+                self.composer_error = Some(if self.room.is_none() {
+                    "直播间尚未就绪，请稍后重试"
+                } else {
+                    "请先在设置中登录后重试"
+                });
+                cx.notify();
                 return;
             }
             let command = match name {
-                "/title" if !args.is_empty() => RoomAction::UpdateRoomTitle(args.to_owned()),
-                "/bye" if args.is_empty() => RoomAction::StopLive,
+                "/title" if !args.is_empty() => Some(RoomAction::UpdateRoomTitle(args.to_owned())),
+                "/bye" if args.is_empty() => Some(RoomAction::StopLive),
                 _ if name.starts_with('/') => return,
-                _ => RoomAction::SendDanmu(text.to_owned()),
+                _ if self.danmu_draft.is_some() => return,
+                _ => None,
             };
-            let _ = self.command_tx.send(command.in_scope(self.action_scope()));
+            if let Some(command) = command {
+                let operation = command.operation();
+                if self.command_tx.send(command.in_scope(self.action_scope())).is_err() {
+                    self.finish_action(operation, false, cx);
+                    cx.notify();
+                    return;
+                }
+            } else {
+                self.send_danmu(text.to_owned());
+            }
         }
-        self.pending_input_clear.set(true);
+        self.composer_error = None;
+        self.pending_input_clear = Some(input.to_owned());
         self.show_command_popup.set(false);
         self.selected_command_index.set(0);
         cx.notify();

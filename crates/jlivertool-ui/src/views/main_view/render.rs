@@ -510,14 +510,11 @@ impl MainView {
             self._input_subscription = Some(subscription);
         }
 
-        // Handle pending input clear
-        if self.pending_input_clear.get() {
-            input_state.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-            });
-            self.pending_input_clear.set(false);
-            self.show_command_popup.set(false);
-            self.selected_command_index.set(0);
+        // The editor may already contain the next message by the time we render.
+        if let Some(submitted) = self.pending_input_clear.take() {
+            if input_state.read(cx).text().to_string() == submitted {
+                input_state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
         }
 
         // Handle pending command insert
@@ -533,6 +530,7 @@ impl MainView {
 
         // Get current input text to filter commands
         let current_text = input_state.read(cx).text().to_string();
+        let blocked = self.danmu_draft.as_ref().filter(|_| !current_text.trim_start().starts_with('/'));
         let filtered_commands: Vec<_> = command_matches(&current_text).collect();
 
         // Clone state for popup click handlers
@@ -576,6 +574,27 @@ impl MainView {
                 self.connected,
                 self.microphone_button(cx),
             ))
+            .when_some(self.composer_error.or(self.setting_view.read(cx).action_error()), |el, error| {
+                el.child(div().px(footer_inset).text_size(px(12.)).text_color(Colors::error()).child(error))
+            })
+            .when_some(self.danmu_draft.as_ref().filter(|d| d.failed), |el, draft| {
+                let request_id = draft.request_id;
+                el.child(
+                    h_flex().w_full().px(footer_inset).gap_2().text_size(px(12.))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis()
+                            .text_color(Colors::error()).child(format!("发送失败：{}", draft.text)))
+                        .child(div().id("retry-danmu").debug_selector(|| "retry-danmu".into())
+                            .cursor_pointer().text_color(Colors::accent()).child("重试")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.resolve_failed_send(request_id, true, cx);
+                            })))
+                        .child(div().id("discard-danmu").debug_selector(|| "discard-danmu".into())
+                            .cursor_pointer().text_color(Colors::text_secondary()).child("丢弃")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.resolve_failed_send(request_id, false, cx);
+                            }))),
+                )
+            })
             .when(!self.row_options.lite_mode, |el| el.child(
                 div()
                     .relative()
@@ -649,16 +668,19 @@ impl MainView {
                                     .items_center()
                                     .justify_center()
                                     .rounded(control_radius)
-                                    .cursor_pointer()
                                     .bg(Colors::accent())
-                                    .hover(|s| s.opacity(0.8))
                                     .text_size(px(12.0))
                                     .text_color(Colors::button_text())
-                                    .child("发送")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let text = input_state_for_click.read(cx).text().to_string();
-                                        this.submit_input(&text, cx);
-                                    })),
+                                    .when_some(blocked, |el, draft| {
+                                        el.opacity(0.6).child(if draft.failed { "待处理" } else { "发送中…" })
+                                    })
+                                    .when(blocked.is_none(), |el| {
+                                        el.cursor_pointer().hover(|s| s.opacity(0.8)).child("发送")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let text = input_state_for_click.read(cx).text().to_string();
+                                                this.submit_input(&text, cx);
+                                            }))
+                                    }),
                             ),
                     )
                     // Command autocomplete popup

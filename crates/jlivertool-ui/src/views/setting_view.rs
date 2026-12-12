@@ -17,6 +17,7 @@ use gpui::component::{
 };
 use jlivertool_core::bilibili::api::{QrCodeStatus, UserInfoData};
 use jlivertool_core::config::{default_max_danmu_count, DANMU_COUNT_OPTIONS};
+use jlivertool_core::events::RoomOperation;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -24,9 +25,9 @@ use std::sync::{mpsc, Arc};
 /// Type alias for simple callbacks (no parameters)
 type SimpleCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 /// Room selection takes a room ID; authenticated actions capture both sessions.
-type RoomCallback = Arc<dyn Fn(u64, &mut Window, &mut App) + Send + Sync>;
-type StartLiveCallback = Arc<dyn Fn(ActionScope, u64, &mut Window, &mut App) + Send + Sync>;
-type StopLiveCallback = Arc<dyn Fn(ActionScope, &mut Window, &mut App) + Send + Sync>;
+type RoomCallback = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
+type StartLiveCallback = Arc<dyn Fn(ActionScope, u64, &mut Window, &mut App) -> bool + Send + Sync>;
+type StopLiveCallback = Arc<dyn Fn(ActionScope, &mut Window, &mut App) -> bool + Send + Sync>;
 /// Type alias for opacity/font size callbacks (f32 parameter)
 type FloatCallback = Arc<dyn Fn(f32, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for window display settings changes
@@ -45,7 +46,7 @@ type PluginRemoveCallback = Arc<dyn Fn(String, std::path::PathBuf, &mut Window, 
 type AdvancedSettingsCallback = Arc<dyn Fn(usize, String, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for open data folder callback
 type OpenDataFolderCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-type RoomTitleCallback = Arc<dyn Fn(ActionScope, String, &mut Window, &mut App) + Send + Sync>;
+type RoomTitleCallback = Arc<dyn Fn(ActionScope, String, &mut Window, &mut App) -> bool + Send + Sync>;
 /// Type alias for update check callback
 type UpdateCheckCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 /// Type alias for auto update setting change callback (enabled)
@@ -85,7 +86,8 @@ pub struct SettingView {
     // Face auth QR code view
     face_auth_qr_view: Entity<QrCodeView>,
     // Room editing state
-    room_input: Arc<RwLock<RoomInputState>>,
+    room_input: RoomInputState,
+    action_error: Option<RoomOperation>,
     // Account info
     account: AccountState,
     login_commands: Option<mpsc::Sender<UiCommand>>,
@@ -234,11 +236,11 @@ pub struct MergeSettings {
 }
 
 /// Room input state
-#[derive(Clone, Default)]
-pub struct RoomInputState {
-    pub editing: bool,
-    pub input_text: String,
-    pub error: bool,
+#[derive(Default)]
+struct RoomInputState {
+    sequence: u64,
+    pending: Option<u64>,
+    error: Option<String>,
 }
 
 /// Account state
@@ -328,7 +330,8 @@ impl SettingView {
             area_id: 0,
             show_face_auth_dialog: false,
             face_auth_qr_view,
-            room_input: Arc::new(RwLock::new(RoomInputState::default())),
+            room_input: RoomInputState::default(),
+            action_error: None,
             account: AccountState::default(),
             login_commands: None,
             qr_code_view,
@@ -384,6 +387,7 @@ impl SettingView {
 
     pub fn set_room(&mut self, session: u64, room_id: u64, owner_uid: u64, cx: &mut Context<Self>) {
         if self.scope.session != session {
+            self.action_error = None;
             self.clear_status = ClearStatus::Idle;
             self.hide_face_auth_dialog(cx);
             self.clear_rtmp_info(cx);
@@ -391,12 +395,6 @@ impl SettingView {
         self.scope.session = session;
         self.room_id = Some(room_id);
         self.room_owner_uid = Some(owner_uid);
-        // Update input text if not editing
-        if !self.room_input.read().editing {
-            let mut input = self.room_input.write();
-            input.input_text = room_id.to_string();
-            input.error = false;
-        }
         cx.notify();
     }
 
@@ -437,7 +435,7 @@ impl SettingView {
     /// Set room title change callback
     pub fn on_room_title_change<F>(&mut self, callback: F)
     where
-        F: Fn(ActionScope, String, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, String, &mut Window, &mut App) -> bool + Send + Sync + 'static,
     {
         self.on_room_title_change = Some(Arc::new(callback));
     }
@@ -457,9 +455,57 @@ impl SettingView {
     /// Set change room callback
     pub fn on_change_room<F>(&mut self, callback: F)
     where
-        F: Fn(u64, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(u64, u64) -> bool + Send + Sync + 'static,
     {
         self.on_change_room = Some(Arc::new(callback));
+    }
+
+    fn request_room(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        let input = &mut self.room_input;
+        input.sequence += 1;
+        input.pending = None;
+        input.error = match text.parse::<u64>() {
+            Ok(id) if id != 0 && text.bytes().all(|b| b.is_ascii_digit()) => {
+                if self.on_change_room.as_ref().is_some_and(|send| send(input.sequence, id)) {
+                    input.pending = Some(id);
+                    None
+                } else {
+                    Some("无法提交切换请求，请重启应用后重试".into())
+                }
+            }
+            _ => Some("房间号无效，请输入大于 0 的数字 ID".into()),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn finish_room_switch(&mut self, request_id: u64, success: bool, cx: &mut Context<Self>) {
+        if request_id != self.room_input.sequence {
+            return;
+        }
+        let Some(id) = self.room_input.pending.take() else { return };
+        self.room_input.error = (!success).then(|| {
+            format!("切换到房间 {id} 失败，仍在原房间。请检查房间号和网络后重试")
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn finish_action(&mut self, operation: RoomOperation, success: bool, cx: &mut Context<Self>) {
+        if !success {
+            self.action_error = Some(operation);
+        } else if self.action_error == Some(operation) {
+            self.action_error = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn action_error(&self) -> Option<&'static str> {
+        match self.action_error? {
+            RoomOperation::UpdateRoomTitle => Some("标题更新失败，请检查房主权限和标题内容后重试"),
+            RoomOperation::StartLive => Some("开播失败，请检查登录状态和直播分区后重试"),
+            RoomOperation::StopLive => Some("停播失败，请核实直播状态和房主权限后重试"),
+            RoomOperation::SendDanmu { .. } => None,
+        }
     }
 
     pub(crate) fn set_login_commands(&mut self, commands: mpsc::Sender<UiCommand>) {
@@ -497,14 +543,14 @@ impl SettingView {
 
     pub fn on_start_live<F>(&mut self, callback: F)
     where
-        F: Fn(ActionScope, u64, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, u64, &mut Window, &mut App) -> bool + Send + Sync + 'static,
     {
         self.on_start_live = Some(Arc::new(callback));
     }
 
     pub fn on_stop_live<F>(&mut self, callback: F)
     where
-        F: Fn(ActionScope, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(ActionScope, &mut Window, &mut App) -> bool + Send + Sync + 'static,
     {
         self.on_stop_live = Some(Arc::new(callback));
     }
@@ -752,6 +798,7 @@ impl SettingView {
         cx: &mut Context<Self>,
     ) {
         self.scope.login = login;
+        self.action_error = None;
         self.hide_face_auth_dialog(cx);
         self.clear_rtmp_info(cx);
         self.account.logged_in = logged_in;
@@ -1181,9 +1228,6 @@ impl SettingView {
     }
 
     fn render_room_section(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let room_input_state = self.room_input.clone();
-        let room_input = room_input_state.read().clone();
-        let on_change_room = self.on_change_room.clone();
         let current_room_id = self.room_id;
         let is_owner = self.is_room_owner();
         let current_title = self.room_title.clone();
@@ -1252,12 +1296,13 @@ impl SettingView {
                             .w_full()
                             .gap_2()
                             .items_center()
-                            .child(div().flex_1().child(
+                            .child(div().flex_1().debug_selector(|| "room-number".into()).child(
                                 gpui::component::input::Input::new(&input_state).cleanable(true),
                             ))
                             .child(
                                 div()
                                     .id("confirm-room-btn")
+                                    .debug_selector(|| "confirm-room-btn".into())
                                     .px_4()
                                     .py(px(7.0))
                                     .rounded_md()
@@ -1266,26 +1311,20 @@ impl SettingView {
                                     .hover(|s| s.opacity(0.8))
                                     .text_size(px(13.0))
                                     .text_color(Colors::button_text())
-                                    .child("确认")
-                                    .on_click({
-                                        let input_state = input_state.clone();
-                                        move |_event, window, cx| {
-                                            let text = input_state.read(cx).text().to_string();
-                                            if let Ok(room_id) = text.parse::<u64>() {
-                                                if let Some(ref callback) = on_change_room {
-                                                    callback(room_id, window, cx);
-                                                }
-                                            }
-                                        }
-                                    }),
+                                    .child(if self.room_input.pending.is_some() { "切换中…" } else { "确认" })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        let text = input_state.read(cx).text().to_string();
+                                        view.request_room(&text, cx);
+                                    })),
                             ),
                     )
-                    .when(room_input.error, |this| {
+                    .when_some(self.room_input.error.clone(), |this, error| {
                         this.child(
                             div()
+                                .debug_selector(|| "room-error".into())
                                 .text_size(px(11.0))
                                 .text_color(Colors::error())
-                                .child("房间号无效，请检查输入"),
+                                .child(error),
                         )
                     })
                     // Room title editing for room owners - rendered outside .when() to fix input focus issues
@@ -1336,12 +1375,12 @@ impl SettingView {
                                                     .text_size(px(13.0))
                                                     .text_color(Colors::button_text())
                                                     .child("更新")
-                                                    .on_click(move |_event, window, cx| {
+                                                    .on_click(cx.listener(move |view, _, window, cx| {
                                                         let title = title_input_state.read(cx).text().to_string();
-                                                        if let Some(ref cb) = callback {
-                                                            cb(scope, title, window, cx);
+                                                        if scope == view.scope && !callback.as_ref().is_some_and(|cb| cb(scope, title, window, cx)) {
+                                                            view.finish_action(RoomOperation::UpdateRoomTitle, false, cx);
                                                         }
-                                                    })
+                                                    }))
                                             }),
                                     ),
                             ),
@@ -1486,9 +1525,9 @@ impl SettingView {
                                                 ),
                                         )
                                         .child("开始直播")
-                                        .on_click(cx.listener(move |_view, _event, window, cx| {
-                                            if let Some(ref callback) = on_start_live {
-                                                callback(scope, area_id, window, cx);
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            if scope == view.scope && !on_start_live.as_ref().is_some_and(|cb| cb(scope, area_id, window, cx)) {
+                                                view.finish_action(RoomOperation::StartLive, false, cx);
                                             }
                                         })),
                                 )
@@ -1532,9 +1571,9 @@ impl SettingView {
                                                 }),
                                         )
                                         .child("停止直播")
-                                        .on_click(cx.listener(move |_view, _event, window, cx| {
-                                            if let Some(ref callback) = on_stop_live {
-                                                callback(scope, window, cx);
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            if scope == view.scope && !on_stop_live.as_ref().is_some_and(|cb| cb(scope, window, cx)) {
+                                                view.finish_action(RoomOperation::StopLive, false, cx);
                                             }
                                         })),
                                 ),
@@ -1721,6 +1760,9 @@ impl SettingView {
             .gap_4()
             .child(self.render_account_section(cx))
             .child(self.render_room_section(window, cx))
+            .when_some(self.action_error(), |this, error| {
+                this.child(div().text_size(px(12.)).text_color(Colors::error()).child(error))
+            })
             .when(is_owner, |this| {
                 this.child(self.render_live_controls_section(cx))
             })

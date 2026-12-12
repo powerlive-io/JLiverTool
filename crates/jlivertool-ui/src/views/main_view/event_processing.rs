@@ -26,6 +26,7 @@ impl MainView {
                 let is_new_room = self.room.as_ref().map(|r| r.real_id()) != Some(real_id);
                 let new_session = session != self.room_session;
                 if new_session {
+                    self.reset_composer(cx);
                     self.room_session = session;
                     self.connected = false;
                     self.online_count = 0;
@@ -152,6 +153,11 @@ impl MainView {
                 });
                 self.update_tray_state();
             }
+            RoomEvent::ActionFinished { login, operation, success } => {
+                if self.logged_in && self.login == login {
+                    self.finish_action(operation, success, cx);
+                }
+            }
             RoomEvent::RtmpInfo { login, addr, code } => {
                 if !self.logged_in || login != self.login {
                     return;
@@ -205,6 +211,9 @@ impl MainView {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 Event::Room { session, event } => self.process_room_event(session, event, cx),
+                Event::RoomSwitchFinished { request_id, success } => {
+                    self.setting_view.update(cx, |view, cx| view.finish_room_switch(request_id, success, cx));
+                }
                 Event::ObsState(state) => {
                     self.setting_view
                         .update(cx, |view, cx| view.set_obs_state(state, cx));
@@ -218,6 +227,7 @@ impl MainView {
                     if login <= self.login {
                         continue;
                     }
+                    self.reset_composer(cx);
                     self.login = login;
                     let account = if logged_in {
                         user_info.as_ref().map(|u| (u.mid, u.name.clone()))

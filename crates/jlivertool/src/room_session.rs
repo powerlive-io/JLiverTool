@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use jlivertool_core::{
     bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo},
     database::Database,
-    events::RoomEvent,
+    events::{Event, RoomEvent},
     tts::TtsManager,
     types::{default_room_id, Cookies, RoomId},
     BiliApi, ConfigStore,
@@ -98,7 +98,7 @@ impl RoomSession {
 
     pub async fn run(
         mut self,
-        mut switches: watch::Receiver<u64>,
+        mut switches: watch::Receiver<(u64, u64)>,
         mut commands: UnboundedReceiver<(u64, RoomCommand)>,
         mock: bool,
     ) {
@@ -106,7 +106,7 @@ impl RoomSession {
         loop {
             let next = until_switch(
                 &mut switches,
-                |id| self.resolve(id),
+                |(request_id, id)| self.resolve(request_id, id),
                 self.serve(initial, &mut commands, mock),
             )
             .await;
@@ -128,9 +128,17 @@ impl RoomSession {
         }
     }
 
-    async fn resolve(&self, id: u64) -> Result<(RoomId, Snapshot)> {
+    async fn resolve(&self, request_id: u64, id: u64) -> Result<(RoomId, Snapshot)> {
+        let result = self.lookup(id).await;
+        let _ = self.events.send(Event::RoomSwitchFinished { request_id, success: result.is_ok() });
+        result
+    }
+
+    async fn lookup(&self, id: u64) -> Result<(RoomId, Snapshot)> {
+        anyhow::ensure!(id != 0, "Invalid room ID");
         let api = self.login.borrow().api.clone();
         let init = timeout(LOOKUP_TIMEOUT, api.room_init(id)).await??;
+        anyhow::ensure!(init.room_id != 0, "Invalid resolved room ID");
         let room = RoomId::new(init.short_id, init.room_id, init.uid);
         let snapshot = Snapshot::load(&api, &room).await.unwrap_or(Snapshot {
             live_status: init.live_status,
@@ -288,15 +296,21 @@ impl RoomSession {
 
     async fn dispatch(&self, api: BiliApi, login: u64, action: RoomAction) {
         let room = self.room.real_id();
+        let operation = action.operation();
         let result = match action {
-            RoomAction::SendDanmu(message) => api.send_danmu(room, &message, 1, 16777215, 25).await,
+            RoomAction::SendDanmu { message, .. } => api.send_danmu(room, &message, 1, 16777215, 25).await,
             RoomAction::UpdateRoomTitle(title) => api.update_room_title(room, &title).await,
             RoomAction::StopLive => api.stop_live(room).await.map(|_| ()),
             RoomAction::StartLive { area_v2 } => self.start_live(&api, login, area_v2).await,
         };
-        if let Err(e) = result {
-            warn!("Room action failed: {e}");
+        let current = self.login.borrow();
+        if current.id != login {
+            return;
         }
+        if let Err(e) = &result {
+            warn!("Room action {operation:?} failed: {e}");
+        }
+        self.publish(RoomEvent::ActionFinished { login, operation, success: result.is_ok() });
     }
 
     async fn start_live(&self, api: &BiliApi, login: u64, area: u64) -> Result<()> {
@@ -373,9 +387,9 @@ async fn run_action<F: Future<Output = ()>>(
 
 /// Keep the current session alive until a valid replacement is ready. A new
 /// request supersedes an unfinished validation, even if both are ready together.
-async fn until_switch<T, F: Future<Output = Result<T>>>(
-    switches: &mut watch::Receiver<u64>,
-    resolve: impl Fn(u64) -> F,
+async fn until_switch<R: Copy + std::fmt::Debug, T, F: Future<Output = Result<T>>>(
+    switches: &mut watch::Receiver<R>,
+    resolve: impl Fn(R) -> F,
     active: impl Future<Output = ()>,
 ) -> Option<T> {
     let next = async {
@@ -388,7 +402,7 @@ async fn until_switch<T, F: Future<Output = Result<T>>>(
                 result = resolve(id) => match result {
                     Ok(room) => return Some(room),
                     Err(e) => {
-                        warn!("Failed to resolve room {id}: {e}");
+                        warn!("Failed to resolve room {id:?}: {e}");
                         switches.changed().await.ok()?;
                     }
                 }
@@ -417,6 +431,41 @@ mod tests {
             ..Cookies::default()
         }));
         Login { id, api }
+    }
+
+    #[tokio::test]
+    async fn failed_requests_report_only_their_scope_and_operation() {
+        use jlivertool_core::events::RoomOperation;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigStore::with_path(dir.path().join("config.json")).unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let (_login, rx) = watch::channel(login(4, Some(10)));
+        let session = RoomSession::new(
+            EventSender::new(tx, Arc::default()),
+            Arc::new(RwLock::new(config)),
+            rx,
+            Arc::new(Database::in_memory().unwrap()),
+            Arc::new(TtsManager::new()),
+        );
+        // A missing cookie fails each write locally before any network request.
+        for (action, expected) in [
+            (
+                RoomAction::SendDanmu { request_id: 5, message: "draft".into() },
+                RoomOperation::SendDanmu { request_id: 5 },
+            ),
+            (RoomAction::UpdateRoomTitle("title".into()), RoomOperation::UpdateRoomTitle),
+            (RoomAction::StartLive { area_v2: 3 }, RoomOperation::StartLive),
+            (RoomAction::StopLive, RoomOperation::StopLive),
+        ] {
+            session.dispatch(BiliApi::default(), 4, action).await;
+            assert!(matches!(events.try_recv(), Ok(Event::Room {
+                session: 1, event: RoomEvent::ActionFinished { login: 4, operation, success: false },
+            }) if operation == expected));
+        }
+        session.dispatch(BiliApi::default(), 3, RoomAction::StopLive).await;
+        assert!(events.try_recv().is_err());
+        assert!(session.resolve(7, 0).await.is_err());
+        assert!(matches!(events.try_recv(), Ok(Event::RoomSwitchFinished { request_id: 7, success: false })));
     }
 
     #[tokio::test]
