@@ -1,45 +1,45 @@
 # JLiverTool
 
-[![GitHub release (latest by date)](https://img.shields.io/github/downloads/powerlive-io/JLiverTool/total.svg)](https://github.com/powerlive-io/JLiverTool/releases)
+[![累计下载量](https://img.shields.io/github/downloads/powerlive-io/JLiverTool/total.svg)](https://github.com/powerlive-io/JLiverTool/releases)
 
-> [!NOTE]
-> 本项目自 3.0.0 版本开始，使用 Rust 重构，并使用 GPUI 框架；旧 Electron 版本请参考 [2.4.4](https://github.com/powerlive-io/JLiverTool/releases/tag/2.4.4) 版本。
+JLiverTool 是一款适用于 Windows、macOS 和 Linux 的 B 站直播弹幕工具。你可以用小窗看弹幕，也可以在副屏上同时查看弹幕、礼物、醒目留言、数据统计和观众列表。
 
-## 使用说明
+**[下载最新版](https://github.com/powerlive-io/JLiverTool/releases/latest)** · [安装指南](https://powerlive-io.github.io/JLiverTool/setup.html) · [功能文档与在线演示](https://powerlive-io.github.io/JLiverTool/user-document.html) · [插件列表](https://powerlive-io.github.io/JLiverTool/plugin-list.html)
 
-打开[功能文档](https://powerlive-io.github.io/JLiverTool/user-document.html)，可以直接在浏览器里试用各个窗口。演示只操作本地示例数据，无需登录，也不会向直播间发送消息。
+## 实机截图
 
-### 1. 主界面（弹幕界面）
+以下截图来自 macOS 桌面版，直播间、观众和消息均为模拟数据。
 
-主界面分为三个大的部分：顶部菜单栏、弹幕列表、底部状态栏。
-顶部菜单栏从左到右分别为：
+![JLiverTool 大屏模式：左侧是弹幕，中间是礼物记录和醒目留言，右侧是数据统计和观众列表](docs/public/showcase/dashboard.webp)
 
-- 置顶
-- 大屏模式（仪表盘）
-- 礼物窗口
-- 醒目留言窗口
-- 主菜单（观众列表、数据统计、手机上查看、设置和退出）
+点击主窗口顶部的四格按钮即可切换[大屏模式](https://powerlive-io.github.io/JLiverTool/window-dashboard.html)。拖动分隔线调整面板大小，拖动标签改变排列顺序。切回小窗后，也可以单独打开礼物记录和醒目留言。
 
-底部状态栏显示当前的直播间标题，且提供了弹幕命令输入。输入普通内容后点击发送按钮即可发送弹幕。如果输入特殊命令，则会执行特殊功能。
-目前支持的指令有：
+| [弹幕主窗口](https://powerlive-io.github.io/JLiverTool/window-main.html) | [礼物记录](https://powerlive-io.github.io/JLiverTool/window-gifts.html) | [醒目留言](https://powerlive-io.github.io/JLiverTool/window-superchat.html) |
+| :---: | :---: | :---: |
+| ![弹幕流中的粉丝牌、舰长、礼物和醒目留言](docs/public/showcase/main.webp) | ![礼物和舰长记录，显示数量、时间和整笔金额](docs/public/showcase/gifts.webp) | ![醒目留言搜索框和不同金额的留言卡片](docs/public/showcase/superchat.webp) |
+| 点击用户名查看发言记录 | 按金额筛选，或只看舰长 | 按用户名或正文搜索，归档已读留言 |
 
-- `/title <new title>` - 修改直播间标题
-- `/bye` - 关闭直播
-- `/debug <类型> [条数] [内容]` - 本地连续生成 `sc`、`gift`、`guard` 或 `danmu`，无需连接直播间。条数为 1–200，默认为 1。例如 `/debug gift 10 粉丝团灯牌` 生成 10 张独立卡片，每张礼物数量仍为 1。
+点击上表中的窗口名称即可在浏览器中试用。网页演示仅使用本地示例数据，无需登录，也不会向直播间发送消息。
 
-以 `/` 开头的输入（忽略前导空白）只作为命令处理，即使拼错也不会发送到直播间。
+## 快速上手
 
-### 2. 礼物窗口
+1. 安装并打开 JLiverTool，点击右上角的三横线菜单，进入「[设置](https://powerlive-io.github.io/JLiverTool/window-settings.html) → 基础设置」。
+2. 扫码登录 B 站，填写直播间号，点击「确认」连接。只有登录账号是房主时，才能修改标题或开关播。
+3. 在主窗口底部输入弹幕，按回车或点击「发送」。如果看不到输入框，请在「窗口设置」中关闭「精简模式」。
 
-在[礼物窗口演示](https://powerlive-io.github.io/JLiverTool/window-gifts.html)中可按金额筛选礼物、只看舰长，或试用归档和恢复。
+顶部图钉可切换窗口置顶（Windows、macOS），礼物盒和对话框分别打开礼物记录和醒目留言。右上角菜单还可打开观众列表、数据统计，或选择「[手机上查看](https://powerlive-io.github.io/JLiverTool/window-mobile.html)」，在同一可信局域网内扫码只读查看消息。
 
-### 3. 醒目留言界面
+### 弹幕命令
 
-在[醒目留言演示](https://powerlive-io.github.io/JLiverTool/window-superchat.html)中可按用户名或正文搜索，并打开卡片菜单处理留言。
+在主窗口输入 `/` 查看命令提示。忽略开头的空白后，以 `/` 开头的内容只按命令处理，拼错也不会发到直播间。
 
-### 4. 设置界面
+| 命令 | 用途 | 示例 |
+| --- | --- | --- |
+| `/debug <类型> [条数] [内容]` | 在本地预览 `danmu`、`gift`、`guard` 或 `sc`，无需登录或连接直播间 | `/debug gift 10 粉丝团灯牌` |
+| `/title <新标题>` | 修改自己的直播间标题 | `/title 今晚一起听歌` |
+| `/bye` | 结束当前直播，不是退出应用 | `/bye` |
 
-在[设置窗口演示](https://powerlive-io.github.io/JLiverTool/window-settings.html)中可切换主题，观察勋章、礼物和字号的变化。实际应用中，只有登录账号与直播间匹配时，才可修改标题或开关播。
+`/debug` 默认生成 1 条，单次可生成 1–200 条。上例会在弹幕流中显示 10 张独立的礼物卡片，每张 1 件。
 
 ## 插件
 
@@ -55,7 +55,9 @@ npx skills add powerlive-io/JLiverTool --skill jlivertool-plugin -g -y
 
 安装后直接向 Agent 描述需求即可，例如「写一个把弹幕画成像素画的插件」。Skill 用法与更多命令见[插件文档](https://powerlive-io.github.io/JLiverTool/plugin-document.html)。
 
-## 安装说明
+## 安装与更新
+
+从 [GitHub Releases](https://github.com/powerlive-io/JLiverTool/releases) 下载对应系统和处理器的安装包。JLiverTool 自 3.0.0 起使用 Rust 和 GPUI 重写，旧版 Electron 应用见 [2.4.4](https://github.com/powerlive-io/JLiverTool/releases/tag/2.4.4)。
 
 在「设置 → 关于 → 更新」点击「检查更新」可手动检查新版本。发现更新后，可以选择「稍后」「下载并更新」或「查看更新内容」；查看更新内容会打开 GitHub 发布页。
 
