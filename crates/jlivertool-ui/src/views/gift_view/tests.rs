@@ -134,17 +134,92 @@ fn filtered_frames_share_rows_and_keep_their_archive_state(cx: &mut TestAppConte
     });
 }
 
+fn save_records(view: &GiftView, db: &Database) {
+    for entry in &view.gift_list {
+        match entry.as_ref() {
+            GiftEntry::Gift(gift) => db.insert_gift(gift).unwrap(),
+            GiftEntry::Guard(guard) => db.insert_guard(guard).unwrap(),
+        }
+    }
+}
+
+#[gpui::test]
+fn missing_rows_leave_gift_filters_and_mobile_records_intact(cx: &mut TestAppContext) {
+    let view = sample_records(cx);
+    let db = Arc::new(Database::in_memory().unwrap());
+    view.update(cx, |view, cx| {
+        save_records(view, &db);
+        view.load_from_database(&db, 1, cx);
+        view.toggle_archived("captain", cx);
+        assert!(db.get_recent_guards(1, 1).unwrap()[0].archived);
+        db.clear_room_gifts(1).unwrap();
+
+        view.show_archived = true;
+        let before = view.filtered_gift_list();
+        let mobile = view.mobile_records();
+        for (id, action) in [("flower", "归档"), ("captain", "恢复")] {
+            view.toggle_archived(id, cx);
+            assert_eq!(view.failed_action, Some(action));
+            view.delete_entry(id, cx);
+            assert_eq!(view.failed_action, Some("删除"));
+            assert!(std::rc::Rc::ptr_eq(&before, &view.filtered_gift_list()));
+            assert!(view.mobile_records() == mobile);
+        }
+        save_records(view, &db);
+        view.toggle_archived("flower", cx);
+        assert!(view.failed_action.is_none());
+        assert!(db.get_recent_gifts(1, 1).unwrap()[0].archived);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn failed_gift_delete_and_clear_show_an_error_without_removing_rows(cx: &mut TestAppContext) {
+    let view = sample_records(cx);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let db = Database::new(file.path()).unwrap();
+    let uri = format!("file:{}?mode=ro", file.path().display());
+    view.update(cx, |view, cx| {
+        save_records(view, &db);
+        let read_only = Arc::new(Database::new(uri.as_ref()).unwrap());
+        view.load_from_database(&read_only, 1, cx);
+    });
+    let window = open(&view, cx);
+    click(window, "gift-delete-flower");
+    click(window, "gift-confirm-delete-flower");
+    assert!(window.debug_bounds("history-error").is_some());
+    assert!(window.debug_bounds("gift-delete-flower").is_some());
+    click(window, "gift-more");
+    window.simulate_keystrokes("up enter");
+    window.simulate_prompt_answer("清空");
+    window.run_until_parked();
+    view.read_with(window, |view, _| {
+        assert_eq!(view.failed_action, Some("清空"));
+        assert_eq!(view.mobile_records().len(), 2);
+    });
+
+    // A pending prompt must not clear a different room.
+    click(window, "gift-more");
+    window.simulate_keystrokes("up enter");
+    let mut other = db.get_recent_gifts(1, 1).unwrap().remove(0);
+    other.id = "other".into();
+    other.room = 2;
+    db.insert_gift(&other).unwrap();
+    view.update(window, |view, cx| view.load_from_database(&Arc::new(db), 2, cx));
+    window.simulate_prompt_answer("清空");
+    window.run_until_parked();
+    view.read_with(window, |view, _| {
+        assert!(view.failed_action.is_none());
+        assert_eq!(view.mobile_records().len(), 1);
+    });
+}
+
 #[gpui::test]
 fn only_a_second_click_on_the_same_record_deletes_it(cx: &mut TestAppContext) {
     let view = sample_records(cx);
     let db = Arc::new(Database::in_memory().unwrap());
     view.update(cx, |view, cx| {
-        for entry in &view.gift_list {
-            match entry.as_ref() {
-                GiftEntry::Gift(gift) => db.insert_gift(gift).unwrap(),
-                GiftEntry::Guard(guard) => db.insert_guard(guard).unwrap(),
-            }
-        }
+        save_records(view, &db);
         view.load_from_database(&db, 1, cx);
     });
     let window = open(&view, cx);

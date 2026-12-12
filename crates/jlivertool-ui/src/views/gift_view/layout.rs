@@ -370,6 +370,7 @@ impl Render for GiftView {
             .text_size(px(13.0))
             .text_color(Colors::text_primary())
             .child(self.render_toolbar(entries.len(), cx))
+            .children(self.failed_action.map(crate::views::history_error_banner))
             .when(self.filters_expanded, |el| {
                 el.child(self.render_filters(window, cx))
             })

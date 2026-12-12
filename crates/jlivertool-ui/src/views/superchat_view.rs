@@ -21,6 +21,7 @@ pub struct SuperChatView {
     opacity: f32,
     database: Option<Arc<Database>>,
     room_id: Option<u64>,
+    failed_action: Option<&'static str>,
     show_clear_confirm: bool,
     show_archived: bool,
     search_query: String,
@@ -36,6 +37,7 @@ impl SuperChatView {
             opacity: 1.0,
             database: None,
             room_id: None,
+            failed_action: None,
             show_clear_confirm: false,
             show_archived: false,
             search_query: String::new(),
@@ -67,6 +69,8 @@ impl SuperChatView {
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
             if let Err(error) = db.clear_superchats(room_id) {
                 tracing::warn!("Failed to clear SC history: {error}");
+                self.show_clear_confirm = false;
+                self.failed_action = Some("清空");
                 cx.notify();
                 return;
             }
@@ -75,6 +79,7 @@ impl SuperChatView {
     }
 
     pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        self.failed_action = None;
         self.show_clear_confirm = false;
         self.sc_list.clear();
         cx.notify();
@@ -84,6 +89,7 @@ impl SuperChatView {
     pub fn load_from_database(&mut self, db: &Arc<Database>, room_id: u64, cx: &mut Context<Self>) {
         self.database = Some(db.clone());
         self.room_id = Some(room_id);
+        self.failed_action = None;
         self.show_clear_confirm = false;
         self.sc_list.clear();
 
@@ -118,18 +124,20 @@ impl SuperChatView {
 
     /// Toggle archived status for a superchat by ID
     pub fn toggle_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        // Find the entry and toggle its archived status
-        for sc in self.sc_list.iter_mut() {
-            if sc.id == id {
-                sc.archived = !sc.archived;
-
-                // Update in database
-                if let Some(db) = &self.database {
-                    let _ = db.set_superchat_archived(id, sc.archived);
-                }
-                break;
+        let Some(sc) = self.sc_list.iter_mut().find(|sc| sc.id == id) else {
+            return;
+        };
+        let archived = !sc.archived;
+        if let Some(db) = &self.database {
+            if let Err(error) = db.set_superchat_archived(id, archived) {
+                tracing::warn!("Failed to update SC archive state: {error}");
+                self.failed_action = Some(if archived { "归档" } else { "恢复" });
+                cx.notify();
+                return;
             }
         }
+        self.failed_action = None;
+        sc.archived = archived;
 
         // Re-sort the list (archived items at front)
         let mut sorted: Vec<SuperChatMessage> = self.sc_list.drain(..).collect();
@@ -145,14 +153,19 @@ impl SuperChatView {
 
     /// Delete a superchat by ID
     pub fn delete_superchat(&mut self, id: &str, cx: &mut Context<Self>) {
-        // Remove from list
-        self.sc_list.retain(|sc| sc.id != id);
-
-        // Delete from database
+        let Some(index) = self.sc_list.iter().position(|sc| sc.id == id) else {
+            return;
+        };
         if let Some(db) = &self.database {
-            let _ = db.delete_superchat(id);
+            if let Err(error) = db.delete_superchat(id) {
+                tracing::warn!("Failed to delete SC record: {error}");
+                self.failed_action = Some("删除");
+                cx.notify();
+                return;
+            }
         }
-
+        self.failed_action = None;
+        self.sc_list.remove(index);
         cx.notify();
     }
 
@@ -401,6 +414,7 @@ impl Render for SuperChatView {
             .bg(Colors::bg_primary_with_opacity(opacity))
             .text_color(Colors::text_primary())
             .child(self.render_toolbar(window, cx))
+            .children(self.failed_action.map(super::history_error_banner))
             .child(self.render_sc_list(window, cx))
             // Confirmation dialog overlay
             .when(show_confirm, |this| {
@@ -470,8 +484,9 @@ impl Render for SuperChatView {
                                                 .hover(|s| s.opacity(0.8))
                                                 .on_click(cx.listener(
                                                     |this, _event, _window, cx| {
-                                                        this.show_clear_confirm = false;
-                                                        this.clear_all(cx);
+                                                        if this.show_clear_confirm {
+                                                            this.clear_all(cx);
+                                                        }
                                                     },
                                                 ))
                                                 .child("确认"),
@@ -497,18 +512,83 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    #[gpui::test]
-    fn queued_superchat_keeps_the_archived_history_card(cx: &mut TestAppContext) {
-        cx.update(gpui::init);
-        let db = Arc::new(Database::in_memory().unwrap());
-        let sc = SuperChatMessage::from_raw(
+    fn sample_sc() -> SuperChatMessage {
+        SuperChatMessage::from_raw(
             &json!({"data": {
                 "id": 1, "uid": 42, "user_info": {"uname": "小满"},
                 "message": "留言", "price": 30, "start_time": 1, "end_time": 60
             }}),
             7,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn missing_superchat_and_stale_actions_leave_history_intact(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        let sc = sample_sc();
+        let view = cx.new(SuperChatView::new);
+        view.update(cx, |v, cx| {
+            v.add_superchat(sc.clone(), cx);
+            v.toggle_archived(&sc.id, cx);
+            assert!(v.mobile_records().is_empty());
+            v.delete_superchat(&sc.id, cx);
+            assert!(v.sc_list.is_empty());
+
+            db.insert_superchat(&sc).unwrap();
+            db.set_superchat_archived(&sc.id, true).unwrap();
+            v.load_from_database(&db, 7, cx);
+            db.delete_superchat(&sc.id).unwrap();
+            v.toggle_archived(&sc.id, cx);
+            assert_eq!(v.failed_action, Some("恢复"));
+            v.delete_superchat(&sc.id, cx);
+            assert_eq!(v.failed_action, Some("删除"));
+            assert!(v.sc_list[0].archived);
+            assert!(v.mobile_records().is_empty());
+
+            db.insert_superchat(&sc).unwrap();
+            v.load_from_database(&db, 8, cx);
+            v.delete_superchat(&sc.id, cx);
+            assert!(v.failed_action.is_none());
+            assert_eq!(db.get_recent_superchats(7, 1).unwrap().len(), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn read_only_superchat_history_preserves_visible_records_on_failure(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Database::new(file.path()).unwrap();
+        let sc = sample_sc();
+        db.insert_superchat(&sc).unwrap();
+        let uri = format!("file:{}?mode=ro", file.path().display());
+        let read_only = Arc::new(Database::new(uri.as_ref()).unwrap());
+        let view = cx.new(SuperChatView::new);
+        view.update(cx, |v, cx| {
+            v.load_from_database(&read_only, 7, cx);
+            let before = v.mobile_records();
+            v.toggle_archived(&sc.id, cx);
+            assert_eq!(v.failed_action, Some("归档"));
+            v.delete_superchat(&sc.id, cx);
+            assert_eq!(v.failed_action, Some("删除"));
+            v.show_clear_confirm = true;
+            v.clear_all(cx);
+            assert!(!v.show_clear_confirm);
+            assert_eq!(v.failed_action, Some("清空"));
+            assert!(v.mobile_records() == before);
+        });
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        assert!(window.debug_bounds("history-error").is_some());
+        assert!(window.debug_bounds("sc-more-0").is_some());
+    }
+
+    #[gpui::test]
+    fn queued_superchat_keeps_the_archived_history_card(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        let sc = sample_sc();
         assert!(db.insert_superchat(&sc).unwrap());
         db.set_superchat_archived(&sc.id, true).unwrap();
         let view = cx.new(SuperChatView::new);
