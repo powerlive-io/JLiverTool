@@ -53,8 +53,8 @@ pub enum RoomEvent {
     LiveStart,
     LiveEnd,
     ConnectionStatus { connected: bool },
-    RtmpInfo { addr: String, code: String },
-    FaceAuthRequired { qr_url: String },
+    RtmpInfo { login: u64, addr: String, code: String },
+    FaceAuthRequired { login: u64, qr_url: String },
     AudienceListFetched { list: Vec<OnlineGoldRankItem> },
     GuardListFetched {
         list: Vec<GuardListItem>,
@@ -105,6 +105,8 @@ pub enum Event {
 
     /// Login status changed
     LoginStatusChanged {
+        /// Process-local incarnation, not the account UID. Zero is startup.
+        login: u64,
         logged_in: bool,
         user_info: Option<UserInfoData>,
     },

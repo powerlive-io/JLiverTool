@@ -8,6 +8,7 @@ mod menu;
 pub use icon::load_icon;
 pub use menu::{build_menu, MenuIds};
 
+use crate::app::ActionScope;
 use muda::{Menu, MenuEvent};
 use std::sync::mpsc;
 use tray_icon::{TrayIcon, TrayIconBuilder};
@@ -20,10 +21,9 @@ pub enum TrayCommand {
     ToggleWindow,
     /// Open settings window
     OpenSettings,
-    /// Start live streaming (session, area_id)
-    StartLive(u64, u64),
-    /// Stop live streaming (session)
-    StopLive(u64),
+    /// Start live streaming (scope, area_id)
+    StartLive(ActionScope, u64),
+    StopLive(ActionScope),
     /// Toggle click-through mode
     ToggleClickThrough,
     /// Quit the application
@@ -33,7 +33,7 @@ pub enum TrayCommand {
 /// Current state of the tray icon
 #[derive(Debug, Clone, Default)]
 pub struct TrayState {
-    pub room_session: u64,
+    pub scope: ActionScope,
     pub room_id: Option<u64>,
     pub room_title: String,
     pub area_id: u64,
@@ -91,6 +91,10 @@ impl TrayManager {
 
     /// Update the tray state and refresh the menu
     pub fn update_state(&mut self, state: TrayState) {
+        // Native menu events have no scope. Stamp pending clicks before replacing it.
+        if state.scope != self.state.scope {
+            self.process_events();
+        }
         // Preserve click_through state since it's managed by TrayManager
         let click_through = self.state.click_through;
         self.state = state.clone();
@@ -183,7 +187,7 @@ impl TrayManager {
     ///
     /// This should be called periodically to handle menu clicks.
     pub fn process_events(&self) {
-        if let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
             let command = if event.id == self.menu_ids.show_hide.id() {
                 Some(TrayCommand::ToggleWindow)
             } else if event.id == self.menu_ids.settings.id() {
@@ -192,11 +196,11 @@ impl TrayManager {
                 Some(TrayCommand::ToggleClickThrough)
             } else if event.id == self.menu_ids.start_live.id() {
                 self.state.room_id.map(|_| {
-                    TrayCommand::StartLive(self.state.room_session, self.state.area_id)
+                    TrayCommand::StartLive(self.state.scope, self.state.area_id)
                 })
             } else if event.id == self.menu_ids.stop_live.id() {
                 self.state.room_id.map(|_| {
-                    TrayCommand::StopLive(self.state.room_session)
+                    TrayCommand::StopLive(self.state.scope)
                 })
             } else if event.id == self.menu_ids.quit.id() {
                 Some(TrayCommand::Quit)

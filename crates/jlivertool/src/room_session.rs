@@ -1,6 +1,6 @@
 //! One owner for room selection, connection lifetime and room-scoped events.
 
-use super::{handle_message, mock_event, EventSender, MockRng};
+use super::{handle_message, mock_event, EventSender, Login, MockRng};
 use anyhow::{bail, Context, Result};
 use jlivertool_core::{
     bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo},
@@ -10,7 +10,7 @@ use jlivertool_core::{
     types::{default_room_id, Cookies, RoomId},
     BiliApi, ConfigStore,
 };
-use jlivertool_ui::app::RoomCommand;
+use jlivertool_ui::app::{RoomAction, RoomCommand};
 use parking_lot::RwLock;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
@@ -52,7 +52,7 @@ pub(super) struct RoomSession {
     room: RoomId,
     events: EventSender,
     config: Arc<RwLock<ConfigStore>>,
-    api: Arc<RwLock<BiliApi>>,
+    login: watch::Receiver<Login>,
     database: Arc<Database>,
     tts: Arc<TtsManager>,
 }
@@ -61,7 +61,7 @@ impl RoomSession {
     pub fn new(
         events: EventSender,
         config: Arc<RwLock<ConfigStore>>,
-        api: Arc<RwLock<BiliApi>>,
+        login: watch::Receiver<Login>,
         database: Arc<Database>,
         tts: Arc<TtsManager>,
     ) -> Self {
@@ -71,7 +71,7 @@ impl RoomSession {
             room,
             events,
             config,
-            api,
+            login,
             database,
             tts,
         }
@@ -120,7 +120,7 @@ impl RoomSession {
     }
 
     async fn resolve(&self, id: u64) -> Result<(RoomId, Snapshot)> {
-        let api = self.api.read().clone();
+        let api = self.login.borrow().api.clone();
         let init = timeout(LOOKUP_TIMEOUT, api.room_init(id)).await??;
         let room = RoomId::new(init.short_id, init.room_id, init.uid);
         let snapshot = Snapshot::load(&api, &room).await.unwrap_or(Snapshot {
@@ -139,52 +139,53 @@ impl RoomSession {
         let initial = match initial {
             Some(snapshot) => snapshot,
             None => {
-                let api = self.api.read().clone();
-                Snapshot::load(&api, &self.room).await.unwrap_or_default()
+                let Some(snapshot) = follow_login(self.login.clone(), |login| async move {
+                    Snapshot::load(&login.api, &self.room).await.unwrap_or_default()
+                }).await else { return };
+                snapshot
             }
         };
         self.publish_snapshot(initial);
         tokio::select! {
-            _ = self.reconnect() => (),
+            _ = follow_login(self.login.clone(), |login| self.reconnect(login)) => (),
             _ = self.commands(commands) => (),
             _ = self.mock_messages(), if mock => (),
         }
     }
 
-    async fn reconnect(&self) {
+    async fn reconnect(&self, login: Login) {
         let mut delay = INITIAL_DELAY;
+        self.publish(RoomEvent::ConnectionStatus { connected: false });
         loop {
-            let api = self.api.read().clone();
-            if let Err(e) = self.connect(&api, &mut delay).await {
+            if let Err(e) = self.connect(&login, &mut delay).await {
                 warn!(room = self.room.real_id(), "Danmu connection failed: {e}");
             }
             self.publish(RoomEvent::ConnectionStatus { connected: false });
             sleep(delay).await;
             delay = (delay * 2).min(MAX_DELAY);
-            let api = self.api.read().clone();
             // A failed lookup must not overwrite confirmed state with defaults.
-            if let Some(snapshot) = Snapshot::load(&api, &self.room).await {
+            if let Some(snapshot) = Snapshot::load(&login.api, &self.room).await {
                 self.publish_snapshot(snapshot);
             }
         }
     }
 
-    async fn connect(&self, api: &BiliApi, delay: &mut Duration) -> Result<()> {
+    async fn connect(&self, login: &Login, delay: &mut Duration) -> Result<()> {
         let room_id = self.room.real_id();
-        let danmu = timeout(LOOKUP_TIMEOUT, api.get_danmu_info(room_id)).await??;
+        let danmu = timeout(LOOKUP_TIMEOUT, login.api.get_danmu_info(room_id)).await??;
         let host = select_best_danmu_host(&danmu.host_list)
             .await
             .context("No WebSocket host available")?;
-        let cookies = self.config.read().get_cookies();
+        let (uid, buvid) = match login.api.live_identity() {
+            Some((uid, buvid)) => (uid, buvid.to_owned()),
+            None => (0, Cookies::generate_buvid3()),
+        };
         let (ws, mut rx) = BiliWebSocket::new(WsInfo {
             server: format!("wss://{}:{}/sub", host.host, host.wss_port),
             room_id,
-            uid: cookies.as_ref().and_then(Cookies::user_id).unwrap_or(0),
+            uid,
             token: danmu.token,
-            buvid: cookies
-                .map(|c| c.buvid3)
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(Cookies::generate_buvid3),
+            buvid,
         });
 
         // The driver owns the only sender. Drain queued packets before retrying,
@@ -238,15 +239,16 @@ impl RoomSession {
             if session != self.id {
                 continue; // Queued before the UI observed the switch.
             }
-            let api = self.api.read().clone();
             match command {
                 RoomCommand::FetchAudienceList => {
+                    let api = self.login.borrow().api.clone();
                     queries.spawn(async move {
                         let data = api.get_online_gold_rank(room, owner, 1, 50).await?;
                         Ok::<_, anyhow::Error>(RoomEvent::AudienceListFetched { list: data.item })
                     });
                 }
                 RoomCommand::FetchGuardList { page } => {
+                    let api = self.login.borrow().api.clone();
                     queries.spawn(async move {
                         let data = api.get_guard_list(room, owner, page).await?;
                         let mut list = data.top3;
@@ -267,46 +269,48 @@ impl RoomSession {
                         self.publish(RoomEvent::DataClearFailed);
                     }
                 },
-                // Keep user actions ordered. Switching rooms can still interrupt
-                // the request and prevents an old RTMP response from escaping.
-                RoomCommand::SendDanmu(message) => {
-                    if let Err(e) = api.send_danmu(room, &message, 1, 16777215, 25).await {
-                        warn!("Failed to send danmu: {e}");
-                    }
-                }
-                RoomCommand::UpdateRoomTitle(title) => {
-                    if let Err(e) = api.update_room_title(room, &title).await {
-                        warn!("Failed to update room title: {e}");
-                    }
-                }
-                RoomCommand::StopLive => {
-                    if let Err(e) = api.stop_live(room).await {
-                        warn!("Failed to stop live: {e}");
-                    }
-                }
-                RoomCommand::StartLive { area_v2 } => {
-                    if let Err(e) = self.start_live(&api, area_v2).await {
-                        warn!("Failed to start live: {e}");
-                    }
+                // Keep writes ordered, but never retry one with replacement credentials.
+                RoomCommand::Authenticated { login, action } => {
+                    run_action(self.login.clone(), login, |api| self.dispatch(api, login, action)).await;
                 }
             }
         }
     }
 
-    async fn start_live(&self, api: &BiliApi, area: u64) -> Result<()> {
+    async fn dispatch(&self, api: BiliApi, login: u64, action: RoomAction) {
+        let room = self.room.real_id();
+        let result = match action {
+            RoomAction::SendDanmu(message) => api.send_danmu(room, &message, 1, 16777215, 25).await,
+            RoomAction::UpdateRoomTitle(title) => api.update_room_title(room, &title).await,
+            RoomAction::StopLive => api.stop_live(room).await.map(|_| ()),
+            RoomAction::StartLive { area_v2 } => self.start_live(&api, login, area_v2).await,
+        };
+        if let Err(e) = result {
+            warn!("Room action failed: {e}");
+        }
+    }
+
+    async fn start_live(&self, api: &BiliApi, login: u64, area: u64) -> Result<()> {
         let response = api.start_live(self.room.real_id(), area).await?;
+        // Serialize publication with a simultaneous login transition. The UI
+        // also checks the stamp for results already in its queue.
+        let current = self.login.borrow();
+        if current.id != login {
+            return Ok(());
+        }
         if response.code != 0 {
             if let Some(data) = response
                 .data
                 .filter(|d| d.need_face_auth && !d.qr.is_empty())
             {
-                self.publish(RoomEvent::FaceAuthRequired { qr_url: data.qr });
+                self.publish(RoomEvent::FaceAuthRequired { login, qr_url: data.qr });
                 return Ok(());
             }
             bail!("{} (code: {})", response.message, response.code);
         }
         if let Some(rtmp) = response.data.and_then(|d| d.rtmp) {
             self.publish(RoomEvent::RtmpInfo {
+                login,
                 addr: rtmp.addr,
                 code: rtmp.code,
             });
@@ -320,6 +324,41 @@ impl RoomSession {
             sleep(Duration::from_secs(1)).await;
             self.publish(mock_event(&mut rng, sequence));
         }
+    }
+}
+
+/// Subscribe before starting token lookup. A change drops the entire old
+/// attempt (including probes, an established driver or backoff), not the room.
+async fn follow_login<T, F: Future<Output = T>>(
+    mut login: watch::Receiver<Login>,
+    connect: impl Fn(Login) -> F,
+) -> Option<T> {
+    loop {
+        let current = login.borrow_and_update().clone();
+        tokio::select! {
+            biased;
+            changed = login.changed() => if changed.is_err() { return None },
+            result = connect(current) => return Some(result),
+        }
+    }
+}
+
+async fn run_action<F: Future<Output = ()>>(
+    mut login: watch::Receiver<Login>,
+    expected: u64,
+    dispatch: impl FnOnce(BiliApi) -> F,
+) {
+    let api = {
+        let current = login.borrow_and_update();
+        if current.id != expected || current.api.live_identity().is_none() {
+            return;
+        }
+        current.api.clone()
+    };
+    tokio::select! {
+        biased;
+        _ = login.changed() => (),
+        _ = dispatch(api) => (),
     }
 }
 
@@ -360,6 +399,83 @@ mod tests {
     use super::*;
     use std::future::pending;
     use tokio::sync::{mpsc, oneshot};
+
+    fn login(id: u64, uid: Option<u64>) -> Login {
+        let mut api = BiliApi::default();
+        api.set_cookies(uid.map(|uid| Cookies {
+            dede_user_id: uid.to_string(),
+            buvid3: format!("device-{id}"),
+            ..Cookies::default()
+        }));
+        Login { id, api }
+    }
+
+    #[tokio::test]
+    async fn queued_actions_require_the_original_authenticated_incarnation() {
+        let (tx, rx) = watch::channel(login(0, None));
+        let mut sent = vec![];
+        for (id, uid) in [(0, None), (1, Some(10)), (2, Some(20)), (3, Some(10)), (4, None)] {
+            tx.send(login(id, uid)).unwrap();
+            for queued in 0..=id {
+                let sent = &mut sent;
+                run_action(rx.clone(), queued, |api| async move {
+                    let (uid, device) = api.live_identity().unwrap();
+                    sent.push((queued, uid, device.to_owned()));
+                })
+                .await;
+            }
+        }
+        assert_eq!(sent, [
+            (1, 10, "device-1".into()),
+            (2, 20, "device-2".into()),
+            (3, 10, "device-3".into()),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn login_change_cancels_a_write_instead_of_replaying_it() {
+        let (tx, rx) = watch::channel(login(1, Some(10)));
+        let (alive, dropped) = oneshot::channel::<()>();
+        let action = run_action(rx, 1, |_| async move {
+            let _alive = alive;
+            tx.send(login(2, None)).unwrap();
+            pending().await
+        });
+        timeout(Duration::from_secs(1), action).await.unwrap();
+        assert!(dropped.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_follows_changes_during_setup_receive_and_backoff() {
+        let (tx, rx) = watch::channel(login(0, None));
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let started = &started;
+        let connection = follow_login(rx, |login| async move {
+            let (alive, dropped) = oneshot::channel::<()>();
+            let user = login.api.live_identity().map(|(uid, device)| (uid, device.to_owned()));
+            started.send((login.id, user, dropped)).unwrap();
+            let _alive = alive;
+            pending::<()>().await
+        });
+        let changes = async {
+            for (id, uid) in [(0, None), (1, Some(10)), (2, None), (3, Some(10))] {
+                let (actual, user, dropped) = attempts.recv().await.unwrap();
+                assert_eq!(actual, id);
+                assert_eq!(user, uid.map(|uid| (uid, format!("device-{id}"))));
+                if id == 3 {
+                    drop(tx);
+                    assert!(dropped.await.is_err());
+                    break;
+                }
+                tx.send(login(id + 1, (id != 1).then_some(10))).unwrap();
+                assert!(dropped.await.is_err());
+            }
+        };
+        timeout(Duration::from_secs(1), async {
+            let (result, ()) = tokio::join!(connection, changes);
+            assert_eq!(result, None);
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn switch_interrupts_preparation_backoff_and_receive() {

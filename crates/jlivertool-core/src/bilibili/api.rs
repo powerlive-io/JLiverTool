@@ -388,6 +388,12 @@ impl BiliApi {
         self.cookies = cookies;
     }
 
+    /// UID and device ID for the socket using this client's danmu token.
+    pub fn live_identity(&self) -> Option<(u64, &str)> {
+        let cookies = self.cookies.as_ref()?;
+        Some((cookies.user_id().unwrap_or(0), &cookies.buvid3))
+    }
+
     /// Get reference to WBI signer
     pub fn wbi_signer(&self) -> &Arc<WbiSigner> {
         &self.wbi_signer

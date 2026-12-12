@@ -1,5 +1,5 @@
 use super::{DisplayMessage, MainView};
-use crate::app::{RoomCommand, UiCommand};
+use crate::app::{RoomAction, RoomCommand, UiCommand};
 use gpui::component::Root;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use jlivertool_core::events::{Event, RoomEvent};
@@ -189,6 +189,59 @@ fn reconnect_reapplies_live_status_without_clearing_the_feed(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn live_credentials_require_both_sessions_without_resetting_the_feed(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let status = |login, logged_in| {
+        events.send(Event::LoginStatusChanged { login, logged_in, user_info: None }).unwrap();
+    };
+    let credentials = |session, login| {
+        events.send(RoomEvent::RtmpInfo {
+            login, addr: "server".into(), code: "key".into(),
+        }.in_session(session)).unwrap();
+        events.send(RoomEvent::FaceAuthRequired {
+            login, qr_url: "qr".into(),
+        }.in_session(session)).unwrap();
+    };
+    let check = |cx: &mut TestAppContext, expected| {
+        main.update(cx, |m, cx| {
+            m.process_events(cx);
+            assert_eq!(m.setting_view.read(cx).live_credentials_visible(), (expected, expected));
+        });
+        assert_eq!(visible_messages(&main, cx), ["保留"]);
+    };
+    events.send(snapshot(1, 111, 1)).unwrap();
+    let msg = DanmuMessage::from_raw(&json!({"info": [[], "保留", [1, "观众"]]}), None).unwrap();
+    events.send(RoomEvent::NewDanmu(msg).in_session(1)).unwrap();
+    credentials(1, 0);
+    check(cx, false);
+    main.update(cx, |m, cx| m.submit_input("/bye", cx));
+    assert!(commands.try_recv().is_err());
+    status(1, true);
+    credentials(1, 1);
+    check(cx, true);
+    main.update(cx, |m, cx| m.submit_input("/bye", cx));
+    status(2, true);
+    check(cx, false);
+    status(3, true);
+    status(1, true);
+    credentials(1, 1);
+    credentials(0, 3);
+    check(cx, false);
+    credentials(1, 3);
+    check(cx, true);
+    status(4, false);
+    credentials(1, 3);
+    credentials(1, 4);
+    check(cx, false);
+    assert!(matches!(commands.try_recv(), Ok(UiCommand::Room {
+        session: 1, command: RoomCommand::Authenticated { login: 1, action: RoomAction::StopLive }
+    })));
+}
+
+#[gpui::test]
 fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppContext) {
     use jlivertool_core::bilibili::api::QrCodeStatus;
 
@@ -242,11 +295,12 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
     assert!(!main.read_with(window, |view, _| view.logged_in));
 
     // Startup verification can finish while the new account is being looked up.
-    let saved_session = Event::LoginStatusChanged {
+    let saved_session = |login| Event::LoginStatusChanged {
+        login,
         logged_in: true,
         user_info: None,
     };
-    deliver(saved_session.clone(), window);
+    deliver(saved_session(1), window);
     assert!(window.debug_bounds("cancel-qr-btn").is_some());
     assert!(window.debug_bounds("logout-link").is_none());
     assert!(commands.try_recv().is_err());
@@ -260,6 +314,7 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
     // With the same event order, continuing instead must accept the new scan.
     deliver(
         Event::LoginStatusChanged {
+            login: 2,
             logged_in: false,
             user_info: None,
         },
@@ -268,7 +323,7 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
     let current = start(window);
     deliver(generated(current), window);
     deliver(status(current, QrCodeStatus::NeedConfirm), window);
-    deliver(saved_session, window);
+    deliver(saved_session(3), window);
     deliver(status(current, QrCodeStatus::Success), window);
     assert!(matches!(
         commands.try_recv(),
@@ -277,6 +332,7 @@ fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppC
     assert!(window.debug_bounds("cancel-qr-btn").is_none());
     deliver(
         Event::LoginStatusChanged {
+            login: 4,
             logged_in: true,
             user_info: None,
         },
@@ -655,7 +711,7 @@ fn debug_count_appends_independent_local_messages(cx: &mut TestAppContext) {
     });
     assert!(!commands
         .try_iter()
-        .any(|c| matches!(c, UiCommand::Room { command: RoomCommand::SendDanmu(_), .. })));
+        .any(|c| matches!(c, UiCommand::Room { command: RoomCommand::Authenticated { .. }, .. })));
 }
 
 #[gpui::test]
@@ -674,6 +730,8 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
     main.update(window, |view, _| {
         view.room = Some(jlivertool_core::types::RoomId::new(0, 42, 7));
         view.room_session = 12;
+        view.logged_in = true;
+        view.login = 4;
     });
     click(window, "danmu-composer");
     window.simulate_input("/debug sc 按钮测试");
@@ -706,14 +764,17 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
     let sent: Vec<_> = commands
         .try_iter()
         .filter_map(|cmd| match cmd {
-            UiCommand::Room { session, command: RoomCommand::SendDanmu(message) } => Some((session, message)),
-            UiCommand::Room { command: RoomCommand::StopLive | RoomCommand::UpdateRoomTitle(_), .. } => {
+            UiCommand::Room {
+                session,
+                command: RoomCommand::Authenticated { login, action: RoomAction::SendDanmu(message) },
+            } => Some((session, login, message)),
+            UiCommand::Room { command: RoomCommand::Authenticated { .. }, .. } => {
                 panic!("unexpected room command")
             }
             _ => None,
         })
         .collect();
-    assert_eq!(sent, [(12, "今天 / 明天".into())]);
+    assert_eq!(sent, [(12, 4, "今天 / 明天".into())]);
 }
 
 #[gpui::test]
