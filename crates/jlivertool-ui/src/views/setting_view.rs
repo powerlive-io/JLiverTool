@@ -463,11 +463,12 @@ impl SettingView {
     fn request_room(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         let input = &mut self.room_input;
-        input.sequence += 1;
-        input.pending = None;
         input.error = match text.parse::<u64>() {
             Ok(id) if id != 0 && text.bytes().all(|b| b.is_ascii_digit()) => {
-                if self.on_change_room.as_ref().is_some_and(|send| send(input.sequence, id)) {
+                // Only an enqueued request supersedes the backend's current lookup.
+                let next = input.sequence + 1;
+                if self.on_change_room.as_ref().is_some_and(|send| send(next, id)) {
+                    input.sequence = next;
                     input.pending = Some(id);
                     None
                 } else {

@@ -984,6 +984,12 @@ fn room_input_rejects_invalid_ids_and_ignores_superseded_results(cx: &mut TestAp
     assert!(window.debug_bounds("room-error").is_some());
     assert_eq!(main.read_with(window, |m, _| m.room_session), 1);
     let last = submit(window);
+    // A rejected input doesn't cancel the in-flight request.
+    click(window, "room-number");
+    window.simulate_input("x");
+    click(window, "confirm-room-btn");
+    assert!(window.debug_bounds("room-error").is_some());
+    assert!(commands.try_recv().is_err());
     finish(window, last, true);
     finish(window, last, false);
     assert!(window.debug_bounds("room-error").is_none());
