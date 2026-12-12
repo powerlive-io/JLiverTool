@@ -195,8 +195,6 @@ impl MainView {
         let feed = cx.new(|cx| DanmuFeed::new(selected_user.clone(), cx));
 
         // Setup callbacks for setting view
-        let tx_login = command_tx.clone();
-        let tx_logout = command_tx.clone();
         let tx_room = command_tx.clone();
         let tx_opacity = command_tx.clone();
 
@@ -208,13 +206,7 @@ impl MainView {
 
         setting_view.update(cx, |view, _cx| {
             view.set_obs_commands(command_tx.clone());
-            view.on_qr_login(move |_window, _cx| {
-                let _ = tx_login.send(UiCommand::RequestQrLogin);
-            });
-
-            view.on_logout(move |_window, _cx| {
-                let _ = tx_logout.send(UiCommand::RequestLogout);
-            });
+            view.set_login_commands(command_tx.clone());
 
             view.on_change_room(move |room_id, _window, _cx| {
                 let _ = tx_room.send(UiCommand::ChangeRoom(room_id));

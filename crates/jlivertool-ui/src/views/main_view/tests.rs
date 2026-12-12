@@ -34,6 +34,75 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn cancelled_qr_login_cannot_replace_or_complete_a_new_request(cx: &mut TestAppContext) {
+    use jlivertool_core::bilibili::api::QrCodeStatus;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    let deliver = |event, window: &mut VisualTestContext| {
+        events.send(event).unwrap();
+        main.update(window, |view, cx| view.process_events(cx));
+        window.run_until_parked();
+    };
+    let start = |window: &mut VisualTestContext| {
+        click(window, "qr-login-btn");
+        let UiCommand::RequestQrLogin { request_id } = commands.try_recv().unwrap() else {
+            panic!("expected QR login");
+        };
+        request_id
+    };
+    let generated = |request_id| Event::QrCodeGenerated {
+        request_id,
+        url: format!("https://example.com/{request_id}"),
+    };
+    let status = |request_id, status| Event::QrLoginStatus { request_id, status };
+
+    let first = start(window);
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == first
+    ));
+    deliver(generated(first), window);
+    let second = start(window);
+    assert_ne!(first, second);
+    deliver(generated(second), window);
+    deliver(status(second, QrCodeStatus::NeedConfirm), window);
+    click(window, "cancel-qr-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::CancelQrLogin { request_id }) if request_id == second
+    ));
+
+    let current = start(window);
+    deliver(generated(current), window);
+    deliver(status(second, QrCodeStatus::Expired), window);
+    deliver(status(second, QrCodeStatus::Success), window);
+    assert!(window.debug_bounds("cancel-qr-btn").is_some());
+    assert!(commands.try_recv().is_err());
+    assert!(!main.read_with(window, |view, _| view.logged_in));
+
+    deliver(status(current, QrCodeStatus::Success), window);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(UiCommand::ConfirmQrLogin { request_id }) if request_id == current
+    ));
+    assert!(window.debug_bounds("cancel-qr-btn").is_none());
+    deliver(
+        Event::LoginStatusChanged {
+            logged_in: true,
+            user_info: None,
+        },
+        window,
+    );
+    assert!(window.debug_bounds("logout-link").is_some());
+}
+
+#[gpui::test]
 fn obs_settings_pick_the_source_for_the_footer_toggle(cx: &mut TestAppContext) {
     use gpui::{px, size};
     use jlivertool_core::obs::{Mixer, ObsCommand, ObsConnection, ObsState};
