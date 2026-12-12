@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use jlivertool_core::app_log::{app_log_date, LOG_FILENAME};
 use jlivertool_core::feedback::{FeedbackAttachment, FeedbackDiagnostics};
 
 const MAX_SAMPLE_BYTES: u64 = 5 * 1024 * 1024;
@@ -20,7 +21,7 @@ pub(super) fn capture_diagnostics(directory: &Path) -> Option<FeedbackAttachment
 }
 
 fn latest_app_log(directory: &Path) -> Option<PathBuf> {
-    let mut latest: Option<(String, PathBuf)> = None;
+    let mut latest: Option<(chrono::NaiveDate, PathBuf)> = None;
     let mut legacy = None;
     for entry in fs::read_dir(directory).ok()? {
         let entry = entry.ok()?;
@@ -29,7 +30,7 @@ fn latest_app_log(directory: &Path) -> Option<PathBuf> {
             continue;
         };
         let date = app_log_date(filename);
-        if date.is_none() && filename != "jlivertool.log" {
+        if date.is_none() && filename != LOG_FILENAME {
             continue;
         }
         if !entry.file_type().ok()?.is_file() {
@@ -38,36 +39,14 @@ fn latest_app_log(directory: &Path) -> Option<PathBuf> {
         if let Some(date) = date {
             // Daily rolling log names use UTC dates, so filename order is more
             // reliable than modification times (including after a file copy).
-            if latest
-                .as_ref()
-                .is_none_or(|(newest, _)| date > newest.as_str())
-            {
-                latest = Some((date.to_owned(), entry.path()));
+            if latest.as_ref().is_none_or(|(newest, _)| date > *newest) {
+                latest = Some((date, entry.path()));
             }
         } else {
             legacy = Some(entry.path());
         }
     }
     latest.map(|(_, path)| path).or(legacy)
-}
-
-fn app_log_date(filename: &str) -> Option<&str> {
-    let date = filename.strip_prefix("jlivertool.log.")?;
-    let bytes = date.as_bytes();
-    if bytes.len() == 10
-        && bytes.iter().enumerate().all(|(index, byte)| {
-            if index == 4 || index == 7 {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_digit()
-            }
-        })
-        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
-    {
-        Some(date)
-    } else {
-        None
-    }
 }
 
 fn summarize(file: &mut File, snapshot_len: u64) -> io::Result<Option<FeedbackAttachment>> {

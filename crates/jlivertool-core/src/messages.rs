@@ -218,27 +218,16 @@ impl GiftMessage {
     /// Parse a gift message from raw WebSocket body
     pub fn from_raw(body: &Value, room_id: u64) -> Option<Self> {
         let Some(data) = body.get("data") else {
-            warn!(
-                "GiftMessage parse failed: missing `data` field, body={}",
-                body
-            );
+            warn!("SEND_GIFT parse failed: missing `data` field");
             return None;
         };
 
         let Some(uid) = data.get("uid").and_then(|v| v.as_u64()) else {
-            warn!(
-                "GiftMessage parse failed: invalid/missing `uid` (got {:?}), data={}",
-                data.get("uid"),
-                data
-            );
+            warn!("SEND_GIFT parse failed: invalid/missing `uid`");
             return None;
         };
         let Some(uname) = data.get("uname").and_then(|v| v.as_str()) else {
-            warn!(
-                "GiftMessage parse failed: invalid/missing `uname` (got {:?}), data={}",
-                data.get("uname"),
-                data
-            );
+            warn!("SEND_GIFT parse failed: invalid/missing `uname`");
             return None;
         };
 
@@ -283,26 +272,12 @@ impl GiftMessage {
         }
 
         let Some(gift_id) = data.get("giftId").and_then(|v| v.as_u64()) else {
-            warn!(
-                "GiftMessage parse failed: invalid/missing `giftId` \
-                 (giftId={:?}, gift_id={:?}), data keys={:?}, data={}",
-                data.get("giftId"),
-                data.get("gift_id"),
-                data.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
-                data
-            );
+            warn!("SEND_GIFT parse failed: invalid/missing `giftId`");
             return None;
         };
 
         let Some(gift_name) = data.get("giftName").and_then(|v| v.as_str()) else {
-            warn!(
-                "GiftMessage parse failed: invalid/missing `giftName` \
-                 (giftName={:?}, gift_name={:?}), data keys={:?}, data={}",
-                data.get("giftName"),
-                data.get("gift_name"),
-                data.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
-                data
-            );
+            warn!("SEND_GIFT parse failed: invalid/missing `giftName`");
             return None;
         };
 
@@ -356,7 +331,7 @@ impl GiftMessage {
     /// `GiftMessage` per item.
     pub fn from_raw_v2(body: &Value, room_id: u64) -> Vec<Self> {
         let Some(data) = body.get("data") else {
-            warn!("SEND_GIFT_V2 parse failed: missing `data`, body={}", body);
+            warn!("SEND_GIFT_V2 parse failed: missing `data`");
             return Vec::new();
         };
 
@@ -367,11 +342,7 @@ impl GiftMessage {
             .or_else(|| data.pointer("/data/pb").and_then(|v| v.as_str()));
 
         let Some(pb_b64) = pb_b64 else {
-            warn!(
-                "SEND_GIFT_V2 parse failed: missing `pb`, data keys={:?}, data={}",
-                data.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
-                data
-            );
+            warn!("SEND_GIFT_V2 parse failed: missing `pb`");
             return Vec::new();
         };
 
