@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub const APPLY_UPDATE_FLAG: &str = "--apply-update";
 pub const UPDATE_RESULT_FLAG: &str = "--update-result";
+const WINDOW_READY: &[u8] = b"window-ready";
 static HELPER: Mutex<Option<Child>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
@@ -355,16 +356,25 @@ pub fn apply_update(manifest_path: &Path) -> Result<()> {
     };
     let outcome_path = directory.join("result.json");
     std::fs::write(&outcome_path, serde_json::to_vec(&outcome)?)?;
-    if let Err(error) = restart(&manifest.target, &manifest.kind, &outcome_path) {
-        if matches!(
+    let protocol = if outcome.error.is_some() {
+        StartupProtocol::WindowReady // Installation failed; restarting the current application.
+    } else {
+        StartupProtocol::for_release(&manifest.version)
+    };
+    if let Err(error) = restart(&manifest, &outcome_path, protocol) {
+        let retry_protocol = if matches!(
             manifest.kind,
             InstallKind::MacBundle | InstallKind::PortableBinary
         ) {
             restore_backup(directory, &manifest.target)?;
-        }
+            // The restored application is the one this helper was copied from.
+            StartupProtocol::WindowReady
+        } else {
+            protocol
+        };
         outcome.error = Some(format!("更新后启动失败：{error:#}"));
         std::fs::write(&outcome_path, serde_json::to_vec(&outcome)?)?;
-        restart(&manifest.target, &manifest.kind, &outcome_path)?;
+        restart(&manifest, &outcome_path, retry_protocol)?;
     }
     cleanup(directory);
     Ok(())
@@ -477,13 +487,38 @@ fn install_windows(manifest: &Manifest) -> Result<()> {
     .context("安装更新失败或已取消授权")
 }
 
-fn restart(target: &Path, kind: &InstallKind, outcome: &Path) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum StartupProtocol {
+    Legacy,
+    WindowReady,
+}
+
+impl StartupProtocol {
+    fn for_release(version: &str) -> Self {
+        // Through 3.4.0 releases either ignored --update-result or wrote
+        // "started" while parsing it. Neither demonstrates window readiness.
+        if semver::Version::parse(version).is_ok_and(|v| v <= semver::Version::new(3, 4, 0)) {
+            Self::Legacy
+        } else {
+            Self::WindowReady
+        }
+    }
+}
+
+fn restart(manifest: &Manifest, outcome: &Path, protocol: StartupProtocol) -> Result<()> {
+    let ack = outcome.parent().context("更新目录无效")?.join("ack");
+    // A failed attempt and its rollback share the result directory.
+    if let Err(error) = std::fs::remove_file(&ack) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
     // Start the bundle's executable directly so startup failure can be observed.
     // NSBundle still identifies the containing .app when launched this way.
-    let executable = if *kind == InstallKind::MacBundle {
-        target.join("Contents/MacOS/jlivertool")
+    let executable = if manifest.kind == InstallKind::MacBundle {
+        manifest.target.join("Contents/MacOS/jlivertool")
     } else {
-        target.to_path_buf()
+        manifest.target.clone()
     };
     let mut command = Command::new(executable);
     command
@@ -498,31 +533,53 @@ fn restart(target: &Path, kind: &InstallKind, outcome: &Path) -> Result<()> {
             .env_remove("APPDIR")
             .env_remove("OWD");
     }
-    let mut child = command.spawn().context("无法重新启动应用")?;
-    let ack = outcome.parent().context("更新目录无效")?.join("ack");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let child = command.spawn().context("无法重新启动应用")?;
+    let timeout = match protocol {
+        StartupProtocol::Legacy => Duration::from_secs(3),
+        StartupProtocol::WindowReady => Duration::from_secs(60),
+    };
+    wait_for_startup(child, &ack, protocol, timeout)
+}
+
+fn wait_for_startup(
+    mut child: Child,
+    ack: &Path,
+    protocol: StartupProtocol,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
-        if ack.is_file() {
+        let status = child.try_wait()?;
+        if let Some(status) = status {
+            ensure!(status.success(), "应用在完成启动前退出 ({status})");
+        }
+        if std::fs::read(ack).is_ok_and(|contents| contents == WINDOW_READY) {
             return Ok(());
         }
-        ensure!(child.try_wait()?.is_none(), "应用在完成启动前退出");
+        ensure!(status.is_none(), "应用在完成启动前退出");
         if Instant::now() >= deadline {
-            // Releases predating the updater ignore --update-result. An app
-            // still running after the startup grace period is accepted too.
-            return Ok(());
+            if protocol == StartupProtocol::Legacy {
+                return Ok(());
+            }
+            // Do not replace a running executable or start a second instance.
+            child.kill()?;
+            child.wait()?;
+            bail!("等待应用确认主窗口启动超时");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Acknowledge that the new process can run; the helper then removes its backup.
+/// Reading the result does not authorize the helper to delete its backup.
 pub fn read_outcome(path: &Path) -> Result<InstallOutcome> {
-    let outcome = serde_json::from_slice(&std::fs::read(path)?)?;
-    std::fs::write(
-        path.parent().context("更新目录无效")?.join("ack"),
-        b"started",
-    )?;
-    Ok(outcome)
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+/// Call only once the main window has opened, including after a rollback.
+pub fn acknowledge_startup(path: &Path) -> Result<()> {
+    let ack = path.parent().context("更新目录无效")?.join("ack");
+    std::fs::write(ack, WINDOW_READY)?;
+    Ok(())
 }
 
 fn cleanup(directory: &Path) {
@@ -609,6 +666,35 @@ mod tests {
             asset.browser_download_url = url.into();
             assert!(select_asset(&[asset], &InstallKind::MacBundle, "aarch64").is_err());
         }
+    }
+
+    #[test]
+    fn reading_outcome_does_not_confirm_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("result.json");
+        let ack = directory.path().join("ack");
+        std::fs::write(
+            &path,
+            br#"{"version":"9.0.0","release_url":"","error":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(read_outcome(&path).unwrap().version, "9.0.0");
+        assert!(!ack.exists());
+        acknowledge_startup(&path).unwrap();
+        assert_eq!(std::fs::read(ack).unwrap(), WINDOW_READY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unconfirmed_startup_times_out_instead_of_accepting_a_live_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let ack = directory.path().join("ack");
+        std::fs::write(&ack, b"started").unwrap();
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let error = wait_for_startup(child, &ack, StartupProtocol::WindowReady, Duration::ZERO)
+            .unwrap_err();
+        assert!(error.to_string().contains("超时"));
     }
 
     #[test]
