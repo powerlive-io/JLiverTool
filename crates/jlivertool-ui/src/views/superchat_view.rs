@@ -45,6 +45,10 @@ impl SuperChatView {
     }
 
     pub fn add_superchat(&mut self, sc: SuperChatMessage, cx: &mut Context<Self>) {
+        // Room history can include a live insert before its queued event arrives.
+        if self.sc_list.iter().any(|record| record.id == sc.id) {
+            return;
+        }
         let should_auto_scroll = self.is_at_bottom();
 
         self.sc_list.push_back(sc);
@@ -492,6 +496,30 @@ mod tests {
     use jlivertool_core::{database::Database, messages::SuperChatMessage};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[gpui::test]
+    fn queued_superchat_keeps_the_archived_history_card(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let db = Arc::new(Database::in_memory().unwrap());
+        let sc = SuperChatMessage::from_raw(
+            &json!({"data": {
+                "id": 1, "uid": 42, "user_info": {"uname": "小满"},
+                "message": "留言", "price": 30, "start_time": 1, "end_time": 60
+            }}),
+            7,
+        )
+        .unwrap();
+        assert!(db.insert_superchat(&sc).unwrap());
+        db.set_superchat_archived(&sc.id, true).unwrap();
+        let view = cx.new(SuperChatView::new);
+        view.update(cx, |v, cx| {
+            v.load_from_database(&db, 7, cx);
+            v.add_superchat(sc, cx);
+            assert_eq!(v.sc_list.len(), 1);
+            assert!(v.sc_list[0].archived);
+            assert!(v.mobile_records().is_empty());
+        });
+    }
 
     #[gpui::test]
     fn record_card_repaints_both_tier_surfaces_when_opacity_changes(cx: &mut TestAppContext) {

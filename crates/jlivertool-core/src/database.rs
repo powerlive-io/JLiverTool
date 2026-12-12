@@ -325,16 +325,17 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a superchat message
-    pub fn insert_superchat(&self, sc: &SuperChatMessage) -> Result<()> {
+    /// Returns false for a replay, leaving the original row and local archive state intact.
+    pub fn insert_superchat(&self, sc: &SuperChatMessage) -> Result<bool> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO superchats (
+        let inserted = conn.execute(
+            "INSERT INTO superchats (
                 id, room_id, sender_uid, sender_uname, sender_face,
                 medal_level, medal_name,
                 message, price, start_time, end_time,
                 background_color, background_bottom_color, timestamp
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO NOTHING",
             params![
                 sc.id,
                 sc.room as i64,
@@ -352,7 +353,7 @@ impl Database {
                 sc.timestamp,
             ],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     /// Get recent gifts for a room
@@ -903,6 +904,32 @@ mod tests {
     fn test_database_creation() {
         let db = Database::in_memory().unwrap();
         assert!(db.get_recent_gifts(12345, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn superchat_replay_preserves_original_and_local_archive() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut sc = SuperChatMessage::from_raw(
+            &serde_json::json!({"data": {
+                "id": 1, "uid": 42, "user_info": {"uname": "小满"},
+                "message": "original", "price": 30, "start_time": 1, "end_time": 60
+            }}),
+            7,
+        )
+        .unwrap();
+        assert!(db.insert_superchat(&sc)?);
+        assert!(!db.insert_superchat(&sc)?);
+        db.set_superchat_archived(&sc.id, true)?;
+        sc.message = "replay".into();
+        assert!(!db.insert_superchat(&sc)?);
+        let history = db.get_recent_superchats(7, 10)?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].message, "original");
+        assert!(history[0].archived);
+
+        sc.id = "2".into();
+        assert!(db.insert_superchat(&sc)?);
+        Ok(())
     }
 
     #[test]
