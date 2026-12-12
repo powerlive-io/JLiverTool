@@ -67,12 +67,19 @@ pub enum RoomEvent {
     RtmpInfo { login: u64, addr: String, code: String },
     FaceAuthRequired { login: u64, qr_url: String },
     ActionFinished { login: u64, operation: RoomOperation, success: bool },
-    AudienceListFetched { list: Vec<OnlineGoldRankItem> },
+    AudienceListFetched {
+        request_id: u64,
+        list: Vec<OnlineGoldRankItem>,
+    },
+    AudienceListFailed { request_id: u64 },
     GuardListFetched {
+        request_id: u64,
         list: Vec<GuardListItem>,
         total: u32,
         page: u32,
+        total_pages: u32,
     },
+    GuardListFailed { request_id: u64, page: u32 },
     DataCleared,
     DataClearFailed,
     Warning(WarningMessage),
@@ -301,7 +308,9 @@ impl EventBus {
                 RoomEvent::FaceAuthRequired { .. } => "face_auth_required",
                 RoomEvent::ActionFinished { .. } => "room_action_finished",
                 RoomEvent::AudienceListFetched { .. } => "audience_list_fetched",
+                RoomEvent::AudienceListFailed { .. } => "audience_list_failed",
                 RoomEvent::GuardListFetched { .. } => "guard_list_fetched",
+                RoomEvent::GuardListFailed { .. } => "guard_list_failed",
                 RoomEvent::DataCleared => "data_cleared",
                 RoomEvent::DataClearFailed => "data_clear_failed",
                 RoomEvent::Warning(_) => "warning",
@@ -355,7 +364,9 @@ pub enum EventType {
     RequestLogout,
     UserInfoFetched,
     AudienceListFetched,
+    AudienceListFailed,
     GuardListFetched,
+    GuardListFailed,
 }
 
 impl EventType {
@@ -384,7 +395,9 @@ impl EventType {
             Self::RequestLogout => "request_logout",
             Self::UserInfoFetched => "user_info_fetched",
             Self::AudienceListFetched => "audience_list_fetched",
+            Self::AudienceListFailed => "audience_list_failed",
             Self::GuardListFetched => "guard_list_fetched",
+            Self::GuardListFailed => "guard_list_failed",
         }
     }
 }

@@ -51,8 +51,8 @@ impl RoomAction {
 #[derive(Debug)]
 pub enum RoomCommand {
     Authenticated { login: u64, action: RoomAction },
-    FetchAudienceList,
-    FetchGuardList { page: u32 },
+    FetchAudienceList { request_id: u64 },
+    FetchGuardList { request_id: u64, page: u32 },
     ClearAllData,
 }
 
