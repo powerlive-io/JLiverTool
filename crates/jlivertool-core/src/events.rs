@@ -22,6 +22,8 @@ pub enum RoomEvent {
         title: String,
         live_status: u8,
         area_id: u64,
+        /// Inclusive SQLite boundary; newer rows arrive via NewDanmu.
+        danmu_high_water: i64,
     },
 
     /// Online count updated

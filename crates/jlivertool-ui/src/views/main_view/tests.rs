@@ -34,11 +34,16 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn snapshot(session: u64, room: u64, live_status: u8) -> Event {
+    snapshot_at(session, room, live_status, 0)
+}
+
+fn snapshot_at(session: u64, room: u64, live_status: u8, danmu_high_water: i64) -> Event {
     RoomEvent::UpdateRoom {
         room_id: jlivertool_core::types::RoomId::new(0, room, room + 100),
         title: format!("room {room}"),
         live_status,
         area_id: room,
+        danmu_high_water,
     }
     .in_session(session)
 }
@@ -778,6 +783,53 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
 }
 
 #[gpui::test]
+fn room_entry_restores_only_rows_before_queued_live_danmus(cx: &mut TestAppContext) {
+    use jlivertool_core::database::Database;
+    use std::sync::Arc;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, _) = mpsc::channel();
+    let db = Arc::new(Database::in_memory().unwrap());
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.clone());
+        main
+    });
+    let message = |text: &str| {
+        DanmuMessage::from_raw(&json!({"info": [[], text, [42, "小满"]]}), None).unwrap()
+    };
+    let repeated = message("同一条");
+    db.insert_danmu(123, &repeated).unwrap();
+    let update = |status| {
+        let boundary = db.danmu_high_water_mark().unwrap();
+        events.send(snapshot_at(1, 123, status, boundary)).unwrap();
+    };
+    let send = |msg| events.send(RoomEvent::NewDanmu(msg).in_session(1)).unwrap();
+    update(0);
+    send(message("仅实时"));
+    // Both writes commit before GPUI drains UpdateRoom. Neither is a replay.
+    for _ in 0..2 {
+        db.insert_danmu(123, &repeated).unwrap();
+        send(repeated.clone());
+    }
+    main.update(cx, |m, cx| m.process_events(cx));
+    let expected = ["同一条", "仅实时", "同一条", "同一条"];
+    assert_eq!(visible_messages(&main, cx), expected);
+
+    // A same-room refresh must preserve even rows that aren't in SQLite.
+    update(1);
+    main.update(cx, |m, cx| m.process_events(cx));
+    assert_eq!(visible_messages(&main, cx), expected);
+    let phone = main.read_with(cx, |m, cx| m.feed.read(cx).snapshot("dark".into()));
+    let contents = phone.rows.iter().map(|(_, row)| match row.as_ref() {
+        DisplayMessage::Danmu(msg) => msg.content.as_str(),
+        _ => panic!("expected a danmu"),
+    });
+    assert_eq!(contents.collect::<Vec<_>>(), expected);
+}
+
+#[gpui::test]
 fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext) {
     use jlivertool_core::database::Database;
 
@@ -810,7 +862,8 @@ fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext
         log_level: "info".into(),
         auto_update_check: false,
     }).unwrap();
-    events.send(snapshot(1, 123, 1)).unwrap();
+    let boundary = db.danmu_high_water_mark().unwrap();
+    events.send(snapshot_at(1, 123, 1, boundary)).unwrap();
     let main = cx.new(|cx| {
         let mut main = MainView::new(rx, tx, Default::default(), cx);
         main.set_database(db.into());

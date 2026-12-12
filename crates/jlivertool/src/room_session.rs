@@ -82,11 +82,17 @@ impl RoomSession {
     }
 
     fn publish_snapshot(&self, snapshot: Snapshot) {
+        // Capture before publishing: live inserts can outrun the UI event queue.
+        let danmu_high_water = self.database.danmu_high_water_mark().unwrap_or_else(|e| {
+            warn!("Skipping danmu history: {e}");
+            0
+        });
         self.publish(RoomEvent::UpdateRoom {
             room_id: self.room.clone(),
             title: snapshot.title,
             live_status: snapshot.live_status,
             area_id: snapshot.area_id,
+            danmu_high_water,
         });
     }
 
