@@ -745,6 +745,9 @@ impl EntryEffectMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomChangeMessage {
     pub title: String,
+    /// Some ROOM_CHANGE packets only carry area names.
+    #[serde(default)]
+    pub area_id: Option<u64>,
     pub area_name: String,
     pub parent_area_name: String,
 }
@@ -754,6 +757,9 @@ impl RoomChangeMessage {
         let data = body.get("data")?;
 
         Some(Self {
+            area_id: data
+                .get("area_id")
+                .and_then(|id| id.as_u64().or_else(|| id.as_str()?.parse().ok())),
             title: data
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -770,6 +776,21 @@ impl RoomChangeMessage {
                 .unwrap_or("")
                 .to_string(),
         })
+    }
+}
+
+#[test]
+fn room_change_area_is_independent_of_title() {
+    use serde_json::json;
+    for (data, expected) in [
+        (json!({"area_id": 42}), Some(42)),
+        (json!({"area_id": "42", "title": null}), Some(42)),
+        (json!({"area_id": -1}), None),
+        (json!({"area_name": "音乐"}), None),
+    ] {
+        let change = RoomChangeMessage::from_raw(&json!({"data": data})).unwrap();
+        assert_eq!(change.area_id, expected);
+        assert!(change.title.is_empty());
     }
 }
 

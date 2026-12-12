@@ -1338,6 +1338,7 @@ fn handle_message(
     cmd: &str,
     body: &serde_json::Value,
     room_id: u64,
+    login: u64,
     session: &RoomSession,
     database: &Arc<Database>,
     tts_manager: &Arc<TtsManager>,
@@ -1431,7 +1432,7 @@ fn handle_message(
                     "Room changed: title={}, area={}/{}",
                     room_change.title, room_change.parent_area_name, room_change.area_name
                 );
-                session.publish(RoomEvent::RoomChange(room_change));
+                session.publish_room_change(login, RoomEvent::RoomChange(room_change));
             }
         }
         "ONLINE_RANK_COUNT" | "ONLINE_RANK_V2" => {
@@ -1440,10 +1441,10 @@ fn handle_message(
             }
         }
         "LIVE" => {
-            session.publish(RoomEvent::LiveStart);
+            session.publish_room_change(login, RoomEvent::LiveStart);
         }
         "PREPARING" => {
-            session.publish(RoomEvent::LiveEnd);
+            session.publish_room_change(login, RoomEvent::LiveEnd);
         }
         "WARNING" => {
             if let Some(warning) = WarningMessage::from_raw(body) {

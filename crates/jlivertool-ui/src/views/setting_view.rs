@@ -770,7 +770,6 @@ impl SettingView {
     }
 
     pub fn set_rtmp_info(&mut self, addr: String, code: String, cx: &mut Context<Self>) {
-        self.is_live = true;
         self.rtmp_info = Some(RtmpInfo { addr, code });
         cx.notify();
     }
@@ -791,6 +790,11 @@ impl SettingView {
     #[cfg(test)]
     pub(crate) fn live_credentials_visible(&self) -> (bool, bool) {
         (self.rtmp_info.is_some(), self.show_face_auth_dialog)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn room_metadata(&self) -> (&str, u64, bool) {
+        (&self.room_title, self.area_id, self.is_live)
     }
 
     /// Update login status
@@ -1308,22 +1312,33 @@ impl SettingView {
 
         let input_state = state.read(cx).input.clone();
 
-        // Create title input state using keyed state (same pattern as room input)
+        // Follow remote changes only while the editor still contains the
+        // previous confirmed title. Never turn a draft into another owner's.
         struct TitleInputWrapper {
             input: Entity<gpui::component::input::InputState>,
+            confirmed: String,
         }
 
+        let key = format!("room-title-input-state-{}-{}", self.scope.session, self.scope.login);
         let title_state =
-            window.use_keyed_state(SharedString::from(format!("room-title-input-state-{current_room_id:?}")), cx, |window, cx| {
+            window.use_keyed_state(SharedString::from(key), cx, |window, cx| {
                 let input = cx.new(|cx| {
                     gpui::component::input::InputState::new(window, cx)
                         .placeholder("输入直播间标题...")
                         .default_value(current_title.clone())
                 });
 
-                TitleInputWrapper { input }
+                TitleInputWrapper { input, confirmed: current_title.clone() }
             });
 
+        if title_state.read(cx).confirmed != current_title {
+            title_state.update(cx, |state, cx| {
+                if state.input.read(cx).text().to_string() == state.confirmed {
+                    state.input.update(cx, |input, cx| input.set_value(&current_title, window, cx));
+                }
+                state.confirmed = current_title;
+            });
+        }
         let title_input_state = title_state.read(cx).input.clone();
 
         self.render_section_card(
@@ -1412,7 +1427,7 @@ impl SettingView {
                                             .w_full()
                                             .gap_2()
                                             .items_center()
-                                            .child(div().flex_1().child(
+                                            .child(div().flex_1().debug_selector(|| "room-title".into()).child(
                                                 gpui::component::input::Input::new(&title_input_state).cleanable(true),
                                             ))
                                             .child({
@@ -1421,6 +1436,7 @@ impl SettingView {
                                                 let callback = on_room_title_change.clone();
                                                 div()
                                                     .id("update-title-btn")
+                                                    .debug_selector(|| "update-title-btn".into())
                                                     .px_4()
                                                     .py(px(7.0))
                                                     .rounded_md()
@@ -1449,7 +1465,6 @@ impl SettingView {
         let on_stop_live = self.on_stop_live.clone();
         let rtmp_info = self.rtmp_info.as_ref();
         let scope = self.scope;
-        let area_id = self.area_id;
         let is_live = self.is_live;
 
         self.render_section_card(
@@ -1525,6 +1540,7 @@ impl SettingView {
                                 .child(
                                     div()
                                         .id("start-live-btn")
+                                        .debug_selector(|| "start-live-btn".into())
                                         .flex_1()
                                         .px_4()
                                         .py(px(10.0))
@@ -1581,7 +1597,7 @@ impl SettingView {
                                         )
                                         .child("开始直播")
                                         .on_click(cx.listener(move |view, _, window, cx| {
-                                            if scope == view.scope && !on_start_live.as_ref().is_some_and(|cb| cb(scope, area_id, window, cx)) {
+                                            if scope == view.scope && !on_start_live.as_ref().is_some_and(|cb| cb(scope, view.area_id, window, cx)) {
                                                 view.finish_action(RoomOperation::StartLive, false, cx);
                                             }
                                         })),

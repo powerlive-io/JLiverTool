@@ -3,7 +3,7 @@
 use super::{handle_message, mock_event, EventSender, Login, MockRng};
 use anyhow::{bail, Context, Result};
 use jlivertool_core::{
-    bilibili::api::GuardListData,
+    bilibili::api::{GuardListData, StartLiveResponse},
     bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo},
     database::Database,
     events::{ClearScope, Event, RoomEvent},
@@ -86,16 +86,37 @@ struct Snapshot {
 impl Snapshot {
     async fn load(api: &BiliApi, room: &RoomId) -> Option<Self> {
         match timeout(LOOKUP_TIMEOUT, api.get_room_info(room.real_id())).await {
-            Ok(Ok(info)) => Some(Self {
+            Ok(Ok(info)) if info.room_id == room.real_id() => Some(Self {
                 title: info.title,
                 live_status: info.live_status,
                 area_id: info.area_id,
             }),
+            Ok(Ok(_)) => {
+                warn!("Ignoring room info for a different room");
+                None
+            }
             error => {
                 warn!("Failed to get room info: {error:?}");
                 None
             }
         }
+    }
+}
+
+/// Expected fields from recent writes and socket announcements. A title/area
+/// packet must not cancel a pending live check, or vice versa.
+#[derive(Clone, Default)]
+struct Refresh {
+    live: Option<bool>,
+    title: Option<String>,
+    area_id: Option<u64>,
+}
+
+impl Refresh {
+    fn matches(&self, snapshot: &Snapshot) -> bool {
+        self.live.is_none_or(|live| (snapshot.live_status == 1) == live)
+            && self.title.as_ref().is_none_or(|title| snapshot.title == *title)
+            && self.area_id.is_none_or(|area| snapshot.area_id == area)
     }
 }
 
@@ -105,6 +126,7 @@ pub(super) struct RoomSession {
     events: EventSender,
     config: Arc<RwLock<ConfigStore>>,
     login: watch::Receiver<Login>,
+    refresh: watch::Sender<Option<Refresh>>,
     database: Arc<Database>,
     tts: Arc<TtsManager>,
 }
@@ -124,6 +146,7 @@ impl RoomSession {
             events,
             config,
             login,
+            refresh: watch::Sender::new(None),
             database,
             tts,
         }
@@ -131,6 +154,61 @@ impl RoomSession {
 
     pub fn publish(&self, event: RoomEvent) {
         let _ = self.events.send(event.in_session(self.id));
+    }
+
+    pub fn publish_room_change(&self, login: u64, event: RoomEvent) {
+        let current = self.login.borrow();
+        if current.id != login {
+            return;
+        }
+        self.refresh.send_if_modified(|pending| {
+            match &event {
+                RoomEvent::LiveStart => pending.get_or_insert_default().live = Some(true),
+                RoomEvent::LiveEnd => pending.get_or_insert_default().live = Some(false),
+                RoomEvent::RoomChange(change) => {
+                    // An explicit ID needs no lookup by itself. If another
+                    // lookup is pending, supersede it with the latest values.
+                    if pending.is_none() && change.area_id.is_some() {
+                        return false;
+                    }
+                    let request = pending.get_or_insert_default();
+                    request.area_id = change.area_id;
+                    if !change.title.is_empty() {
+                        request.title = Some(change.title.clone());
+                    }
+                }
+                _ => return false,
+            }
+            true
+        });
+        self.publish(event);
+    }
+
+    // Polled alongside the socket and commands in serve. A new request
+    // cancels the read, and a room switch drops the whole loop.
+    async fn refresh_metadata(&self, login: &Login) {
+        let mut requests = self.refresh.subscribe();
+        loop {
+            let request = match requests.wait_for(Option::is_some).await {
+                Ok(request) => request.clone().expect("pending refresh"),
+                Err(_) => return,
+            };
+            let snapshot = tokio::select! {
+                biased;
+                _ = requests.changed() => continue,
+                snapshot = readback(request, || Snapshot::load(&login.api, &self.room)) => snapshot,
+            };
+            self.refresh.send_replace(None);
+            let current = self.login.borrow();
+            if let Some(snapshot) = snapshot.filter(|_| current.id == login.id) {
+                self.publish(RoomEvent::RoomMetadata {
+                    login: login.id,
+                    title: snapshot.title,
+                    live_status: snapshot.live_status,
+                    area_id: snapshot.area_id,
+                });
+            }
+        }
     }
 
     fn publish_snapshot(&self, snapshot: Snapshot) {
@@ -162,7 +240,7 @@ impl RoomSession {
                 self.serve(initial, &mut commands, mock),
             )
             .await;
-            let Some((room, snapshot)) = next else { return };
+            let Some((room, login, snapshot)) = next else { return };
             if room.real_id() != self.room.real_id() {
                 self.tts.room_changed();
             }
@@ -176,66 +254,84 @@ impl RoomSession {
                 room = self.room.real_id(),
                 "Switched room"
             );
-            initial = Some(snapshot);
+            initial = Some((login, snapshot));
         }
     }
 
-    async fn resolve(&self, request_id: u64, id: u64) -> Result<(RoomId, Snapshot)> {
-        let result = self.lookup(id).await;
+    async fn resolve(&self, request_id: u64, id: u64) -> Result<(RoomId, u64, Snapshot)> {
+        let result = follow_login(self.login.clone(), |login| self.lookup(login, id))
+            .await
+            .context("Login channel closed")?;
         let _ = self.events.send(Event::RoomSwitchFinished { request_id, success: result.is_ok() });
         result
     }
 
-    async fn lookup(&self, id: u64) -> Result<(RoomId, Snapshot)> {
+    async fn lookup(&self, login: Login, id: u64) -> Result<(RoomId, u64, Snapshot)> {
         anyhow::ensure!(id != 0, "Invalid room ID");
-        let api = self.login.borrow().api.clone();
-        let init = timeout(LOOKUP_TIMEOUT, api.room_init(id)).await??;
+        let init = timeout(LOOKUP_TIMEOUT, login.api.room_init(id)).await??;
         anyhow::ensure!(init.room_id != 0, "Invalid resolved room ID");
         let room = RoomId::new(init.short_id, init.room_id, init.uid);
-        let snapshot = Snapshot::load(&api, &room).await.unwrap_or(Snapshot {
+        let snapshot = Snapshot::load(&login.api, &room).await.unwrap_or(Snapshot {
             live_status: init.live_status,
             ..Default::default()
         });
-        Ok((room, snapshot))
+        Ok((room, login.id, snapshot))
     }
 
     async fn serve(
         &self,
-        initial: Option<Snapshot>,
+        mut initial: Option<(u64, Snapshot)>,
         commands: &mut UnboundedReceiver<(u64, RoomCommand)>,
         mock: bool,
     ) {
-        let initial = match initial {
-            Some(snapshot) => snapshot,
-            None => {
-                let Some(snapshot) = follow_login(self.login.clone(), |login| async move {
-                    Snapshot::load(&login.api, &self.room).await.unwrap_or_default()
+        let initial_login = loop {
+            let (id, snapshot) = if let Some(initial) = initial.take() {
+                initial
+            } else {
+                let Some(initial) = follow_login(self.login.clone(), |login| async move {
+                    (login.id, Snapshot::load(&login.api, &self.room).await.unwrap_or_default())
                 }).await else { return };
-                snapshot
+                initial
+            };
+            let current = self.login.borrow();
+            if current.id == id {
+                self.publish_snapshot(snapshot);
+                break id;
             }
         };
-        self.publish_snapshot(initial);
+        self.refresh.send_replace(None);
         tokio::select! {
-            _ = follow_login(self.login.clone(), |login| self.reconnect(login)) => (),
+            _ = follow_login(self.login.clone(), |login| async move {
+                if login.id != initial_login {
+                    self.refresh.send_replace(Some(Refresh::default()));
+                }
+                tokio::select! {
+                    _ = self.reconnect(&login) => (),
+                    _ = self.refresh_metadata(&login) => (),
+                }
+            }) => (),
             _ = self.commands(commands) => (),
             _ = self.mock_messages(), if mock => (),
         }
     }
 
-    async fn reconnect(&self, login: Login) {
+    async fn reconnect(&self, login: &Login) {
         let mut delay = INITIAL_DELAY;
         self.publish(RoomEvent::ConnectionStatus { connected: false });
         loop {
-            if let Err(e) = self.connect(&login, &mut delay).await {
+            if let Err(e) = self.connect(login, &mut delay).await {
                 warn!(room = self.room.real_id(), "Danmu connection failed: {e}");
             }
             self.publish(RoomEvent::ConnectionStatus { connected: false });
             sleep(delay).await;
             delay = (delay * 2).min(MAX_DELAY);
-            // A failed lookup must not overwrite confirmed state with defaults.
-            if let Some(snapshot) = Snapshot::load(&login.api, &self.room).await {
-                self.publish_snapshot(snapshot);
-            }
+            self.refresh.send_if_modified(|pending| {
+                if pending.is_some() {
+                    return false;
+                }
+                *pending = Some(Refresh::default());
+                true
+            });
         }
     }
 
@@ -274,7 +370,7 @@ impl RoomSession {
                     }
                     WsEvent::Message(body) => {
                         if let Some(cmd) = body.get("cmd").and_then(|v| v.as_str()) {
-                            handle_message(cmd, &body, room_id, self, &self.database, &self.tts);
+                            handle_message(cmd, &body, room_id, login.id, self, &self.database, &self.tts);
                         }
                     }
                     // The driver returns the same error to the reconnect loop.
@@ -351,39 +447,59 @@ impl RoomSession {
 
     async fn dispatch(&self, api: BiliApi, login: u64, action: RoomAction) {
         let room = self.room.real_id();
-        let operation = action.operation();
-        let result = match action {
-            RoomAction::SendDanmu { message, .. } => api.send_danmu(room, &message, 1, 16777215, 25).await,
-            RoomAction::UpdateRoomTitle(title) => api.update_room_title(room, &title).await,
-            RoomAction::StopLive => api.stop_live(room).await.map(|_| ()),
-            RoomAction::StartLive { area_v2 } => self.start_live(&api, login, area_v2).await,
+        let result = match &action {
+            RoomAction::SendDanmu { message, .. } => {
+                api.send_danmu(room, message, 1, 16777215, 25).await.map(|_| None)
+            }
+            RoomAction::UpdateRoomTitle(title) => {
+                api.update_room_title(room, title).await.map(|_| None)
+            }
+            RoomAction::StopLive => api.stop_live(room).await.map(|_| None),
+            RoomAction::StartLive { area_v2 } => api.start_live(room, *area_v2).await.map(Some),
         };
+        self.finish_action(login, action, result);
+    }
+
+    fn finish_action(
+        &self,
+        login: u64,
+        action: RoomAction,
+        result: Result<Option<StartLiveResponse>>,
+    ) {
+        // Serialize publication with a simultaneous login transition.
         let current = self.login.borrow();
         if current.id != login {
             return;
         }
+        let operation = action.operation();
+        let result = result.and_then(|response| match response {
+            Some(response) => self.handle_start_response(login, response),
+            None => Ok(()),
+        });
         if let Err(e) = &result {
             warn!("Room action {operation:?} failed: {e}");
+        } else {
+            self.refresh.send_if_modified(|pending| {
+                match action {
+                    RoomAction::SendDanmu { .. } => return false,
+                    RoomAction::UpdateRoomTitle(title) => pending.get_or_insert_default().title = Some(title),
+                    RoomAction::StartLive { .. } => pending.get_or_insert_default().live = Some(true),
+                    RoomAction::StopLive => pending.get_or_insert_default().live = Some(false),
+                }
+                true
+            });
         }
         self.publish(RoomEvent::ActionFinished { login, operation, success: result.is_ok() });
     }
 
-    async fn start_live(&self, api: &BiliApi, login: u64, area: u64) -> Result<()> {
-        let response = api.start_live(self.room.real_id(), area).await?;
-        // Serialize publication with a simultaneous login transition. The UI
-        // also checks the stamp for results already in its queue.
-        let current = self.login.borrow();
-        if current.id != login {
-            return Ok(());
+    fn handle_start_response(&self, login: u64, response: StartLiveResponse) -> Result<()> {
+        if let Some(data) = response.data.as_ref().filter(|d| d.need_face_auth) {
+            if !data.qr.is_empty() {
+                self.publish(RoomEvent::FaceAuthRequired { login, qr_url: data.qr.clone() });
+            }
+            bail!("Face authentication required");
         }
         if response.code != 0 {
-            if let Some(data) = response
-                .data
-                .filter(|d| d.need_face_auth && !d.qr.is_empty())
-            {
-                self.publish(RoomEvent::FaceAuthRequired { login, qr_url: data.qr });
-                return Ok(());
-            }
             bail!("{} (code: {})", response.message, response.code);
         }
         if let Some(rtmp) = response.data.and_then(|d| d.rtmp) {
@@ -403,6 +519,23 @@ impl RoomSession {
             self.publish(mock_event(&mut rng, sequence));
         }
     }
+}
+
+/// Room info can lag a successful write or websocket event. Allow it to
+/// settle before correcting the UI; failed reads never clear confirmed data.
+async fn readback<F: Future<Output = Option<Snapshot>>>(
+    request: Refresh,
+    mut load: impl FnMut() -> F,
+) -> Option<Snapshot> {
+    for delay in [INITIAL_DELAY, Duration::from_secs(1), MAX_DELAY] {
+        sleep(delay).await;
+        if let Some(snapshot) = load().await {
+            if request.matches(&snapshot) || delay == MAX_DELAY {
+                return Some(snapshot);
+            }
+        }
+    }
+    None
 }
 
 /// Subscribe before starting token lookup. A change drops the entire old
@@ -475,6 +608,8 @@ async fn until_switch<R: Copy + std::fmt::Debug, T, F: Future<Output = Result<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jlivertool_core::events::RoomOperation;
+    use serde_json::json;
     use std::future::pending;
     use tokio::sync::{mpsc, oneshot};
 
@@ -491,16 +626,7 @@ mod tests {
     #[tokio::test]
     async fn panel_clears_ignore_previous_sessions_and_report_the_committed_scope() {
         let dir = tempfile::tempdir().unwrap();
-        let config = ConfigStore::with_path(dir.path().join("config.json")).unwrap();
-        let (tx, events) = std::sync::mpsc::channel();
-        let (_login, rx) = watch::channel(login(0, None));
-        let session = RoomSession::new(
-            EventSender::new(tx, Arc::default()),
-            Arc::new(RwLock::new(config)),
-            rx,
-            Arc::new(Database::in_memory().unwrap()),
-            Arc::new(TtsManager::new()),
-        );
+        let (session, _login, events) = test_session(&dir);
         let (tx, mut commands) = mpsc::unbounded_channel();
         tx.send((0, RoomCommand::ClearHistory(ClearScope::AllHistory))).unwrap();
         for scope in [ClearScope::RoomGifts, ClearScope::RoomSuperChats] {
@@ -516,13 +642,12 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn failed_requests_report_only_their_scope_and_operation() {
-        use jlivertool_core::events::RoomOperation;
-        let dir = tempfile::tempdir().unwrap();
+    fn test_session(dir: &tempfile::TempDir) -> (
+        RoomSession, watch::Sender<Login>, std::sync::mpsc::Receiver<Event>,
+    ) {
         let config = ConfigStore::with_path(dir.path().join("config.json")).unwrap();
         let (tx, events) = std::sync::mpsc::channel();
-        let (_login, rx) = watch::channel(login(4, Some(10)));
+        let (login, rx) = watch::channel(login(4, Some(10)));
         let session = RoomSession::new(
             EventSender::new(tx, Arc::default()),
             Arc::new(RwLock::new(config)),
@@ -530,6 +655,91 @@ mod tests {
             Arc::new(Database::in_memory().unwrap()),
             Arc::new(TtsManager::new()),
         );
+        (session, login, events)
+    }
+
+    #[tokio::test]
+    async fn room_change_requests_missing_metadata_but_rejects_old_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, events) = test_session(&dir);
+        let mut requests = session.refresh.subscribe();
+        let packet = |login, data| handle_message(
+            "ROOM_CHANGE", &json!({"data": data}), session.room.real_id(), login,
+            &session, &session.database, &session.tts,
+        );
+        packet(4, json!({"area_id": 123}));
+        assert!(!requests.has_changed().unwrap());
+        packet(4, json!({"area_name": "音乐"}));
+        assert!(requests.borrow_and_update().is_some());
+        packet(3, json!({"title": "stale"}));
+        assert!(!requests.has_changed().unwrap());
+        assert!(matches!(events.try_recv(), Ok(Event::Room {
+            session: 1, event: RoomEvent::RoomChange(change),
+        }) if change.area_id == Some(123) && change.title.is_empty()));
+        assert!(matches!(events.try_recv(), Ok(Event::Room { event: RoomEvent::RoomChange(_), .. })));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_successful_room_writes_trigger_readback_even_without_rtmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, login_tx, events) = test_session(&dir);
+        let mut requests = session.refresh.subscribe();
+        let start = |id, code, data| session.finish_action(
+            id, RoomAction::StartLive { area_v2: 3 }, Ok(Some(StartLiveResponse {
+                code, message: String::new(), data: serde_json::from_value(data).unwrap(),
+            })),
+        );
+        let finished = |expected, ok| assert!(matches!(events.try_recv(), Ok(Event::Room {
+            session: 1, event: RoomEvent::ActionFinished { login: 4, operation, success },
+        }) if operation == expected && success == ok));
+        for code in [-1, 0] {
+            start(4, code, json!({"need_face_auth": true, "qr": "auth"}));
+            assert!(matches!(events.try_recv(), Ok(Event::Room {
+                event: RoomEvent::FaceAuthRequired { login: 4, .. }, ..
+            })));
+            finished(RoomOperation::StartLive, false);
+            assert!(!requests.has_changed().unwrap());
+        }
+        start(4, 0, json!(null));
+        finished(RoomOperation::StartLive, true);
+        assert_eq!(requests.borrow_and_update().as_ref().unwrap().live, Some(true));
+        handle_message(
+            "ROOM_CHANGE", &json!({"data": {"area_id": 88}}), session.room.real_id(), 4,
+            &session, &session.database, &session.tts,
+        );
+        assert!(matches!(events.try_recv(), Ok(Event::Room { event: RoomEvent::RoomChange(_), .. })));
+        assert!(matches!(*requests.borrow_and_update(), Some(Refresh {
+            live: Some(true), area_id: Some(88), ..
+        })));
+        session.finish_action(4, RoomAction::StopLive, Ok(None));
+        finished(RoomOperation::StopLive, true);
+        assert_eq!(requests.borrow_and_update().as_ref().unwrap().live, Some(false));
+        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None));
+        finished(RoomOperation::UpdateRoomTitle, true);
+        assert_eq!(requests.borrow_and_update().as_ref().unwrap().title.as_deref(), Some("new"));
+        login_tx.send(login(5, Some(10))).unwrap();
+        start(4, 0, json!({"rtmp": {"addr": "old", "code": "old"}}));
+        assert!(events.try_recv().is_err());
+        assert!(!requests.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn live_readback_waits_out_a_lagging_first_result() {
+        let mut statuses = [0, 1].into_iter();
+        let request = Refresh { live: Some(true), ..Default::default() };
+        let snapshot = readback(request, || {
+            std::future::ready(statuses.next().map(|live_status| Snapshot {
+                live_status, ..Default::default()
+            }))
+        }).await.unwrap();
+        assert_eq!(snapshot.live_status, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_requests_report_only_their_scope_and_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, events) = test_session(&dir);
         // A missing cookie fails each write locally before any network request.
         for (action, expected) in [
             (

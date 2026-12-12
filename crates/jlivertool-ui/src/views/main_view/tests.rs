@@ -323,6 +323,97 @@ fn reconnect_reapplies_live_status_without_clearing_the_feed(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn live_actions_and_partial_room_changes_converge_without_replaying_history(cx: &mut TestAppContext) {
+    use jlivertool_core::messages::RoomChangeMessage;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, _) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 0)).unwrap();
+    events.send(Event::LoginStatusChanged { login: 2, logged_in: true, user_info: None }).unwrap();
+    let send = |event: RoomEvent| events.send(event.in_session(1)).unwrap();
+    let action = |operation, success| send(RoomEvent::ActionFinished { login: 2, operation, success });
+    let change = |data| send(RoomEvent::RoomChange(
+        RoomChangeMessage::from_raw(&json!({"data": data})).unwrap(),
+    ));
+    let metadata = |login| RoomEvent::RoomMetadata {
+        login, title: "权威标题".into(), area_id: 56, live_status: 1,
+    };
+    let check = |cx: &mut TestAppContext, title: &str, area, live| {
+        main.update(cx, |m, cx| {
+            m.process_events(cx);
+            assert_eq!((m.room_title.as_str(), m.area_id, m.live_status), (title, area, live));
+            assert_eq!(m.setting_view.read(cx).room_metadata(), (title, area, live == 1));
+        });
+        assert_eq!(visible_messages(&main, cx), ["保留"]);
+    };
+    send(RoomEvent::NewDanmu(
+        DanmuMessage::from_raw(&json!({"info": [[], "保留", [1, "观众"]]}), None).unwrap(),
+    ));
+    change(json!({"area_id": 42}));
+    action(RoomOperation::StartLive, false);
+    send(metadata(1));
+    events.send(metadata(2).in_session(0)).unwrap();
+    check(cx, "room 111", 42, 0);
+    change(json!({"title": "新标题"}));
+    action(RoomOperation::StartLive, true); // no RTMP and no LIVE yet
+    check(cx, "新标题", 42, 1);
+    send(RoomEvent::LiveStart);
+    send(metadata(2));
+    send(metadata(2));
+    send(RoomEvent::RtmpInfo { login: 2, addr: "server".into(), code: "key".into() });
+    action(RoomOperation::StopLive, false);
+    check(cx, "权威标题", 56, 1);
+    action(RoomOperation::StopLive, true);
+    check(cx, "权威标题", 56, 0);
+    assert!(!main.read_with(cx, |m, cx| m.setting_view.read(cx).live_credentials_visible().0));
+    send(RoomEvent::LiveEnd);
+    send(RoomEvent::ActionFinished { login: 1, operation: RoomOperation::StartLive, success: true });
+    check(cx, "权威标题", 56, 0);
+}
+
+#[gpui::test]
+fn open_title_editor_tracks_changes_until_edited(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 0)).unwrap();
+    events.send(Event::LoginStatusChanged {
+        login: 1, logged_in: true,
+        user_info: Some(serde_json::from_value(json!({
+            "mid": 211, "name": "owner", "face": "", "sign": "", "level": 1
+        })).unwrap()),
+    }).unwrap();
+    main.update(cx, |m, cx| m.process_events(cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    let submit_after_refresh = |window: &mut VisualTestContext, title: &str| {
+        events.send(RoomEvent::RoomMetadata {
+            login: 1, title: title.into(), area_id: 42, live_status: 0,
+        }.in_session(1)).unwrap();
+        main.update(window, |m, cx| m.process_events(cx));
+        window.run_until_parked();
+        click(window, "update-title-btn");
+        let UiCommand::Room { session: 1, command: RoomCommand::Authenticated {
+            login: 1, action: RoomAction::UpdateRoomTitle(sent),
+        }} = commands.try_recv().unwrap() else { panic!("expected title update") };
+        sent
+    };
+    assert_eq!(submit_after_refresh(window, "remote"), "remote");
+    click(window, "room-title");
+    window.simulate_input("draft");
+    assert!(submit_after_refresh(window, "new remote").contains("draft"));
+    click(window, "start-live-btn");
+    assert!(matches!(commands.try_recv(), Ok(UiCommand::Room {
+        session: 1, command: RoomCommand::Authenticated {
+            login: 1, action: RoomAction::StartLive { area_v2: 42 },
+        },
+    })));
+}
+
+#[gpui::test]
 fn live_credentials_require_both_sessions_without_resetting_the_feed(cx: &mut TestAppContext) {
     cx.update(gpui::init);
     let (events, rx) = mpsc::channel();

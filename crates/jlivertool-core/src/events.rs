@@ -42,6 +42,14 @@ pub enum RoomEvent {
         danmu_high_water: i64,
     },
 
+    /// Same-room readback, not a new session or a history replay boundary.
+    RoomMetadata {
+        login: u64,
+        title: String,
+        live_status: u8,
+        area_id: u64,
+    },
+
     /// Online count updated
     UpdateOnline { count: u64 },
 
@@ -301,6 +309,7 @@ impl EventBus {
         match event {
             Event::Room { event, .. } => match event {
                 RoomEvent::UpdateRoom { .. } => "update_room",
+                RoomEvent::RoomMetadata { .. } => "room_metadata",
                 RoomEvent::UpdateOnline { .. } => "update_online",
                 RoomEvent::NewDanmu(_) => "new_danmu",
                 RoomEvent::NewGift(_) => "new_gift",

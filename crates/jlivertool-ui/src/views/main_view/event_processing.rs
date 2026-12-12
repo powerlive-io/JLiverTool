@@ -2,9 +2,25 @@
 
 use super::{DanmuRowOptions, DisplayMessage, MainView};
 use gpui::Context;
-use jlivertool_core::events::{ClearScope, Event, RoomEvent};
+use jlivertool_core::events::{ClearScope, Event, RoomEvent, RoomOperation};
 
 impl MainView {
+    fn sync_room_metadata(&self, cx: &mut Context<Self>) {
+        self.setting_view.update(cx, |view, cx| {
+            view.set_live_status(self.live_status, cx);
+            view.set_room_title(self.room_title.clone(), cx);
+            view.set_area_id(self.area_id, cx);
+        });
+        self.update_tray_state();
+    }
+
+    fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live_status != u8::from(live) {
+            self.live_status = u8::from(live);
+            self.sync_room_metadata(cx);
+        }
+    }
+
     fn process_room_event(&mut self, session: u64, event: RoomEvent, cx: &mut Context<Self>) {
         // Only the first snapshot can advance the session. In particular a late
         // snapshot must not switch us back, even on an A -> B -> A round trip.
@@ -54,12 +70,8 @@ impl MainView {
                     self.feed.update(cx, |feed, cx| feed.clear(cx));
                     self.selected_user.borrow_mut().take();
                 }
-                let title_clone = title.clone();
                 self.setting_view.update(cx, |view, cx| {
                     view.set_room(session, real_id, owner_uid, cx);
-                    view.set_live_status(live_status, cx);
-                    view.set_room_title(title_clone, cx);
-                    view.set_area_id(area_id, cx);
                 });
 
                 if let Some(db) = &self.database {
@@ -96,11 +108,18 @@ impl MainView {
                 self.room = Some(room_id);
                 self.room_title = title;
                 self.area_id = area_id;
-
                 self.live_status = live_status;
-
-                // Update tray state
-                self.update_tray_state();
+                self.sync_room_metadata(cx);
+            }
+            RoomEvent::RoomMetadata { login, title, live_status, area_id } => {
+                if login == self.login && (self.room_title != title
+                    || self.area_id != area_id || self.live_status != live_status)
+                {
+                    self.room_title = title;
+                    self.area_id = area_id;
+                    self.live_status = live_status;
+                    self.sync_room_metadata(cx);
+                }
             }
             RoomEvent::UpdateOnline { count } => {
                 self.online_count = count;
@@ -149,21 +168,17 @@ impl MainView {
                 self.connected = connected;
                 self.update_tray_state();
             }
-            RoomEvent::LiveStart => {
-                self.live_status = 1;
-                self.setting_view
-                    .update(cx, |view, cx| view.set_live_status(1, cx));
-                self.update_tray_state();
-            }
-            RoomEvent::LiveEnd => {
-                self.live_status = 0;
-                self.setting_view.update(cx, |view, cx| {
-                    view.set_live_status(0, cx);
-                });
-                self.update_tray_state();
-            }
+            RoomEvent::LiveStart => self.set_live(true, cx),
+            RoomEvent::LiveEnd => self.set_live(false, cx),
             RoomEvent::ActionFinished { login, operation, success } => {
                 if self.logged_in && self.login == login {
+                    // The socket event can arrive before, after, or instead of
+                    // the HTTP result. RTMP credentials are optional.
+                    match (operation, success) {
+                        (RoomOperation::StartLive, true) => self.set_live(true, cx),
+                        (RoomOperation::StopLive, true) => self.set_live(false, cx),
+                        _ => {}
+                    }
                     self.finish_action(operation, success, cx);
                 }
             }
@@ -220,12 +235,14 @@ impl MainView {
                 ClearScope::RoomSuperChats => self.superchat_view.update(cx, |v, cx| v.clear_failed(cx)),
             },
             RoomEvent::RoomChange(room_change) => {
-                if !room_change.title.is_empty() {
-                    self.room_title = room_change.title.clone();
-                    self.setting_view.update(cx, |view, cx| {
-                        view.set_room_title(room_change.title, cx);
-                    });
-                    self.update_tray_state();
+                let new_title = !room_change.title.is_empty() && room_change.title != self.room_title;
+                let area_id = room_change.area_id.unwrap_or(self.area_id);
+                if new_title || area_id != self.area_id {
+                    if new_title {
+                        self.room_title = room_change.title;
+                    }
+                    self.area_id = area_id;
+                    self.sync_room_metadata(cx);
                 }
             }
             RoomEvent::DetailUpdate(_) | RoomEvent::Warning(_) | RoomEvent::CutOff(_) => {}
