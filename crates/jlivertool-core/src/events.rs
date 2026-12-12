@@ -108,10 +108,11 @@ pub enum Event {
     RequestQrLogin,
 
     /// QR code generated for login
-    QrCodeGenerated { url: String, qrcode_key: String },
+    QrCodeGenerated { request_id: u64, url: String },
 
     /// QR code login status updated
     QrLoginStatus {
+        request_id: u64,
         status: crate::bilibili::api::QrCodeStatus,
     },
 

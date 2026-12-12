@@ -171,14 +171,14 @@ impl MainView {
                         view.receive_online_gifts(request_id, account_uid, result, cx)
                     });
                 }
-                Event::QrCodeGenerated { url, qrcode_key: _ } => {
+                Event::QrCodeGenerated { request_id, url } => {
                     self.setting_view.update(cx, |view, cx| {
-                        view.set_qr_code(url, cx);
+                        view.set_qr_code(request_id, url, cx);
                     });
                 }
-                Event::QrLoginStatus { status } => {
+                Event::QrLoginStatus { request_id, status } => {
                     self.setting_view.update(cx, |view, cx| {
-                        view.set_qr_status(status, cx);
+                        view.set_qr_status(request_id, status, cx);
                     });
                 }
                 Event::ConfigLoaded {
