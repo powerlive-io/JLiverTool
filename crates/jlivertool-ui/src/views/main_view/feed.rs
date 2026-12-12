@@ -106,8 +106,23 @@ impl DanmuFeed {
         };
         if self.limit != limit {
             self.limit = limit;
+            if self.history.len() < limit && !self.reading.is_empty() {
+                self.refill_history();
+                // Phone deltas cannot prepend older IDs. Send a full snapshot.
+                self.epoch += 1;
+            }
             self.trim(cx);
             cx.notify();
+        }
+    }
+
+    fn refill_history(&mut self) {
+        // Only the boundary moves; the desktop's visible rows stay in order.
+        while self.history.len() < self.limit {
+            let Some(row) = self.reading.pop_back() else {
+                break;
+            };
+            self.history.push_front(row);
         }
     }
 
@@ -179,6 +194,7 @@ impl DanmuFeed {
     ) {
         self.reading.retain(|(_, msg)| keep(msg));
         self.history.retain(|(_, msg)| keep(msg));
+        self.refill_history();
         self.refilter(cx);
     }
 }
@@ -799,6 +815,46 @@ mod tests {
             cx.read(|cx| feed.read(cx).scroll.read(cx).logical_scroll_top()),
             anchor
         );
+    }
+
+    #[gpui::test]
+    fn buffered_rows_refill_live_history_after_filtering_and_raising_the_limit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui::init);
+        let feed = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        feed.update(cx, |f, cx| {
+            f.set_limit(50, cx);
+            for _ in 0..50 {
+                f.push(danmu("old"), cx);
+            }
+            f.scroll.update(cx, |s, cx| s.scroll_to_item(10, cx));
+            f.push(danmu("remove"), cx);
+            for _ in 0..49 {
+                f.push(danmu("new"), cx);
+            }
+            f.retain(
+                |m| !matches!(m, DisplayMessage::Danmu(d) if d.content == "remove"),
+                cx,
+            );
+            let before = f.snapshot("dark".into());
+            assert_eq!(before.first, Some(49));
+            assert_eq!(before.rows.len(), 50);
+
+            f.set_limit(200, cx);
+            let mut update = f.snapshot("dark".into());
+            update.after(before.epoch, before.rows.last().unwrap().0);
+            assert_eq!(update.first, Some(0));
+            assert_eq!(
+                update.rows.len(),
+                99,
+                "send the restored prefix to existing viewers"
+            );
+            f.follow_tail(cx);
+            assert_eq!(f.scroll.read(cx).item_count(), 99);
+            assert_eq!(f.history.front().unwrap().0, 0);
+            assert_eq!(f.history.back().unwrap().0, 99);
+        });
     }
 
     #[gpui::test]
