@@ -749,7 +749,7 @@ async fn handle_commands(
     mock_messages_enabled: bool,
     log_filter: LogFilter,
 ) {
-    let (switch_tx, switch_rx) = tokio::sync::watch::channel(0);
+    let (switch_tx, switch_rx) = watch::channel((0, 0));
     let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
     let (login, login_rx) = watch::channel(Login::guest(api.clone()));
     let session = RoomSession::new(
@@ -876,11 +876,19 @@ async fn handle_commands(
                     previous.logout().await
                 });
             }
-            UiCommand::ChangeRoom(room_id) => {
-                let _ = switch_tx.send(room_id);
+            UiCommand::ChangeRoom { request_id, room_id } => {
+                if switch_tx.send((request_id, room_id)).is_err() {
+                    let _ = event_tx.send(Event::RoomSwitchFinished { request_id, success: false });
+                }
             }
             UiCommand::Room { session, command } => {
-                let _ = room_tx.send((session, command));
+                if let Err(error) = room_tx.send((session, command)) {
+                    if let jlivertool_ui::app::RoomCommand::Authenticated { login, action } = error.0.1 {
+                        let _ = event_tx.send(RoomEvent::ActionFinished {
+                            login, operation: action.operation(), success: false,
+                        }.in_session(session));
+                    }
+                }
             }
             UiCommand::UpdateWindowSettings {
                 lite_mode,

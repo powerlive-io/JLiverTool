@@ -2,7 +2,7 @@ use super::{DisplayMessage, MainView};
 use crate::app::{RoomAction, RoomCommand, UiCommand};
 use gpui::component::Root;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
-use jlivertool_core::events::{Event, RoomEvent};
+use jlivertool_core::events::{Event, RoomEvent, RoomOperation};
 use jlivertool_core::messages::{DanmuMessage, GiftMessage};
 use serde_json::json;
 use std::sync::mpsc;
@@ -771,7 +771,7 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
         .filter_map(|cmd| match cmd {
             UiCommand::Room {
                 session,
-                command: RoomCommand::Authenticated { login, action: RoomAction::SendDanmu(message) },
+                command: RoomCommand::Authenticated { login, action: RoomAction::SendDanmu { message, .. } },
             } => Some((session, login, message)),
             UiCommand::Room { command: RoomCommand::Authenticated { .. }, .. } => {
                 panic!("unexpected room command")
@@ -827,6 +827,172 @@ fn room_entry_restores_only_rows_before_queued_live_danmus(cx: &mut TestAppConte
         _ => panic!("expected a danmu"),
     });
     assert_eq!(contents.collect::<Vec<_>>(), expected);
+}
+
+#[gpui::test]
+fn failed_danmu_retries_only_on_request_and_preserves_the_next_input(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 1)).unwrap();
+    events.send(Event::LoginStatusChanged { login: 1, logged_in: true, user_info: None }).unwrap();
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    let sent = || {
+        let command = commands.try_iter().find(|c| matches!(c, UiCommand::Room { .. })).unwrap();
+        let UiCommand::Room { session: 1, command: RoomCommand::Authenticated {
+            login: 1, action: RoomAction::SendDanmu { request_id, message },
+        } } = command else { panic!("expected send, got {command:?}") };
+        assert_eq!(message, "第一条");
+        request_id
+    };
+    let result = |session, login, request_id, success| {
+        events.send(RoomEvent::ActionFinished {
+            login, operation: RoomOperation::SendDanmu { request_id }, success,
+        }.in_session(session)).unwrap();
+    };
+    let drain = |window: &mut VisualTestContext| {
+        main.update(window, |view, cx| {
+            view.process_events(cx);
+            cx.notify();
+        });
+        window.run_until_parked();
+    };
+    let editor = |window: &VisualTestContext| main.read_with(window, |m, cx| {
+        m.input_state.as_ref().unwrap().read(cx).text().to_string()
+    });
+
+    click(window, "danmu-composer");
+    window.simulate_input("第一条");
+    click(window, "send-btn");
+    let first = sent();
+    click(window, "danmu-composer");
+    window.simulate_input("第二条");
+    click(window, "send-btn");
+    assert!(commands.try_recv().is_err());
+    result(0, 1, first, false);
+    result(1, 0, first, false);
+    result(1, 1, first + 1, false);
+    drain(window);
+    assert!(window.debug_bounds("retry-danmu").is_none());
+    result(1, 1, first, false);
+    drain(window);
+    assert_eq!(editor(window), "第二条");
+    assert!(commands.try_recv().is_err());
+    click(window, "retry-danmu");
+    let second = sent();
+    assert_ne!(first, second);
+    result(1, 1, first, true);
+    drain(window);
+    assert!(main.read_with(window, |m, _| m.danmu_draft.is_some()));
+    result(1, 1, second, true);
+    result(1, 1, second, false);
+    drain(window);
+    assert!(main.read_with(window, |m, _| m.danmu_draft.is_none()));
+    assert_eq!(editor(window), "第二条");
+    assert!(commands.try_recv().is_err());
+}
+
+#[gpui::test]
+fn action_feedback_and_failed_drafts_do_not_cross_sessions(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let login = |login| Event::LoginStatusChanged { login, logged_in: true, user_info: None };
+    events.send(snapshot(1, 111, 1)).unwrap();
+    events.send(login(1)).unwrap();
+    let result = |operation, success| RoomEvent::ActionFinished { login: 1, operation, success }.in_session(1);
+    main.update(cx, |view, cx| {
+        for (operation, label) in [
+            (RoomOperation::StartLive, "开播失败"),
+            (RoomOperation::StopLive, "停播失败"),
+            (RoomOperation::UpdateRoomTitle, "标题更新失败"),
+        ] {
+            events.send(result(operation, false)).unwrap();
+            view.process_events(cx);
+            assert!(view.setting_view.read(cx).action_error().unwrap().contains(label));
+            events.send(result(operation, true)).unwrap();
+            view.process_events(cx);
+            assert!(view.setting_view.read(cx).action_error().is_none());
+        }
+        view.submit_input("旧账号", cx);
+        let id = view.danmu_draft.as_ref().unwrap().request_id;
+        commands.try_recv().unwrap();
+        events.send(result(RoomOperation::SendDanmu { request_id: id }, false)).unwrap();
+        view.process_events(cx);
+        assert!(view.danmu_draft.as_ref().unwrap().failed);
+        events.send(login(2)).unwrap();
+        events.send(result(RoomOperation::StopLive, false)).unwrap();
+        view.process_events(cx);
+        view.resolve_failed_send(id, true, cx);
+        assert!(view.setting_view.read(cx).action_error().is_none());
+        assert!(view.danmu_draft.is_none() && commands.try_recv().is_err());
+        view.submit_input("旧房间", cx);
+        let id = view.danmu_draft.as_ref().unwrap().request_id;
+        commands.try_recv().unwrap();
+        events.send(snapshot(2, 222, 0)).unwrap();
+        events.send(RoomEvent::ActionFinished {
+            login: 2, operation: RoomOperation::SendDanmu { request_id: id }, success: false,
+        }.in_session(1)).unwrap();
+        view.process_events(cx);
+        assert!(view.danmu_draft.is_none());
+        drop(commands);
+        view.submit_input("发送通道已关闭", cx);
+        let draft = view.danmu_draft.as_ref().unwrap();
+        assert!(draft.failed);
+        view.resolve_failed_send(draft.request_id, false, cx);
+        assert!(view.danmu_draft.is_none());
+    });
+}
+
+#[gpui::test]
+fn room_input_rejects_invalid_ids_and_ignores_superseded_results(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    let settings = main.read_with(cx, |m, _| m.setting_view.clone());
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
+    click(window, "confirm-room-btn");
+    assert!(window.debug_bounds("room-error").is_some());
+    click(window, "room-number");
+    window.simulate_input("0");
+    click(window, "confirm-room-btn");
+    assert!(window.debug_bounds("room-error").is_some());
+    assert!(commands.try_recv().is_err());
+    let submit = |window: &mut VisualTestContext| {
+        click(window, "confirm-room-btn");
+        let UiCommand::ChangeRoom { request_id, room_id: 111 } = commands.try_recv().unwrap()
+            else { panic!("expected switch") };
+        assert!(window.debug_bounds("room-error").is_none());
+        request_id
+    };
+    let finish = |window: &mut VisualTestContext, request_id, success| {
+        events.send(Event::RoomSwitchFinished { request_id, success }).unwrap();
+        main.update(window, |view, cx| view.process_events(cx));
+        window.run_until_parked();
+    };
+    events.send(snapshot(1, 111, 1)).unwrap();
+    main.update(window, |view, cx| view.process_events(cx));
+    window.run_until_parked();
+    let first = submit(window);
+    let second = submit(window);
+    finish(window, first, false);
+    assert!(window.debug_bounds("room-error").is_none());
+    finish(window, second, false);
+    assert!(window.debug_bounds("room-error").is_some());
+    assert_eq!(main.read_with(window, |m, _| m.room_session), 1);
+    let last = submit(window);
+    // A rejected input doesn't cancel the in-flight request.
+    click(window, "room-number");
+    window.simulate_input("x");
+    click(window, "confirm-room-btn");
+    assert!(window.debug_bounds("room-error").is_some());
+    assert!(commands.try_recv().is_err());
+    finish(window, last, true);
+    finish(window, last, false);
+    assert!(window.debug_bounds("room-error").is_none());
 }
 
 #[gpui::test]

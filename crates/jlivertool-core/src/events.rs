@@ -13,6 +13,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+/// Only identifiers cross the result queue, never drafts or raw API errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomOperation {
+    SendDanmu { request_id: u64 },
+    UpdateRoomTitle,
+    StartLive,
+    StopLive,
+}
+
 /// A room payload cannot enter the UI queue without its session number.
 #[derive(Debug, Clone)]
 pub enum RoomEvent {
@@ -57,6 +66,7 @@ pub enum RoomEvent {
     ConnectionStatus { connected: bool },
     RtmpInfo { login: u64, addr: String, code: String },
     FaceAuthRequired { login: u64, qr_url: String },
+    ActionFinished { login: u64, operation: RoomOperation, success: bool },
     AudienceListFetched { list: Vec<OnlineGoldRankItem> },
     GuardListFetched {
         list: Vec<GuardListItem>,
@@ -78,6 +88,8 @@ impl RoomEvent {
 #[derive(Debug, Clone)]
 pub enum Event {
     Room { session: u64, event: RoomEvent },
+    /// Switch validation can fail before the first room snapshot arrives.
+    RoomSwitchFinished { request_id: u64, success: bool },
 
     /// Config value changed
     ConfigChanged { key: String, value: serde_json::Value },
@@ -287,6 +299,7 @@ impl EventBus {
                 RoomEvent::ConnectionStatus { .. } => "connection_status",
                 RoomEvent::RtmpInfo { .. } => "rtmp_info",
                 RoomEvent::FaceAuthRequired { .. } => "face_auth_required",
+                RoomEvent::ActionFinished { .. } => "room_action_finished",
                 RoomEvent::AudienceListFetched { .. } => "audience_list_fetched",
                 RoomEvent::GuardListFetched { .. } => "guard_list_fetched",
                 RoomEvent::DataCleared => "data_cleared",
@@ -294,6 +307,7 @@ impl EventBus {
                 RoomEvent::Warning(_) => "warning",
                 RoomEvent::CutOff(_) => "cut_off",
             },
+            Event::RoomSwitchFinished { .. } => "room_switch_finished",
             Event::ConfigChanged { .. } => "config_changed",
             Event::ConfigLoaded { .. } => "config_loaded",
             Event::ObsState(_) => "obs_state",

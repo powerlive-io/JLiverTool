@@ -10,7 +10,7 @@ use gpui::component::Root;
 use jlivertool_core::config::{ConfigStore, TtsProfile, TtsProvider, WindowConfig};
 use jlivertool_core::tts::CatalogModel;
 use jlivertool_core::database::Database;
-use jlivertool_core::events::Event;
+use jlivertool_core::events::{Event, RoomOperation};
 use jlivertool_core::types::WindowType;
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicBool;
@@ -26,13 +26,22 @@ pub struct ActionScope {
 
 #[derive(Debug)]
 pub enum RoomAction {
-    SendDanmu(String),
+    SendDanmu { request_id: u64, message: String },
     UpdateRoomTitle(String),
     StartLive { area_v2: u64 },
     StopLive,
 }
 
 impl RoomAction {
+    pub fn operation(&self) -> RoomOperation {
+        match self {
+            Self::SendDanmu { request_id, .. } => RoomOperation::SendDanmu { request_id: *request_id },
+            Self::UpdateRoomTitle(_) => RoomOperation::UpdateRoomTitle,
+            Self::StartLive { .. } => RoomOperation::StartLive,
+            Self::StopLive => RoomOperation::StopLive,
+        }
+    }
+
     pub fn in_scope(self, scope: ActionScope) -> UiCommand {
         RoomCommand::Authenticated { login: scope.login, action: self }.in_session(scope.session)
     }
@@ -77,7 +86,7 @@ pub enum UiCommand {
         filter: jlivertool_core::bilibili::api::GiftStreamFilter,
     },
     /// Change room
-    ChangeRoom(u64),
+    ChangeRoom { request_id: u64, room_id: u64 },
     Room { session: u64, command: RoomCommand },
     /// Update window display settings
     UpdateWindowSettings {
