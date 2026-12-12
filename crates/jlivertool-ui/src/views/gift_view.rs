@@ -25,6 +25,10 @@ pub enum GiftEntry {
 }
 
 impl GiftEntry {
+    fn history_key(&self) -> (i64, &str) {
+        (self.timestamp(), self.id())
+    }
+
     fn timestamp(&self) -> i64 {
         match self {
             GiftEntry::Gift(g) => g.timestamp,
@@ -228,41 +232,33 @@ impl GiftView {
     }
 
     pub fn add_gift(&mut self, gift: GiftMessage, cx: &mut Context<Self>) {
-        // Check for duplicate by ID
-        if self.gift_list.iter().any(|e| e.id() == gift.id) {
-            return;
-        }
-
-        let should_auto_scroll = self.is_at_bottom();
-
-        self.gift_list.push_back(Rc::new(GiftEntry::Gift(gift)));
-        while self.gift_list.len() > MAX_GIFT_COUNT {
-            self.gift_list.pop_front();
-        }
-
-        self.invalidate_cache();
-
-        if should_auto_scroll {
-            let last_index = self.gift_list.len().saturating_sub(1);
-            self.scroll_handle
-                .scroll_to_item(last_index, ScrollStrategy::Bottom);
-        }
-
-        cx.notify();
+        self.add_entry(GiftEntry::Gift(gift), cx);
     }
 
     pub fn add_guard(&mut self, guard: GuardMessage, cx: &mut Context<Self>) {
-        // Check for duplicate by ID
-        if self.gift_list.iter().any(|e| e.id() == guard.id) {
+        self.add_entry(GiftEntry::Guard(guard), cx);
+    }
+
+    fn add_entry(&mut self, entry: GiftEntry, cx: &mut Context<Self>) {
+        if self.gift_list.iter().any(|e| e.id() == entry.id()) {
             return;
         }
 
         let should_auto_scroll = self.is_at_bottom();
-
-        self.gift_list.push_back(Rc::new(GiftEntry::Guard(guard)));
-        while self.gift_list.len() > MAX_GIFT_COUNT {
-            self.gift_list.pop_front();
+        // Archived rows are displayed first, not necessarily the oldest.
+        if self.gift_list.len() == MAX_GIFT_COUNT {
+            let (index, oldest) = self
+                .gift_list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, row)| row.history_key())
+                .unwrap();
+            if entry.history_key() < oldest.history_key() {
+                return;
+            }
+            self.gift_list.remove(index);
         }
+        self.gift_list.push_back(Rc::new(entry));
 
         self.invalidate_cache();
 
@@ -350,7 +346,7 @@ impl GiftView {
         // Match the queries' tie-breaker. Stable sorting keeps gifts first on exact ties.
         self.gift_list
             .make_contiguous()
-            .sort_by(|a, b| (a.timestamp(), a.id()).cmp(&(b.timestamp(), b.id())));
+            .sort_by(|a, b| a.history_key().cmp(&b.history_key()));
         let excess = self.gift_list.len().saturating_sub(MAX_GIFT_COUNT);
         self.gift_list.drain(..excess);
 

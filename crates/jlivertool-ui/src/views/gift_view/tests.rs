@@ -200,6 +200,19 @@ fn restores_latest_500_across_tables_before_grouping_archived_rows(cx: &mut Test
         let expected = [599, 600].into_iter().chain(101..599);
         assert!(view.gift_list.iter().map(|e| e.timestamp()).eq(expected));
         assert_eq!(view.visible_entries().count(), 498);
+
+        gift.id = "gift-601".into();
+        gift.timestamp = 601;
+        view.add_gift(gift.clone(), cx);
+        guard.id = "guard-602".into();
+        guard.timestamp = 602;
+        view.add_guard(guard, cx);
+        gift.id = "delayed".into();
+        gift.timestamp = 100;
+        view.add_gift(gift, cx);
+        let expected = [599, 600].into_iter().chain(103..599).chain([601, 602]);
+        assert!(view.gift_list.iter().map(|e| e.timestamp()).eq(expected));
+        assert_eq!(view.mobile_records().len(), 498);
     });
 }
 
