@@ -131,10 +131,10 @@ pub struct SettingView {
     max_danmu_count: Arc<RwLock<usize>>,
     log_level: Arc<RwLock<String>>,
     on_advanced_settings_change: Option<AdvancedSettingsCallback>,
-    on_clear_data: Option<RoomCallback>,
+    on_clear_data: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
     on_open_data_folder: Option<OpenDataFolderCallback>,
     on_room_title_change: Option<RoomTitleCallback>,
-    show_clear_data_confirm: bool,
+    clear_status: ClearStatus,
     // Update check
     update_dialog: Option<Entity<crate::components::update_dialog::UpdateDialog>>,
     auto_update_check: Arc<RwLock<bool>>,
@@ -143,6 +143,15 @@ pub struct SettingView {
     on_auto_update_change: Option<AutoUpdateCallback>,
     feedback_dialog: Option<Entity<crate::components::feedback_dialog::FeedbackDialog>>,
     feedback_data_directory: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClearStatus {
+    Idle,
+    Confirm,
+    Pending,
+    Done,
+    Failed,
 }
 
 /// Update check status
@@ -360,7 +369,7 @@ impl SettingView {
             on_clear_data: None,
             on_open_data_folder: None,
             on_room_title_change: None,
-            show_clear_data_confirm: false,
+            clear_status: ClearStatus::Idle,
             update_dialog: None,
             auto_update_check: Arc::new(RwLock::new(true)),
             update_status: Arc::new(RwLock::new(UpdateStatus::default())),
@@ -378,7 +387,7 @@ impl SettingView {
 
     pub fn set_room(&mut self, session: u64, room_id: u64, owner_uid: u64, cx: &mut Context<Self>) {
         if self.room_session != session {
-            self.show_clear_data_confirm = false;
+            self.clear_status = ClearStatus::Idle;
             self.hide_face_auth_dialog(cx);
             self.clear_rtmp_info(cx);
         }
@@ -603,7 +612,7 @@ impl SettingView {
     /// Set clear data callback
     pub fn on_clear_data<F>(&mut self, callback: F)
     where
-        F: Fn(u64, &mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(u64) -> bool + Send + Sync + 'static,
     {
         self.on_clear_data = Some(Arc::new(callback));
     }
@@ -3001,6 +3010,11 @@ impl SettingView {
             })
     }
 
+    pub(crate) fn finish_clear(&mut self, success: bool, cx: &mut Context<Self>) {
+        self.clear_status = if success { ClearStatus::Done } else { ClearStatus::Failed };
+        cx.notify();
+    }
+
     fn render_advanced_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let log_levels = vec![("info", "Info"), ("debug", "Debug"), ("warn", "Warn"), ("error", "Error")];
         let current_log_level = self.log_level.read().clone();
@@ -3008,7 +3022,7 @@ impl SettingView {
         let on_advanced_settings_change = self.on_advanced_settings_change.clone();
         let on_clear_data = self.on_clear_data.clone();
         let on_open_data_folder = self.on_open_data_folder.clone();
-        let show_clear_confirm = self.show_clear_data_confirm;
+        let clear_status = self.clear_status;
         let max_danmu_count = self.max_danmu_count.clone();
         let log_level = self.log_level.clone();
 
@@ -3216,18 +3230,28 @@ impl SettingView {
                                                     div()
                                                         .text_size(px(13.0))
                                                         .text_color(Colors::text_primary())
-                                                        .child("清除所有数据"),
+                                                        .child("清除所有房间的本地记录"),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(11.0))
-                                                        .text_color(Colors::text_muted())
-                                                        .child("删除所有弹幕、礼物、SC记录"),
+                                                        .text_color(if clear_status == ClearStatus::Failed {
+                                                            Colors::error()
+                                                        } else {
+                                                            Colors::text_muted()
+                                                        })
+                                                        .child(match clear_status {
+                                                            ClearStatus::Pending => "正在清除…",
+                                                            ClearStatus::Done => "已清除，后续消息将继续记录",
+                                                            ClearStatus::Failed => "清除失败，请重试",
+                                                            _ => "含弹幕、礼物、舰长和 SC",
+                                                        }),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .id("clear-data-btn")
+                                                .debug_selector(|| "clear-data-btn".into())
                                                 .px_3()
                                                 .py_2()
                                                 .rounded(px(6.0))
@@ -3236,10 +3260,12 @@ impl SettingView {
                                                 .text_size(px(12.0))
                                                 .text_color(hsla(0.0, 0.7, 0.5, 1.0))
                                                 .hover(|s| s.bg(hsla(0.0, 0.7, 0.5, 0.3)))
-                                                .child("清除数据")
+                                                .child(if self.room_session == 0 { "初始化中…" } else { "清除数据" })
                                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                                    this.show_clear_data_confirm = true;
-                                                    cx.notify();
+                                                    if this.room_session != 0 && this.clear_status != ClearStatus::Pending {
+                                                        this.clear_status = ClearStatus::Confirm;
+                                                        cx.notify();
+                                                    }
                                                 })),
                                         ),
                                 ),
@@ -3247,7 +3273,7 @@ impl SettingView {
                 ),
             )
             // Clear data confirmation dialog
-            .when(show_clear_confirm, |this| {
+            .when(clear_status == ClearStatus::Confirm, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -3277,7 +3303,7 @@ impl SettingView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(Colors::text_secondary())
-                                        .child("此操作将删除所有弹幕、礼物、SC记录。此操作不可撤销！"),
+                                        .child("将删除所有直播间的本地弹幕、礼物、舰长和 SC 记录，包括已归档记录。此操作不可撤销！"),
                                 )
                                 .child(
                                     h_flex()
@@ -3294,7 +3320,7 @@ impl SettingView {
                                                 .text_size(px(12.0))
                                                 .hover(|s| s.opacity(0.8))
                                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                                    this.show_clear_data_confirm = false;
+                                                    this.clear_status = ClearStatus::Idle;
                                                     cx.notify();
                                                 }))
                                                 .child("取消"),
@@ -3304,6 +3330,7 @@ impl SettingView {
                                             let session = self.room_session;
                                             div()
                                                 .id("confirm-clear-data-btn")
+                                                .debug_selector(|| "confirm-clear-data-btn".into())
                                                 .px_3()
                                                 .py(px(6.0))
                                                 .rounded(px(4.0))
@@ -3312,11 +3339,15 @@ impl SettingView {
                                                 .text_size(px(12.0))
                                                 .text_color(gpui::white())
                                                 .hover(|s| s.opacity(0.8))
-                                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                                    this.show_clear_data_confirm = false;
-                                                    if let Some(ref cb) = callback {
-                                                        cb(session, window, cx);
+                                                .on_click(cx.listener(move |this, _event, _, cx| {
+                                                    if this.room_session != session || this.clear_status != ClearStatus::Confirm {
+                                                        return;
                                                     }
+                                                    this.clear_status = if callback.as_ref().is_some_and(|cb| cb(session)) {
+                                                        ClearStatus::Pending
+                                                    } else {
+                                                        ClearStatus::Failed
+                                                    };
                                                     cx.notify();
                                                 }))
                                                 .child("确认清除")

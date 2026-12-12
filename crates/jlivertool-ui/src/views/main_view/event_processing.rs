@@ -168,7 +168,17 @@ impl MainView {
                     .update(cx, |view, cx| view.set_guard_list(list, total, page, cx));
             }
             RoomEvent::DataCleared => {
+                // Only reset projections. A second DELETE could erase records
+                // received since the backend committed the transaction.
+                self.selected_user.borrow_mut().take();
                 self.feed.update(cx, |feed, cx| feed.clear(cx));
+                self.gift_view.update(cx, |view, cx| view.reset_history(cx));
+                self.superchat_view.update(cx, |view, cx| view.reset_history(cx));
+                self.statistics_view.update(cx, |view, cx| view.reset_history(cx));
+                self.setting_view.update(cx, |view, cx| view.finish_clear(true, cx));
+            }
+            RoomEvent::DataClearFailed => {
+                self.setting_view.update(cx, |view, cx| view.finish_clear(false, cx));
             }
             RoomEvent::RoomChange(room_change) => {
                 if !room_change.title.is_empty() {

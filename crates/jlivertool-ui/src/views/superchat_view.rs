@@ -60,10 +60,18 @@ impl SuperChatView {
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        // Delete from database
         if let (Some(db), Some(room_id)) = (&self.database, self.room_id) {
-            let _ = db.clear_superchats(room_id);
+            if let Err(error) = db.clear_superchats(room_id) {
+                tracing::warn!("Failed to clear SC history: {error}");
+                cx.notify();
+                return;
+            }
         }
+        self.reset_history(cx);
+    }
+
+    pub(crate) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        self.show_clear_confirm = false;
         self.sc_list.clear();
         cx.notify();
     }
@@ -72,6 +80,7 @@ impl SuperChatView {
     pub fn load_from_database(&mut self, db: &Arc<Database>, room_id: u64, cx: &mut Context<Self>) {
         self.database = Some(db.clone());
         self.room_id = Some(room_id);
+        self.show_clear_confirm = false;
         self.sc_list.clear();
 
         // Load recent superchats
@@ -420,7 +429,7 @@ impl Render for SuperChatView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(Colors::text_secondary())
-                                        .child("确定要清空所有SC记录吗？此操作不可撤销。"),
+                                        .child("确定要清空当前直播间的所有本地 SC 记录吗？此操作不可撤销。"),
                                 )
                                 .child(
                                     h_flex()
