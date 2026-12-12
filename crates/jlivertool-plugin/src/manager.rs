@@ -401,37 +401,42 @@ impl PluginManager {
         } = staged;
         let plugins = self.plugins.get_mut().unwrap();
         let current = plugins.get(&meta.id);
-        let backup = workspace.path().join("old");
         if let Some(previous) = &previous {
             ensure!(
                 current.is_some_and(|plugin| Arc::ptr_eq(previous, plugin)),
                 "Plugin at {:?} changed or has a different ID; retry the import",
                 destination
             );
-            ensure!(
-                destination.symlink_metadata()?.is_dir()
-                    && destination.join("meta.json").symlink_metadata()?.is_file()
-                    && read_meta(&destination)?.id == meta.id,
-                "Refusing to replace unrelated directory: {:?}",
-                destination
-            );
-            fs::rename(&destination, &backup).context("Failed to back up existing plugin")?;
         } else {
             ensure!(
                 current.is_none() && !plugins.values().any(|plugin| plugin.path == destination),
                 "Plugin ID or directory is already in use: {}",
                 meta.id
             );
-            // Also reject unregistered directories, files and dangling links.
-            match destination.symlink_metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-                Ok(_) => anyhow::bail!("Refusing to replace existing path: {:?}", destination),
-            }
         }
 
+        // A loaded plugin may have been deleted externally. Only an absent
+        // destination (not a missing meta.json or dangling link) is a fresh install.
+        let backup = match destination.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+            Ok(entry) => {
+                ensure!(
+                    previous.is_some()
+                        && entry.is_dir()
+                        && destination.join("meta.json").symlink_metadata()?.is_file()
+                        && read_meta(&destination)?.id == meta.id,
+                    "Refusing to replace unrelated directory: {:?}",
+                    destination
+                );
+                let backup = workspace.path().join("old");
+                fs::rename(&destination, &backup).context("Failed to back up existing plugin")?;
+                Some(backup)
+            }
+        };
+
         if let Err(error) = fs::rename(workspace.path().join("new"), &destination) {
-            if previous.is_some() {
+            if let Some(backup) = backup {
                 if let Err(restore) = fs::rename(&backup, &destination) {
                     // Never let TempDir delete the only remaining copy.
                     let _ = workspace.keep();

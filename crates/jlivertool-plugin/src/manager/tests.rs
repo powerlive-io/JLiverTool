@@ -205,6 +205,25 @@ async fn refresh_and_removal_invalidate_in_flight_reimports() {
 }
 
 #[tokio::test]
+async fn reimport_repairs_a_missing_directory_but_not_an_unrelated_replacement() {
+    let (root, mut manager, path) = installed();
+    fs::remove_dir_all(&path).unwrap();
+    let staged = update(&manager, root.path()).await;
+    fs::create_dir(&path).unwrap();
+    assert!(manager.install_plugin(staged).is_err());
+    assert!(path.is_dir());
+
+    fs::remove_dir(&path).unwrap();
+    let staged = update(&manager, root.path()).await;
+    assert_eq!(manager.install_plugin(staged).unwrap(), "demo");
+    assert_eq!(manager.get_plugin("demo").unwrap().meta.version, "2");
+    assert_eq!(
+        fs::read_to_string(path.join("index.html")).unwrap(),
+        "updated"
+    );
+}
+
+#[tokio::test]
 async fn fresh_install_stays_invisible_until_commit() {
     let root = tempfile::tempdir().unwrap();
     let mut manager = PluginManager::new();
