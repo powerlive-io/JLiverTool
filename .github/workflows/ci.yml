@@ -32,6 +32,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  native:
+    name: Desktop checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      # Exercise desktop development builds in parallel with the WASM build.
+      # The Linux job above covers the embedded mobile bundle.
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest
