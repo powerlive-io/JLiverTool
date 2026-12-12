@@ -693,6 +693,39 @@ fn update_advanced_settings(
     log_filter.apply(log_level);
 }
 
+/// Finish the local transition in command order. The remote task only owns
+/// the old session, so it can't clear or publish over a subsequent login.
+fn logout<F>(
+    config: &RwLock<ConfigStore>,
+    api: &RwLock<BiliApi>,
+    events: &EventSender,
+    revoke: impl FnOnce(BiliApi) -> F + Send + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send,
+{
+    let previous = {
+        let mut current = api.write();
+        let previous = current.clone();
+        current.set_cookies(None);
+        previous
+    };
+    if let Err(e) = config.write().set_cookies(None) {
+        error!("Failed to clear cookies: {}", e);
+    }
+    let _ = events.send(Event::LoginStatusChanged {
+        logged_in: false,
+        user_info: None,
+    });
+    info!("Logged out locally");
+
+    tokio::spawn(async move {
+        if let Err(e) = revoke(previous).await {
+            warn!("Logout API failed: {}", e);
+        }
+    })
+}
+
 /// Handle UI commands
 async fn handle_commands(
     command_rx: mpsc::Receiver<UiCommand>,
@@ -831,29 +864,9 @@ async fn handle_commands(
                 if let Some(task) = gift_query_task.take() {
                     task.abort();
                 }
-                info!("Logging out...");
-                let api_read = api.read().clone();
-
-                // Try to logout on server
-                if let Err(e) = api_read.logout().await {
-                    warn!("Logout API failed: {}", e);
-                }
-
-                // Clear local cookies
-                if let Err(e) = config.write().set_cookies(None) {
-                    error!("Failed to clear cookies: {}", e);
-                }
-
-                // Clear API cookies
-                api.write().set_cookies(None);
-
-                // Notify UI
-                let _ = event_tx.send(Event::LoginStatusChanged {
-                    logged_in: false,
-                    user_info: None,
+                logout(&config, &api, &event_tx, |previous| async move {
+                    previous.logout().await
                 });
-
-                info!("Logged out successfully");
             }
             UiCommand::ChangeRoom(room_id) => {
                 let _ = switch_tx.send(room_id);
@@ -1526,5 +1539,59 @@ mod logging_tests {
             emit_events();
         });
         assert_eq!(output, "core\nplugin\napp\nexternal\n".repeat(2));
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+    use jlivertool_core::types::Cookies;
+
+    #[tokio::test]
+    async fn slow_remote_logout_does_not_delay_local_logout_or_revert_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = RwLock::new(ConfigStore::with_path(path.clone()).unwrap());
+        let old = Cookies {
+            sessdata: "old".into(),
+            ..Cookies::default()
+        };
+        config.write().set_cookies(Some(old.clone())).unwrap();
+        let api = RwLock::new(BiliApi::default().with_cookies(old));
+        let (tx, rx) = mpsc::channel();
+        let events = EventSender::new(tx, Arc::default());
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, pending) = tokio::sync::oneshot::channel();
+        let remote = logout(&config, &api, &events, |_| async move {
+            started.send(()).unwrap();
+            pending.await.unwrap();
+            anyhow::bail!("remote logout timed out")
+        });
+
+        running.await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::LoginStatusChanged {
+                logged_in: false,
+                user_info: None
+            })
+        ));
+        assert!(ConfigStore::with_path(path.clone())
+            .unwrap()
+            .get_cookies()
+            .is_none());
+        assert!(!remote.is_finished());
+
+        let new = Cookies {
+            sessdata: "new".into(),
+            ..Cookies::default()
+        };
+        config.write().set_cookies(Some(new.clone())).unwrap();
+        api.write().set_cookies(Some(new));
+        release.send(()).unwrap();
+        remote.await.unwrap();
+        let saved = ConfigStore::with_path(path).unwrap().get_cookies().unwrap();
+        assert_eq!(saved.sessdata, "new");
+        assert!(rx.try_recv().is_err());
     }
 }
