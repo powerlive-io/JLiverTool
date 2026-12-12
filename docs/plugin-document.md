@@ -34,7 +34,7 @@ npx skills add powerlive-io/JLiverTool --skill jlivertool-plugin -g -y
 
 插件是纯静态网页，安装就是把插件目录放进应用数据目录的 `plugins/` 下，两种方式都可以：
 
-1. **从 GitHub 导入**：在「设置 -> 插件管理 -> 从 GitHub 导入插件」中粘贴插件目录的链接（形如 `https://github.com/powerlive-io/JLiverTool/tree/master/plugins/wordcloud`）后点「导入」。应用会递归下载该目录下的所有文件，保存为 `plugins/<链接最后一段>/`；重复导入会覆盖同名目录，所以插件更新时重新导入同一链接即可。
+1. **从 GitHub 导入**：在「设置 -> 插件管理 -> 从 GitHub 导入插件」中粘贴插件目录的链接（形如 `https://github.com/powerlive-io/JLiverTool/tree/master/plugins/wordcloud`）后点「导入」。应用会先下载并检查插件，再安装到 `plugins/<插件目录名>/`。更新时可重新导入同一链接，下载或校验失败不会替换原插件。只有已加载的插件 ID 和目录都匹配时才会替换；**成功更新会替换整个目录**，如有本地修改请先备份。
 2. **手动安装**：把插件目录（其中必须包含 `meta.json`）复制到 `plugins/` 下，再点「刷新」。
 
 安装成功后列表会显示插件名称、作者、版本与描述，点「打开」即在系统默认浏览器中使用，点「删除」会同时删除磁盘上的插件目录。如果插件没有出现在列表里，检查 `meta.json` 是否为合法 JSON、`index` 指向的入口文件是否存在。

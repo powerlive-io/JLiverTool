@@ -14,6 +14,7 @@ log = { workspace = true }
 open = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
+tempfile = "3"
 jlivertool-core = { path = "../jlivertool-core" }
 
 # HTTP server for plugin serving
