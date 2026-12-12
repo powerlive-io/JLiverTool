@@ -1,4 +1,4 @@
-use jlivertool_core::events::Event;
+use jlivertool_core::events::{Event, RoomEvent};
 use jlivertool_core::messages::{DanmuMessage, GiftMessage, GuardMessage, InteractMessage, SuperChatMessage};
 use serde::Serialize;
 
@@ -166,20 +166,21 @@ impl PluginEvent {
 
     /// Convert a core Event to a PluginEvent if applicable
     pub fn from_core_event(event: &Event) -> Option<Self> {
+        let Event::Room { event, .. } = event else { return None };
         match event {
-            Event::NewDanmu(msg) => Some(PluginEvent::NewDanmu(msg.into())),
-            Event::NewGift(msg) => Some(PluginEvent::NewGift(msg.into())),
-            Event::NewGuard(msg) => Some(PluginEvent::NewGuard(msg.into())),
-            Event::NewSuperChat(msg) => Some(PluginEvent::NewSuperChat(msg.into())),
-            Event::NewInteract(msg) => Some(PluginEvent::NewInteract(msg.into())),
-            Event::UpdateRoom { room_id, title, live_status, .. } => Some(PluginEvent::UpdateRoom {
+            RoomEvent::NewDanmu(msg) => Some(PluginEvent::NewDanmu(msg.into())),
+            RoomEvent::NewGift(msg) => Some(PluginEvent::NewGift(msg.into())),
+            RoomEvent::NewGuard(msg) => Some(PluginEvent::NewGuard(msg.into())),
+            RoomEvent::NewSuperChat(msg) => Some(PluginEvent::NewSuperChat(msg.into())),
+            RoomEvent::NewInteract(msg) => Some(PluginEvent::NewInteract(msg.into())),
+            RoomEvent::UpdateRoom { room_id, title, live_status, .. } => Some(PluginEvent::UpdateRoom {
                 room_id: room_id.real_id(),
                 title: title.clone(),
                 live_status: *live_status,
             }),
-            Event::UpdateOnline { count } => Some(PluginEvent::UpdateOnline { count: *count }),
-            Event::LiveStart => Some(PluginEvent::LiveStart),
-            Event::LiveEnd => Some(PluginEvent::LiveEnd),
+            RoomEvent::UpdateOnline { count } => Some(PluginEvent::UpdateOnline { count: *count }),
+            RoomEvent::LiveStart => Some(PluginEvent::LiveStart),
+            RoomEvent::LiveEnd => Some(PluginEvent::LiveEnd),
             _ => None,
         }
     }

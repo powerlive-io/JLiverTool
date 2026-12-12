@@ -66,7 +66,7 @@ mod tests {
     use crate::{views::MainView, UiCommand};
     use gpui::{AppContext, Modifiers, TestAppContext};
     use gpui::component::{tooltip::Tooltip, Root};
-    use jlivertool_core::{events::Event, messages::DanmuMessage, types::Sender};
+    use jlivertool_core::{events::RoomEvent, messages::DanmuMessage, types::Sender};
     use std::{
         cell::Cell,
         rc::Rc,
@@ -100,7 +100,7 @@ mod tests {
         let (tx, events) = mpsc::channel();
         let (commands, rx) = mpsc::channel();
         for (uid, name) in [(42, "Cat_双双9🐾"), (43, "Nova_27")] {
-            tx.send(Event::NewDanmu(DanmuMessage {
+            tx.send(RoomEvent::NewDanmu(DanmuMessage {
                 sender: Sender {
                     uid,
                     uname: name.into(),
@@ -113,7 +113,7 @@ mod tests {
                 emoji_content: None,
                 side_index: -1,
                 reply_uname: None,
-            }))
+            }).in_session(0))
             .unwrap();
         }
         let (_, feed) = cx.add_window_view(|window, cx| {

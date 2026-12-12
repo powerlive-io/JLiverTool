@@ -6,23 +6,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod qr_login;
+mod room_session;
 
 use anyhow::Result;
 use jlivertool_core::bilibili::api::{BiliApi, NavData, UserInfoData};
-use jlivertool_core::bilibili::ws::{select_best_danmu_host, BiliWebSocket, WsEvent, WsInfo};
 use jlivertool_core::config::ConfigStore;
 use jlivertool_core::database::Database;
-use jlivertool_core::events::Event;
+use jlivertool_core::events::{Event, RoomEvent};
 use jlivertool_core::messages::{
     CutOffMessage, DanmuMessage, EntryEffectMessage, GiftMessage, GuardMessage, InteractMessage,
     OnlineRankCountMessage, RoomChangeMessage, SuperChatMessage, WarningMessage,
 };
 use jlivertool_core::tts::{TtsEnabled, TtsManager, TtsMessage};
-use jlivertool_core::types::{MedalInfo, RoomId, Sender};
+use jlivertool_core::types::{MedalInfo, Sender};
 use jlivertool_plugin::PluginManager;
 use jlivertool_ui::{run_app_with_tray, PluginInfo, UiCommand};
 use notify_rust::Notification;
 use parking_lot::RwLock;
+use room_session::RoomSession;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -63,14 +64,6 @@ fn init_logging(data_dir: &PathBuf) -> Result<tracing_appender::non_blocking::Wo
         .init();
 
     Ok(guard)
-}
-
-/// Backend control commands
-enum BackendCommand {
-    /// Change to a new room
-    ChangeRoom(RoomId),
-    /// Stop the backend
-    Stop,
 }
 
 /// Event sender wrapper that sets a flag when events are sent
@@ -169,7 +162,7 @@ fn mock_sender(rng: &mut MockRng, sequence: u64) -> Sender {
     }
 }
 
-fn mock_event(rng: &mut MockRng, sequence: u64) -> Event {
+fn mock_event(rng: &mut MockRng, sequence: u64) -> RoomEvent {
     const DANMU_CONTENTS: &[&str] = &[
         "测试弹幕",
         "这是一条用于检查窗口宽度变化后换行是否正确的长弹幕消息",
@@ -198,7 +191,7 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> Event {
     let sender = mock_sender(rng, sequence);
 
     match rng.index(3) {
-        0 => Event::NewDanmu(DanmuMessage {
+        0 => RoomEvent::NewDanmu(DanmuMessage {
             sender,
             content: DANMU_CONTENTS[rng.index(DANMU_CONTENTS.len())].to_string(),
             is_generated: false,
@@ -210,7 +203,7 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> Event {
         }),
         1 => {
             let paid = rng.index(4) != 0;
-            Event::NewGift(GiftMessage {
+            RoomEvent::NewGift(GiftMessage {
                 id: format!("mock-gift-{sequence}"),
                 room: 0,
                 gift_info: jlivertool_core::messages::GiftInfo {
@@ -230,7 +223,7 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> Event {
                 archived: false,
             })
         }
-        _ => Event::NewSuperChat(SuperChatMessage {
+        _ => RoomEvent::NewSuperChat(SuperChatMessage {
             id: format!("mock-sc-{sequence}"),
             room: 0,
             sender,
@@ -244,20 +237,6 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> Event {
             archived: false,
         }),
     }
-}
-
-fn start_mock_message_generator(event_tx: EventSender) {
-    std::thread::spawn(move || {
-        let mut rng = MockRng::new();
-        let mut sequence = 1_u64;
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            if event_tx.send(mock_event(&mut rng, sequence)).is_err() {
-                break;
-            }
-            sequence = sequence.wrapping_add(1);
-        }
-    });
 }
 
 fn main() -> Result<()> {
@@ -452,7 +431,6 @@ fn main() -> Result<()> {
             "Mock message generator enabled via {}; emitting one random danmu/gift/SC per second",
             MOCK_MESSAGES_FLAG
         );
-        start_mock_message_generator(event_sender.clone());
     }
 
     // Initialize database
@@ -491,37 +469,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Create channel for backend control
-    let (backend_cmd_tx, backend_cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
-
-    // Start backend in separate thread
-    let event_sender_clone = event_sender.clone();
-    let config_clone = config.clone();
-    let api_clone = api.clone();
-    let db_clone = database.clone();
-    let tts_clone = tts_manager.clone();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create tokio runtime");
-
-        runtime.block_on(async move {
-            if let Err(e) = run_backend(
-                event_sender_clone,
-                config_clone,
-                api_clone,
-                db_clone,
-                tts_clone,
-                backend_cmd_rx,
-            )
-            .await
-            {
-                error!("Backend error: {}", e);
-            }
-        });
-    });
-
     // Start command handler in separate thread
     let event_sender_clone = event_sender.clone();
     let config_clone = config.clone();
@@ -544,7 +491,7 @@ fn main() -> Result<()> {
                 tts_clone,
                 plugin_manager_clone,
                 db_clone_for_commands,
-                backend_cmd_tx,
+                mock_messages_enabled,
             )
             .await;
         });
@@ -705,8 +652,18 @@ async fn handle_commands(
     tts_manager: Arc<TtsManager>,
     plugin_manager: Arc<parking_lot::Mutex<PluginManager>>,
     database: Arc<Database>,
-    backend_cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
+    mock_messages_enabled: bool,
 ) {
+    let (switch_tx, switch_rx) = tokio::sync::watch::channel(0);
+    let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
+    let session = RoomSession::new(
+        event_tx.clone(),
+        config.clone(),
+        api.clone(),
+        database,
+        tts_manager.clone(),
+    );
+    tokio::spawn(session.run(switch_rx, room_rx, mock_messages_enabled));
     let mut initial_login = Some(tokio::spawn(check_initial_login(
         event_tx.clone(),
         config.clone(),
@@ -848,136 +805,10 @@ async fn handle_commands(
                 info!("Logged out successfully");
             }
             UiCommand::ChangeRoom(room_id) => {
-                info!("Changing room to {}", room_id);
-                let api_read = api.read().clone();
-
-                // Validate and get room info
-                match api_read.get_room(room_id).await {
-                    Ok(room) => {
-                        // Save room to config
-                        if let Err(e) = config.write().set_room(room.clone()) {
-                            error!("Failed to save room config: {}", e);
-                        }
-
-                        // Get room info for display
-                        match api_read.get_room_info(room.real_id()).await {
-                            Ok(room_info) => {
-                                // Clear danmu list first
-                                let _ = event_tx.send(Event::ClearDanmuList);
-
-                                // Notify UI about room update
-                                let _ = event_tx.send(Event::UpdateRoom {
-                                    room_id: room.clone(),
-                                    title: room_info.title,
-                                    live_status: room_info.live_status,
-                                    area_id: room_info.area_id,
-                                });
-
-                                // Signal backend to change room
-                                let _ = backend_cmd_tx.send(BackendCommand::ChangeRoom(room));
-
-                                info!("Room changed successfully");
-                            }
-                            Err(e) => {
-                                warn!("Failed to get room info: {}", e);
-                                // Still update with basic info
-                                let _ = event_tx.send(Event::ClearDanmuList);
-                                let _ = event_tx.send(Event::UpdateRoom {
-                                    room_id: room.clone(),
-                                    title: String::new(),
-                                    live_status: 0,
-                                    area_id: 0,
-                                });
-                                let _ = backend_cmd_tx.send(BackendCommand::ChangeRoom(room));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("Invalid room ID {}: {}", room_id, e);
-                    }
-                }
+                let _ = switch_tx.send(room_id);
             }
-            UiCommand::SendDanmu { room_id, message } => {
-                info!("Sending danmu to room {}: {}", room_id, message);
-                let api_read = api.read().clone();
-
-                match api_read
-                    .send_danmu(room_id, &message, 1, 16777215, 25)
-                    .await
-                {
-                    Ok(_) => {
-                        info!("Danmu sent successfully");
-                    }
-                    Err(e) => {
-                        error!("Failed to send danmu: {}", e);
-                    }
-                }
-            }
-            UiCommand::UpdateRoomTitle { room_id, title } => {
-                info!("Updating room {} title to: {}", room_id, title);
-                let api_read = api.read().clone();
-
-                match api_read.update_room_title(room_id, &title).await {
-                    Ok(_) => {
-                        info!("Room title updated successfully");
-                    }
-                    Err(e) => {
-                        error!("Failed to update room title: {}", e);
-                    }
-                }
-            }
-            UiCommand::StopLive { room_id } => {
-                info!("Stopping live for room {}", room_id);
-                let api_read = api.read().clone();
-
-                match api_read.stop_live(room_id).await {
-                    Ok(_) => {
-                        info!("Live stopped successfully");
-                    }
-                    Err(e) => {
-                        error!("Failed to stop live: {}", e);
-                    }
-                }
-            }
-            UiCommand::StartLive { room_id, area_v2 } => {
-                info!("Starting live for room {} with area {}", room_id, area_v2);
-                let api_read = api.read().clone();
-
-                match api_read.start_live(room_id, area_v2).await {
-                    Ok(response) => {
-                        // Check if face auth is required
-                        if response.code != 0 {
-                            if let Some(ref data) = response.data {
-                                if data.need_face_auth && !data.qr.is_empty() {
-                                    info!("Face auth required for starting live");
-                                    let _ = event_tx.send(Event::FaceAuthRequired {
-                                        qr_url: data.qr.clone(),
-                                    });
-                                    continue;
-                                }
-                            }
-                            error!(
-                                "Failed to start live: {} (code: {})",
-                                response.message, response.code
-                            );
-                            continue;
-                        }
-
-                        info!("Live started successfully");
-
-                        if let Some(ref data) = response.data {
-                            if let Some(ref rtmp) = data.rtmp {
-                                let _ = event_tx.send(Event::RtmpInfo {
-                                    addr: rtmp.addr.clone(),
-                                    code: rtmp.code.clone(),
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("Failed to start live: {}", e);
-                    }
-                }
+            UiCommand::Room { session, command } => {
+                let _ = room_tx.send((session, command));
             }
             UiCommand::UpdateWindowSettings {
                 lite_mode,
@@ -1059,55 +890,6 @@ async fn handle_commands(
                         }
                         Err(e) => {
                             error!("Failed to fetch user info for {}: {}", uid, e);
-                        }
-                    }
-                });
-            }
-            UiCommand::FetchAudienceList { room_id, ruid } => {
-                info!("Fetching audience list for room {}", room_id);
-                let api_read = api.read().clone();
-                let event_tx = event_tx.clone();
-
-                tokio::spawn(async move {
-                    match api_read.get_online_gold_rank(room_id, ruid, 1, 50).await {
-                        Ok(data) => {
-                            info!("Audience list fetched: {} users", data.item.len());
-                            let _ = event_tx.send(Event::AudienceListFetched { list: data.item });
-                        }
-                        Err(e) => {
-                            error!("Failed to fetch audience list: {}", e);
-                        }
-                    }
-                });
-            }
-            UiCommand::FetchGuardList {
-                room_id,
-                ruid,
-                page,
-            } => {
-                info!("Fetching guard list for room {} page {}", room_id, page);
-                let api_read = api.read().clone();
-                let event_tx = event_tx.clone();
-
-                tokio::spawn(async move {
-                    match api_read.get_guard_list(room_id, ruid, page).await {
-                        Ok(data) => {
-                            // Combine top3 and list
-                            let mut combined_list = data.top3;
-                            combined_list.extend(data.list);
-                            info!(
-                                "Guard list fetched: {} guards (total: {})",
-                                combined_list.len(),
-                                data.info.num
-                            );
-                            let _ = event_tx.send(Event::GuardListFetched {
-                                list: combined_list,
-                                total: data.info.num,
-                                page,
-                            });
-                        }
-                        Err(e) => {
-                            error!("Failed to fetch guard list: {}", e);
                         }
                     }
                 });
@@ -1356,20 +1138,6 @@ async fn handle_commands(
                     error!("Failed to save log_level: {}", e);
                 }
             }
-            UiCommand::ClearAllData => {
-                info!("Clearing all data");
-                // Get current room ID from config
-                let room_id = config.read().get_room().map(|r| r.real_id());
-                if let Some(room_id) = room_id {
-                    // Clear all data for the current room
-                    if let Err(e) = database.clear_room_data(room_id) {
-                        error!("Failed to clear room data: {}", e);
-                    } else {
-                        info!("Room data cleared successfully");
-                        let _ = event_tx.send(Event::DataCleared);
-                    }
-                }
-            }
             UiCommand::OpenDataFolder => {
                 info!("Opening data folder");
                 let data_dir = config.read().data_dir();
@@ -1462,176 +1230,12 @@ async fn handle_commands(
     }
 }
 
-const INITIAL_RECONNECT_DELAY: tokio::time::Duration = tokio::time::Duration::from_millis(200);
-const MAX_RECONNECT_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(3);
-
-async fn wait_before_reconnect(delay: &mut tokio::time::Duration) {
-    info!("Reconnecting in {:?}...", *delay);
-    tokio::time::sleep(*delay).await;
-    *delay = std::cmp::min(delay.saturating_mul(2), MAX_RECONNECT_DELAY);
-}
-
-/// Run the backend service
-async fn run_backend(
-    event_tx: EventSender,
-    config: Arc<RwLock<ConfigStore>>,
-    api: Arc<RwLock<BiliApi>>,
-    database: Arc<Database>,
-    tts_manager: Arc<TtsManager>,
-    mut backend_cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCommand>,
-) -> Result<()> {
-    // Get initial room to connect
-    let initial_room = config
-        .read()
-        .get_room()
-        .unwrap_or_else(|| RoomId::new(0, 21484828, 0)); // Default room
-
-    let mut current_room = initial_room;
-    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-
-    loop {
-        // Connect to current room
-        info!("Connecting to room {}", current_room.real_id());
-
-        let api_read = api.read().clone();
-
-        // Get room info
-        match api_read.get_room_info(current_room.real_id()).await {
-            Ok(room_info) => {
-                info!(
-                    "Room: {} ({}), Status: {}",
-                    room_info.title,
-                    current_room.real_id(),
-                    room_info.live_status
-                );
-
-                // Emit room update event
-                let _ = event_tx.send(Event::UpdateRoom {
-                    room_id: current_room.clone(),
-                    title: room_info.title.clone(),
-                    live_status: room_info.live_status,
-                    area_id: room_info.area_id,
-                });
-            }
-            Err(e) => {
-                warn!("Failed to get room info: {}", e);
-            }
-        }
-
-        // Get danmu info for WebSocket connection
-        let danmu_info = match api_read.get_danmu_info(current_room.real_id()).await {
-            Ok(info) => info,
-            Err(e) => {
-                error!("Failed to get danmu info: {}", e);
-                wait_before_reconnect(&mut reconnect_delay).await;
-                continue;
-            }
-        };
-
-        // Pick the lowest-latency host via parallel TCP probes
-        let Some(host) = select_best_danmu_host(&danmu_info.host_list).await else {
-            error!("No WebSocket host available");
-            wait_before_reconnect(&mut reconnect_delay).await;
-            continue;
-        };
-
-        let cookies = config.read().get_cookies();
-        let uid = cookies
-            .as_ref()
-            .and_then(|c| c.user_id())
-            .unwrap_or(0);
-        let buvid = cookies
-            .as_ref()
-            .map(|c| c.buvid3.clone())
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(jlivertool_core::types::Cookies::generate_buvid3);
-
-        let ws_info = WsInfo {
-            server: format!("wss://{}:{}/sub", host.host, host.wss_port),
-            room_id: current_room.real_id(),
-            uid,
-            token: danmu_info.token,
-            buvid,
-        };
-
-        // Create WebSocket connection
-        let (ws, mut ws_event_rx) = BiliWebSocket::new(ws_info);
-
-        // Connection errors are delivered through ws_event_rx.
-        let ws_handle = tokio::spawn(async move { ws.connect().await });
-
-        // Handle WebSocket events and backend commands
-        let event_tx_clone = event_tx.clone();
-        let db_clone = database.clone();
-        let tts_clone = tts_manager.clone();
-        let room_id = current_room.real_id();
-
-        let command = loop {
-            tokio::select! {
-                // Handle WebSocket events
-                event = ws_event_rx.recv() => {
-                    match event {
-                        Some(WsEvent::Connected) => {
-                            info!("WebSocket connected");
-                        }
-                        Some(WsEvent::Authenticated) => {
-                            info!("WebSocket authenticated");
-                            let _ = event_tx_clone.send(Event::ConnectionStatus { connected: true });
-                            reconnect_delay = INITIAL_RECONNECT_DELAY;
-                        }
-                        Some(WsEvent::HeartbeatReply(count)) => {
-                            // Only update online count from heartbeat if it's a reasonable value
-                            // Heartbeat can return 1 when there's no valid data
-                            if count > 1 {
-                                let _ = event_tx_clone.send(Event::UpdateOnline {
-                                    count: count as u64,
-                                });
-                            }
-                        }
-                        Some(WsEvent::Message(body)) => {
-                            if let Some(cmd) = body.get("cmd").and_then(|v| v.as_str()) {
-                                handle_message(cmd, &body, room_id, &event_tx_clone, &db_clone, &tts_clone);
-                            }
-                        }
-                        Some(WsEvent::Disconnected) | None => {
-                            info!("WebSocket disconnected");
-                            break None;
-                        }
-                        Some(WsEvent::Error(err)) => {
-                            error!("WebSocket error: {}", err);
-                        }
-                    }
-                }
-                // Handle backend commands
-                cmd = backend_cmd_rx.recv() => {
-                    break Some(cmd.unwrap_or(BackendCommand::Stop));
-                }
-            }
-        };
-
-        // A room change stops consuming the old room's events, including Disconnected.
-        ws_handle.abort();
-        let _ = ws_handle.await;
-        let _ = event_tx.send(Event::ConnectionStatus { connected: false });
-
-        match command {
-            Some(BackendCommand::ChangeRoom(room)) => {
-                info!("Changing WebSocket room to {}", room.real_id());
-                current_room = room;
-                reconnect_delay = INITIAL_RECONNECT_DELAY;
-            }
-            Some(BackendCommand::Stop) => return Ok(()),
-            None => wait_before_reconnect(&mut reconnect_delay).await,
-        }
-    }
-}
-
 /// Handle incoming WebSocket message
 fn handle_message(
     cmd: &str,
     body: &serde_json::Value,
     room_id: u64,
-    event_tx: &EventSender,
+    session: &RoomSession,
     database: &Arc<Database>,
     tts_manager: &Arc<TtsManager>,
 ) {
@@ -1649,7 +1253,7 @@ fn handle_message(
                 }
                 // TTS for danmu
                 tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
-                let _ = event_tx.send(Event::NewDanmu(danmu));
+                session.publish(RoomEvent::NewDanmu(danmu));
             }
         }
         "DANMU_MSG_MIRROR" => {
@@ -1663,12 +1267,12 @@ fn handle_message(
                 }
                 // TTS for danmu
                 tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
-                let _ = event_tx.send(Event::NewDanmu(danmu));
+                session.publish(RoomEvent::NewDanmu(danmu));
             }
         }
         "SEND_GIFT" => {
             if let Some(gift) = GiftMessage::from_raw(body, room_id) {
-                emit_gift(gift, event_tx, database, tts_manager);
+                emit_gift(gift, session, database, tts_manager);
             } else {
                 warn!("Failed to parse SEND_GIFT into GiftMessage, body={}", body);
             }
@@ -1679,7 +1283,7 @@ fn handle_message(
                 warn!("Failed to parse SEND_GIFT_V2 into GiftMessage, body={}", body);
             } else {
                 for gift in gifts {
-                    emit_gift(gift, event_tx, database, tts_manager);
+                    emit_gift(gift, session, database, tts_manager);
                 }
             }
         }
@@ -1696,7 +1300,7 @@ fn handle_message(
                 if let Err(e) = database.insert_guard(&guard) {
                     warn!("Failed to store guard: {}", e);
                 }
-                let _ = event_tx.send(Event::NewGuard(guard));
+                session.publish(RoomEvent::NewGuard(guard));
             }
         }
         "SUPER_CHAT_MESSAGE" => {
@@ -1715,17 +1319,17 @@ fn handle_message(
                     sc.price,
                     &sc.message,
                 ));
-                let _ = event_tx.send(Event::NewSuperChat(sc));
+                session.publish(RoomEvent::NewSuperChat(sc));
             }
         }
         "INTERACT_WORD" => {
             if let Some(interact) = InteractMessage::from_raw(body) {
-                let _ = event_tx.send(Event::NewInteract(interact));
+                session.publish(RoomEvent::NewInteract(interact));
             }
         }
         "ENTRY_EFFECT" => {
             if let Some(entry) = EntryEffectMessage::from_raw(body) {
-                let _ = event_tx.send(Event::NewEntryEffect(entry));
+                session.publish(RoomEvent::NewEntryEffect(entry));
             }
         }
         "ROOM_CHANGE" => {
@@ -1734,19 +1338,19 @@ fn handle_message(
                     "Room changed: title={}, area={}/{}",
                     room_change.title, room_change.parent_area_name, room_change.area_name
                 );
-                let _ = event_tx.send(Event::RoomChange(room_change));
+                session.publish(RoomEvent::RoomChange(room_change));
             }
         }
         "ONLINE_RANK_COUNT" | "ONLINE_RANK_V2" => {
             if let Some(rank) = OnlineRankCountMessage::from_raw(body) {
-                let _ = event_tx.send(Event::UpdateOnline { count: rank.count });
+                session.publish(RoomEvent::UpdateOnline { count: rank.count });
             }
         }
         "LIVE" => {
-            let _ = event_tx.send(Event::LiveStart);
+            session.publish(RoomEvent::LiveStart);
         }
         "PREPARING" => {
-            let _ = event_tx.send(Event::LiveEnd);
+            session.publish(RoomEvent::LiveEnd);
         }
         "WARNING" => {
             if let Some(warning) = WarningMessage::from_raw(body) {
@@ -1759,7 +1363,7 @@ fn handle_message(
                 {
                     error!("Failed to show warning notification: {}", e);
                 }
-                let _ = event_tx.send(Event::Warning(warning));
+                session.publish(RoomEvent::Warning(warning));
             }
         }
         "CUT_OFF" => {
@@ -1773,7 +1377,7 @@ fn handle_message(
                 {
                     error!("Failed to show cutoff notification: {}", e);
                 }
-                let _ = event_tx.send(Event::CutOff(cutoff));
+                session.publish(RoomEvent::CutOff(cutoff));
             }
         }
         // Gift-related cmds we currently ignore — log to detect protocol shifts.
@@ -1790,7 +1394,7 @@ fn handle_message(
 
 fn emit_gift(
     gift: GiftMessage,
-    event_tx: &EventSender,
+    session: &RoomSession,
     database: &Arc<Database>,
     tts_manager: &Arc<TtsManager>,
 ) {
@@ -1811,5 +1415,5 @@ fn emit_gift(
         &gift.gift_info.name,
         gift.num,
     ));
-    let _ = event_tx.send(Event::NewGift(gift));
+    session.publish(RoomEvent::NewGift(gift));
 }

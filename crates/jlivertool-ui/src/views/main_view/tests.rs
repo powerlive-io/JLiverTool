@@ -1,15 +1,15 @@
 use super::{DisplayMessage, MainView};
-use crate::app::UiCommand;
+use crate::app::{RoomCommand, UiCommand};
 use gpui::component::Root;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
-use jlivertool_core::events::Event;
+use jlivertool_core::events::{Event, RoomEvent};
 use jlivertool_core::messages::{DanmuMessage, GiftMessage};
 use serde_json::json;
 use std::sync::mpsc;
 
 fn gift(name: &str) -> Event {
     let body = json!({"data": {"uid": 1, "uname": "观众", "giftId": 1, "giftName": name}});
-    Event::NewGift(GiftMessage::from_raw(&body, 1).unwrap())
+    RoomEvent::NewGift(GiftMessage::from_raw(&body, 1).unwrap()).in_session(0)
 }
 
 fn visible_messages(main: &Entity<MainView>, cx: &TestAppContext) -> Vec<String> {
@@ -31,6 +31,105 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx.debug_bounds(selector).expect(selector);
     cx.simulate_click(bounds.center(), Modifiers::default());
     cx.run_until_parked();
+}
+
+fn snapshot(session: u64, room: u64, live_status: u8) -> Event {
+    RoomEvent::UpdateRoom {
+        room_id: jlivertool_core::types::RoomId::new(0, room, room + 100),
+        title: format!("room {room}"),
+        live_status,
+        area_id: room,
+    }
+    .in_session(session)
+}
+
+#[gpui::test]
+fn room_switch_resets_the_open_audience_window_and_rejects_late_events(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 1)).unwrap();
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    click(window, "main-menu");
+    window.simulate_keystrokes("down enter");
+    let handle = main.read_with(window, |m, _| m.audience_window.unwrap());
+    let fetches = || commands.try_iter().filter_map(|cmd| match cmd {
+        UiCommand::Room { session, command: RoomCommand::FetchAudienceList } => Some((session, 0)),
+        UiCommand::Room { session, command: RoomCommand::FetchGuardList { page } } => Some((session, page)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(fetches(), [(1, 0), (1, 1)]);
+    let mut audience = VisualTestContext::from_window(handle, window);
+    click(&mut audience, "tab-guards");
+    let guards = |session, page| {
+        RoomEvent::GuardListFetched { list: vec![], total: 80, page }.in_session(session)
+    };
+    events.send(guards(1, 1)).unwrap();
+    main.update(window, |m, cx| m.process_events(cx));
+    audience.run_until_parked();
+    click(&mut audience, "load-more-btn");
+    assert_eq!(fetches(), [(1, 2)]);
+
+    let message = |session| {
+        RoomEvent::NewDanmu(
+            DanmuMessage::from_raw(&json!({"info": [[], "旧弹幕", [1, "观众"]]}), None).unwrap(),
+        ).in_session(session)
+    };
+    events.send(message(1)).unwrap();
+    events.send(RoomEvent::ConnectionStatus { connected: true }.in_session(1)).unwrap();
+    events.send(RoomEvent::UpdateOnline { count: 42 }.in_session(1)).unwrap();
+    events.send(snapshot(2, 222, 0)).unwrap();
+    events.send(snapshot(1, 111, 1)).unwrap();
+    events.send(RoomEvent::LiveStart.in_session(1)).unwrap();
+    events.send(guards(1, 2)).unwrap();
+    events.send(message(1)).unwrap();
+    main.update(window, |m, cx| m.process_events(cx));
+    assert_eq!(fetches(), [(2, 0), (2, 1)]);
+    audience.run_until_parked();
+    assert!(audience.debug_bounds("load-more-btn").is_none());
+    events.send(guards(2, 1)).unwrap();
+    main.update(window, |m, cx| m.process_events(cx));
+    audience.run_until_parked();
+    click(&mut audience, "load-more-btn");
+    assert_eq!(fetches(), [(2, 2)]);
+    assert!(visible_messages(&main, window).is_empty());
+    main.read_with(window, |m, _| {
+        assert_eq!(m.room_title, "room 222");
+        assert_eq!((m.live_status, m.connected, m.online_count), (0, false, 0));
+        assert_eq!(m.audience_window, Some(handle));
+    });
+
+    events.send(snapshot(3, 111, 1)).unwrap();
+    events.send(RoomEvent::LiveEnd.in_session(1)).unwrap();
+    events.send(RoomEvent::ConnectionStatus { connected: true }.in_session(1)).unwrap();
+    events.send(RoomEvent::UpdateOnline { count: 42 }.in_session(2)).unwrap();
+    main.update(window, |m, cx| m.process_events(cx));
+    assert_eq!(fetches(), [(3, 0), (3, 1)]);
+    main.read_with(window, |m, cx| {
+        assert_eq!((m.live_status, m.connected, m.online_count), (1, false, 0));
+        m.audience_view.read(cx).fetch_data();
+    });
+    assert_eq!(fetches(), [(3, 0), (3, 1)]);
+}
+
+#[gpui::test]
+fn reconnect_reapplies_live_status_without_clearing_the_feed(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, _) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 111, 0)).unwrap();
+    let msg = DanmuMessage::from_raw(&json!({"info": [[], "保留", [1, "观众"]]}), None).unwrap();
+    events.send(RoomEvent::NewDanmu(msg).in_session(1)).unwrap();
+    for status in [1, 0] {
+        events.send(snapshot(1, 111, status)).unwrap();
+        main.update(cx, |m, cx| {
+            m.process_events(cx);
+            assert_eq!(m.live_status, status);
+        });
+        assert_eq!(visible_messages(&main, cx), ["保留"]);
+    }
 }
 
 #[gpui::test]
@@ -406,7 +505,7 @@ fn history_scrolls_to_the_last_record_without_scrolling_the_feed(cx: &mut TestAp
         )
         .unwrap();
         db.insert_danmu(123, &msg).unwrap();
-        events.send(Event::NewDanmu(msg)).unwrap();
+        events.send(RoomEvent::NewDanmu(msg).in_session(0)).unwrap();
     }
     let main = cx.new(|cx| {
         let mut main = MainView::new(rx, tx, Default::default(), cx);
@@ -500,7 +599,7 @@ fn debug_count_appends_independent_local_messages(cx: &mut TestAppContext) {
     });
     assert!(!commands
         .try_iter()
-        .any(|c| matches!(c, UiCommand::SendDanmu { .. })));
+        .any(|c| matches!(c, UiCommand::Room { command: RoomCommand::SendDanmu(_), .. })));
 }
 
 #[gpui::test]
@@ -518,6 +617,7 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
     window.run_until_parked();
     main.update(window, |view, _| {
         view.room = Some(jlivertool_core::types::RoomId::new(0, 42, 7));
+        view.room_session = 12;
     });
     click(window, "danmu-composer");
     window.simulate_input("/debug sc 按钮测试");
@@ -550,19 +650,19 @@ fn composer_routes_enter_and_send_button_without_broadcasting_commands(cx: &mut 
     let sent: Vec<_> = commands
         .try_iter()
         .filter_map(|cmd| match cmd {
-            UiCommand::SendDanmu { room_id, message } => Some((room_id, message)),
-            UiCommand::StopLive { .. } | UiCommand::UpdateRoomTitle { .. } => {
+            UiCommand::Room { session, command: RoomCommand::SendDanmu(message) } => Some((session, message)),
+            UiCommand::Room { command: RoomCommand::StopLive | RoomCommand::UpdateRoomTitle(_), .. } => {
                 panic!("unexpected room command")
             }
             _ => None,
         })
         .collect();
-    assert_eq!(sent, [(42, "今天 / 明天".into())]);
+    assert_eq!(sent, [(12, "今天 / 明天".into())]);
 }
 
 #[gpui::test]
 fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext) {
-    use jlivertool_core::{database::Database, types::RoomId};
+    use jlivertool_core::database::Database;
 
     cx.update(gpui::init);
     let (events, rx) = mpsc::channel();
@@ -593,12 +693,7 @@ fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext
         log_level: "info".into(),
         auto_update_check: false,
     }).unwrap();
-    events.send(Event::UpdateRoom {
-        room_id: RoomId::new(0, 123, 7),
-        title: String::new(),
-        live_status: 1,
-        area_id: 0,
-    }).unwrap();
+    events.send(snapshot(1, 123, 1)).unwrap();
     let main = cx.new(|cx| {
         let mut main = MainView::new(rx, tx, Default::default(), cx);
         main.set_database(db.into());
@@ -617,7 +712,7 @@ fn danmu_limit_applies_to_room_history_and_live_settings(cx: &mut TestAppContext
         cmd,
         UiCommand::UpdateAdvancedSettings { max_danmu: 50, .. }
     )));
-    events.send(Event::NewDanmu(message(505))).unwrap();
+    events.send(RoomEvent::NewDanmu(message(505)).in_session(1)).unwrap();
     main.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert_eq!(visible_messages(&main, cx), expected(456..506));
@@ -631,7 +726,7 @@ fn gift_switch_hides_and_restores_the_feed_in_arrival_order(cx: &mut TestAppCont
     let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
     events.send(gift("鲜花")).unwrap();
     let danmu = DanmuMessage::from_raw(&json!({"info": [[], "你好", [1, "观众"]]}), None).unwrap();
-    events.send(Event::NewDanmu(danmu)).unwrap();
+    events.send(RoomEvent::NewDanmu(danmu).in_session(0)).unwrap();
 
     cx.add_window(|window, cx| Root::new(main.clone(), window, cx));
     let settings = cx.read(|cx| main.read(cx).setting_view().clone());

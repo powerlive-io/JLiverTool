@@ -23,9 +23,9 @@ use std::sync::{mpsc, Arc};
 
 /// Type alias for simple callbacks (no parameters)
 type SimpleCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-/// Type alias for room-related callbacks (room_id parameter)
+/// Room selection takes a room ID; actions on the selected room take its session.
 type RoomCallback = Arc<dyn Fn(u64, &mut Window, &mut App) + Send + Sync>;
-/// Type alias for start live callback (room_id, area_id parameters)
+/// Type alias for start live callback (session, area_id parameters)
 type StartLiveCallback = Arc<dyn Fn(u64, u64, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for opacity/font size callbacks (f32 parameter)
 type FloatCallback = Arc<dyn Fn(f32, &mut Window, &mut App) + Send + Sync>;
@@ -43,11 +43,9 @@ type PluginImportCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + S
 type PluginRemoveCallback = Arc<dyn Fn(String, std::path::PathBuf, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for advanced settings callback (max_danmu, log_level)
 type AdvancedSettingsCallback = Arc<dyn Fn(usize, String, &mut Window, &mut App) + Send + Sync>;
-/// Type alias for clear data callback
-type ClearDataCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 /// Type alias for open data folder callback
 type OpenDataFolderCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-/// Type alias for room title update callback (room_id, title)
+/// Type alias for room title update callback (session, title)
 type RoomTitleCallback = Arc<dyn Fn(u64, String, &mut Window, &mut App) + Send + Sync>;
 /// Type alias for update check callback
 type UpdateCheckCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
@@ -75,6 +73,8 @@ pub struct SettingView {
     settings: Arc<RwLock<SettingsData>>,
     // Room ID display
     room_id: Option<u64>,
+    room_session: u64,
+    is_live: bool,
     // Room owner UID (to check if user owns the room)
     room_owner_uid: Option<u64>,
     // Room title (for room owners to edit)
@@ -131,7 +131,7 @@ pub struct SettingView {
     max_danmu_count: Arc<RwLock<usize>>,
     log_level: Arc<RwLock<String>>,
     on_advanced_settings_change: Option<AdvancedSettingsCallback>,
-    on_clear_data: Option<ClearDataCallback>,
+    on_clear_data: Option<RoomCallback>,
     on_open_data_folder: Option<OpenDataFolderCallback>,
     on_room_title_change: Option<RoomTitleCallback>,
     show_clear_data_confirm: bool,
@@ -314,6 +314,8 @@ impl SettingView {
         Self {
             settings: Arc::new(RwLock::new(SettingsData::default())),
             room_id: None,
+            room_session: 0,
+            is_live: false,
             room_owner_uid: None,
             room_title: String::new(),
             area_id: 0,
@@ -374,14 +376,19 @@ impl SettingView {
         self.feedback_data_directory = Some(directory);
     }
 
-    /// Set room ID and owner UID to display
-    pub fn set_room_id(&mut self, room_id: Option<u64>, owner_uid: Option<u64>, cx: &mut Context<Self>) {
-        self.room_id = room_id;
-        self.room_owner_uid = owner_uid;
+    pub fn set_room(&mut self, session: u64, room_id: u64, owner_uid: u64, cx: &mut Context<Self>) {
+        if self.room_session != session {
+            self.show_clear_data_confirm = false;
+            self.hide_face_auth_dialog(cx);
+            self.clear_rtmp_info(cx);
+        }
+        self.room_session = session;
+        self.room_id = Some(room_id);
+        self.room_owner_uid = Some(owner_uid);
         // Update input text if not editing
         if !self.room_input.read().editing {
             let mut input = self.room_input.write();
-            input.input_text = room_id.map(|id| id.to_string()).unwrap_or_default();
+            input.input_text = room_id.to_string();
             input.error = false;
         }
         cx.notify();
@@ -596,7 +603,7 @@ impl SettingView {
     /// Set clear data callback
     pub fn on_clear_data<F>(&mut self, callback: F)
     where
-        F: Fn(&mut Window, &mut App) + Send + Sync + 'static,
+        F: Fn(u64, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.on_clear_data = Some(Arc::new(callback));
     }
@@ -708,11 +715,20 @@ impl SettingView {
     }
 
     pub fn set_rtmp_info(&mut self, addr: String, code: String, cx: &mut Context<Self>) {
+        self.is_live = true;
         *self.rtmp_info.write() = Some(RtmpInfo { addr, code });
         cx.notify();
     }
 
-    pub fn clear_rtmp_info(&mut self, cx: &mut Context<Self>) {
+    pub fn set_live_status(&mut self, status: u8, cx: &mut Context<Self>) {
+        self.is_live = status == 1;
+        if !self.is_live {
+            self.clear_rtmp_info(cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_rtmp_info(&mut self, cx: &mut Context<Self>) {
         *self.rtmp_info.write() = None;
         cx.notify();
     }
@@ -1165,7 +1181,7 @@ impl SettingView {
         }
 
         let state =
-            window.use_keyed_state(SharedString::from("room-input-state"), cx, |window, cx| {
+            window.use_keyed_state(SharedString::from(format!("room-input-state-{current_room_id:?}")), cx, |window, cx| {
                 let initial_value = current_room_id.map(|id| id.to_string()).unwrap_or_default();
 
                 let input = cx.new(|cx| {
@@ -1185,7 +1201,7 @@ impl SettingView {
         }
 
         let title_state =
-            window.use_keyed_state(SharedString::from("room-title-input-state"), cx, |window, cx| {
+            window.use_keyed_state(SharedString::from(format!("room-title-input-state-{current_room_id:?}")), cx, |window, cx| {
                 let input = cx.new(|cx| {
                     gpui::component::input::InputState::new(window, cx)
                         .placeholder("输入直播间标题...")
@@ -1293,7 +1309,7 @@ impl SettingView {
                                             ))
                                             .child({
                                                 let title_input_state = title_input_state.clone();
-                                                let room_id = current_room_id;
+                                                let session = self.room_session;
                                                 let callback = on_room_title_change.clone();
                                                 div()
                                                     .id("update-title-btn")
@@ -1308,10 +1324,8 @@ impl SettingView {
                                                     .child("更新")
                                                     .on_click(move |_event, window, cx| {
                                                         let title = title_input_state.read(cx).text().to_string();
-                                                        if let Some(room_id) = room_id {
-                                                            if let Some(ref cb) = callback {
-                                                                cb(room_id, title, window, cx);
-                                                            }
+                                                        if let Some(ref cb) = callback {
+                                                            cb(session, title, window, cx);
                                                         }
                                                     })
                                             }),
@@ -1326,9 +1340,9 @@ impl SettingView {
         let on_start_live = self.on_start_live.clone();
         let on_stop_live = self.on_stop_live.clone();
         let rtmp_info = self.rtmp_info.read().clone();
-        let room_id = self.room_id;
+        let session = self.room_session;
         let area_id = self.area_id;
-        let is_live = rtmp_info.is_some();
+        let is_live = self.is_live;
 
         self.render_section_card(
             v_flex()
@@ -1384,8 +1398,10 @@ impl SettingView {
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(Colors::text_muted())
-                                                .child(if is_live {
+                                                .child(if rtmp_info.is_some() {
                                                     "推流信息已就绪"
+                                                } else if is_live {
+                                                    "当前直播间正在直播"
                                                 } else {
                                                     "点击下方按钮开始直播"
                                                 }),
@@ -1458,9 +1474,7 @@ impl SettingView {
                                         .child("开始直播")
                                         .on_click(cx.listener(move |_view, _event, window, cx| {
                                             if let Some(ref callback) = on_start_live {
-                                                if let Some(room_id) = room_id {
-                                                    callback(room_id, area_id, window, cx);
-                                                }
+                                                callback(session, area_id, window, cx);
                                             }
                                         })),
                                 )
@@ -1506,9 +1520,7 @@ impl SettingView {
                                         .child("停止直播")
                                         .on_click(cx.listener(move |_view, _event, window, cx| {
                                             if let Some(ref callback) = on_stop_live {
-                                                if let Some(room_id) = room_id {
-                                                    callback(room_id, window, cx);
-                                                }
+                                                callback(session, window, cx);
                                             }
                                         })),
                                 ),
@@ -3289,6 +3301,7 @@ impl SettingView {
                                         )
                                         .child({
                                             let callback = on_clear_data.clone();
+                                            let session = self.room_session;
                                             div()
                                                 .id("confirm-clear-data-btn")
                                                 .px_3()
@@ -3302,7 +3315,7 @@ impl SettingView {
                                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                                     this.show_clear_data_confirm = false;
                                                     if let Some(ref cb) = callback {
-                                                        cb(window, cx);
+                                                        cb(session, window, cx);
                                                     }
                                                     cx.notify();
                                                 }))

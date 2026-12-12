@@ -17,6 +17,24 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+/// Commands for the active room, separate from requests to replace it.
+#[derive(Debug)]
+pub enum RoomCommand {
+    SendDanmu(String),
+    UpdateRoomTitle(String),
+    StartLive { area_v2: u64 },
+    StopLive,
+    FetchAudienceList,
+    FetchGuardList { page: u32 },
+    ClearAllData,
+}
+
+impl RoomCommand {
+    pub fn in_session(self, session: u64) -> UiCommand {
+        UiCommand::Room { session, command: self }
+    }
+}
+
 /// UI command that can be sent from UI to backend
 #[derive(Debug)]
 pub enum UiCommand {
@@ -42,14 +60,7 @@ pub enum UiCommand {
     },
     /// Change room
     ChangeRoom(u64),
-    /// Send danmu message
-    SendDanmu { room_id: u64, message: String },
-    /// Update room title
-    UpdateRoomTitle { room_id: u64, title: String },
-    /// Start live streaming
-    StartLive { room_id: u64, area_v2: u64 },
-    /// Stop live streaming
-    StopLive { room_id: u64 },
+    Room { session: u64, command: RoomCommand },
     /// Update window display settings
     UpdateWindowSettings {
         lite_mode: bool,
@@ -69,10 +80,6 @@ pub enum UiCommand {
     UpdateAlwaysOnTop(bool),
     /// Fetch user info by UID
     FetchUserInfo { uid: u64 },
-    /// Fetch audience list (online gold rank)
-    FetchAudienceList { room_id: u64, ruid: u64 },
-    /// Fetch guard list
-    FetchGuardList { room_id: u64, ruid: u64, page: u32 },
     /// Save window bounds
     SaveWindowBounds {
         window_type: WindowType,
@@ -113,8 +120,6 @@ pub enum UiCommand {
     },
     /// Update advanced settings (max danmu count, log level)
     UpdateAdvancedSettings { max_danmu: usize, log_level: String },
-    /// Clear all data (danmu, gifts, superchats)
-    ClearAllData,
     /// Open data folder
     OpenDataFolder,
     /// Check for updates
@@ -396,12 +401,12 @@ pub fn run_app_with_tray(
                                     cx.refresh_windows();
                                 });
                             }
-                            TrayCommand::StartLive(room_id, area_v2) => {
+                            TrayCommand::StartLive(session, area_v2) => {
                                 let _ = command_tx_clone
-                                    .send(UiCommand::StartLive { room_id, area_v2 });
+                                    .send(RoomCommand::StartLive { area_v2 }.in_session(session));
                             }
-                            TrayCommand::StopLive(room_id) => {
-                                let _ = command_tx_clone.send(UiCommand::StopLive { room_id });
+                            TrayCommand::StopLive(session) => {
+                                let _ = command_tx_clone.send(RoomCommand::StopLive.in_session(session));
                             }
                             TrayCommand::ToggleClickThrough => {
                                 let click_through = tray_mgr.lock().toggle_click_through();
