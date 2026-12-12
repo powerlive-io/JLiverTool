@@ -1027,20 +1027,13 @@ async fn handle_commands(
                 let plugins_dir = config.read().data_dir().join("plugins");
                 let pm = plugin_manager.clone();
                 let event_tx = event_tx.clone();
+                let download = pm.lock().download_plugin_from_github(github_url, plugins_dir);
 
                 tokio::spawn(async move {
-                    // Download plugin files (this is the async part)
-                    let result = jlivertool_plugin::PluginManager::download_plugin_from_github(
-                        &github_url,
-                        &plugins_dir,
-                    )
-                    .await;
-
-                    match result {
-                        Ok(plugin_dir) => {
-                            // Load the plugin (sync, needs lock)
-                            let load_result = pm.lock().load_plugin(plugin_dir);
-                            match load_result {
+                    match download.await {
+                        Ok(staged) => {
+                            let mut pm = pm.lock();
+                            match pm.install_plugin(staged) {
                                 Ok(plugin_id) => {
                                     info!("Successfully imported plugin: {}", plugin_id);
                                     let _ = event_tx.send(Event::PluginImportResult {
@@ -1049,7 +1042,6 @@ async fn handle_commands(
                                     });
 
                                     // Refresh plugins list
-                                    let pm = pm.lock();
                                     let plugin_events: Vec<
                                         jlivertool_core::events::PluginInfoEvent,
                                     > = pm

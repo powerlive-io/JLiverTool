@@ -1,14 +1,20 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::future::Future;
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tempfile::TempDir;
 use tokio::sync::broadcast;
 
 use crate::events::PluginEvent;
 use crate::http_server::PluginHttpServer;
 use crate::plugin::{Plugin, PluginMeta, PluginState};
 use crate::ws_server::PluginWsServer;
+
+#[cfg(test)]
+mod tests;
 
 /// GitHub API response for repository contents
 #[derive(Debug, serde::Deserialize)]
@@ -20,9 +26,61 @@ struct GitHubContent {
     download_url: Option<String>,
 }
 
+/// Dropping an abandoned or failed import removes only its private workspace.
+pub struct StagedPlugin {
+    workspace: TempDir,
+    destination: PathBuf,
+    meta: PluginMeta,
+    previous: Option<Arc<Plugin>>,
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.ends_with(['.', ' '])
+            && !name.contains(['/', '\\', ':', '\0'])
+            && matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            ),
+        "Invalid plugin path component: {name:?}"
+    );
+    Ok(())
+}
+
+fn read_meta(path: &Path) -> Result<PluginMeta> {
+    let meta_path = path.join("meta.json");
+    let meta_content = fs::read_to_string(&meta_path)
+        .with_context(|| format!("Failed to read meta.json at {:?}", meta_path))?;
+    let meta: PluginMeta = serde_json::from_str(&meta_content)
+        .with_context(|| format!("Failed to parse meta.json at {:?}", meta_path))?;
+    ensure!(!meta.id.trim().is_empty(), "Plugin ID is empty");
+    Ok(meta)
+}
+
+fn validate_plugin(path: &Path) -> Result<PluginMeta> {
+    let meta = read_meta(path)?;
+    let index = Path::new(&meta.index);
+    ensure!(
+        !meta.index.contains(['\\', ':'])
+            && index
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+        "Invalid plugin index: {:?}",
+        meta.index
+    );
+    let index_path = path.join(index);
+    ensure!(
+        index_path.is_file() && index_path.canonicalize()?.starts_with(path.canonicalize()?),
+        "Plugin index is not a file inside the plugin: {:?}",
+        index_path
+    );
+    Ok(meta)
+}
+
 /// Plugin manager handles plugin lifecycle and event broadcasting
 pub struct PluginManager {
-    plugins: Arc<RwLock<HashMap<String, Plugin>>>,
+    plugins: RwLock<HashMap<String, Arc<Plugin>>>,
     ws_server: Option<PluginWsServer>,
     http_server: Option<PluginHttpServer>,
     plugins_dir: Option<PathBuf>,
@@ -31,7 +89,7 @@ pub struct PluginManager {
 impl PluginManager {
     pub fn new() -> Self {
         Self {
-            plugins: Arc::new(RwLock::new(HashMap::new())),
+            plugins: RwLock::new(HashMap::new()),
             ws_server: None,
             http_server: None,
             plugins_dir: None,
@@ -116,37 +174,27 @@ impl PluginManager {
     }
 
     pub fn load_plugin(&self, path: PathBuf) -> Result<String> {
-        let meta_path = path.join("meta.json");
-        let meta_content = fs::read_to_string(&meta_path)
-            .with_context(|| format!("Failed to read meta.json at {:?}", meta_path))?;
+        let meta = validate_plugin(&path)?;
+        Ok(self.register_plugin(meta, path))
+    }
 
-        let meta: PluginMeta = serde_json::from_str(&meta_content)
-            .with_context(|| format!("Failed to parse meta.json at {:?}", meta_path))?;
-
+    fn register_plugin(&self, meta: PluginMeta, path: PathBuf) -> String {
         let plugin_id = meta.id.clone();
-
-        // Verify index file exists
-        let index_path = path.join(&meta.index);
-        if !index_path.exists() {
-            anyhow::bail!("Plugin index file not found: {:?}", index_path);
-        }
-
         let mut plugin = Plugin::new(meta, path);
         plugin.state = PluginState::Loaded;
 
         self.plugins
             .write()
             .unwrap()
-            .insert(plugin_id.clone(), plugin);
+            .insert(plugin_id.clone(), Arc::new(plugin));
 
         log::info!("Loaded plugin: {}", plugin_id);
-        Ok(plugin_id)
+        plugin_id
     }
 
     pub fn unload_plugin(&self, plugin_id: &str) -> Result<()> {
         let mut plugins = self.plugins.write().unwrap();
-        if let Some(mut plugin) = plugins.remove(plugin_id) {
-            plugin.state = PluginState::Unloaded;
+        if plugins.remove(plugin_id).is_some() {
             log::info!("Unloaded plugin: {}", plugin_id);
             Ok(())
         } else {
@@ -174,7 +222,11 @@ impl PluginManager {
     }
 
     pub fn get_plugin(&self, plugin_id: &str) -> Option<Plugin> {
-        self.plugins.read().unwrap().get(plugin_id).cloned()
+        self.plugins
+            .read()
+            .unwrap()
+            .get(plugin_id)
+            .map(|p| (**p).clone())
     }
 
     /// Clear all loaded plugins
@@ -184,8 +236,14 @@ impl PluginManager {
 
     /// Remove a plugin by ID and delete its directory
     pub fn remove_plugin(&self, plugin_id: &str, plugin_path: &PathBuf) -> Result<()> {
-        // Remove from loaded plugins
-        self.plugins.write().unwrap().remove(plugin_id);
+        let mut plugins = self.plugins.write().unwrap();
+        ensure!(
+            plugins
+                .get(plugin_id)
+                .is_some_and(|plugin| plugin.path == *plugin_path),
+            "Plugin no longer loaded at {:?}",
+            plugin_path
+        );
 
         // Delete the plugin directory
         if plugin_path.exists() && plugin_path.is_dir() {
@@ -193,6 +251,7 @@ impl PluginManager {
             log::info!("Removed plugin directory: {:?}", plugin_path);
         }
 
+        plugins.remove(plugin_id);
         Ok(())
     }
 
@@ -230,145 +289,186 @@ impl PluginManager {
         Ok(loaded)
     }
 
-    /// Import a plugin from a GitHub URL
-    /// Supports URLs like: https://github.com/owner/repo/tree/branch/path/to/plugin
-    /// Branch can contain slashes (e.g., feat/refactor-rust)
-    /// Returns the plugin directory path on success
-    pub async fn download_plugin_from_github(
+    /// Snapshot the loaded plugins before spawning the download. The returned
+    /// future owns its inputs so the manager can be unlocked before awaiting.
+    pub fn download_plugin_from_github(
+        &self,
+        github_url: String,
+        plugins_dir: PathBuf,
+    ) -> impl Future<Output = Result<StagedPlugin>> + Send + 'static {
+        let snapshot = self.plugins.read().unwrap().values().cloned().collect();
+        async move {
+            Self::stage_github_plugin(
+                &github_url,
+                &plugins_dir,
+                snapshot,
+                "https://api.github.com",
+                &reqwest::Client::new(),
+            )
+            .await
+        }
+    }
+
+    async fn stage_github_plugin(
         github_url: &str,
-        plugins_dir: &PathBuf,
-    ) -> Result<PathBuf> {
+        plugins_dir: &Path,
+        snapshot: Vec<Arc<Plugin>>,
+        api: &str,
+        client: &reqwest::Client,
+    ) -> Result<StagedPlugin> {
         // Parse GitHub URL
         // Format: https://github.com/owner/repo/tree/branch/path/to/plugin
-        let url = github_url.trim();
+        let url = github_url
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap()
+            .trim_end_matches('/');
 
         let url_path = url
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_start_matches("github.com/");
 
-        // Find /tree/ to split owner/repo from branch/path
-        let tree_idx = url_path.find("/tree/");
-        if tree_idx.is_none() {
-            anyhow::bail!("Invalid GitHub URL format. URL should contain '/tree/'");
-        }
-        let tree_idx = tree_idx.unwrap();
-
-        let owner_repo = &url_path[..tree_idx];
-        let branch_and_path = &url_path[tree_idx + 6..]; // Skip "/tree/"
-
-        let owner_repo_parts: Vec<&str> = owner_repo.split('/').collect();
-        if owner_repo_parts.len() < 2 {
-            anyhow::bail!("Invalid GitHub URL format. Expected: https://github.com/owner/repo/tree/branch/path");
-        }
-
-        let owner = owner_repo_parts[0];
-        let repo = owner_repo_parts[1];
+        let (owner_repo, branch_and_path) = url_path
+            .split_once("/tree/")
+            .context("Invalid GitHub URL: expected /tree/branch/path")?;
+        let (owner, repo) = owner_repo
+            .split_once('/')
+            .context("Invalid GitHub URL: expected owner/repo")?;
+        validate_name(owner)?;
+        validate_name(repo)?;
+        let contents_url = format!("{api}/repos/{owner}/{repo}/contents");
 
         // Now we need to figure out where branch ends and path begins
         // Branch names can contain slashes, so we try progressively longer branch names
         // until we find one that works with the GitHub API
         let branch_path_parts: Vec<&str> = branch_and_path.split('/').collect();
-
-        let mut branch = String::new();
-        let mut path = String::new();
-        let mut found = false;
-
-        let client = reqwest::Client::new();
+        for part in &branch_path_parts {
+            validate_name(part)?;
+        }
 
         // Try each possible split point
         for i in 1..=branch_path_parts.len() {
-            let try_branch = branch_path_parts[..i].join("/");
-            let try_path = if i < branch_path_parts.len() {
-                branch_path_parts[i..].join("/")
-            } else {
-                String::new()
-            };
+            let branch = branch_path_parts[..i].join("/");
+            let path = branch_path_parts[i..].join("/");
+            let response = Self::github_contents(client, &contents_url, &branch, &path).await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
 
-            // Test if this branch exists by trying to fetch the contents
-            let api_url = format!(
-                "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-                owner, repo, try_path, try_branch
+            let name = branch_path_parts[i..].last().copied().unwrap_or(repo);
+            let destination = plugins_dir.join(name);
+            // Nest both trees one level below a unique sibling so a refresh
+            // never sees a temporary meta.json, and renames stay on one volume.
+            fs::create_dir_all(plugins_dir)?;
+            let workspace = tempfile::Builder::new()
+                .prefix(".import-")
+                .tempdir_in(plugins_dir)?;
+            let staged = workspace.path().join("new");
+            fs::create_dir(&staged)?;
+            Self::download_github_folder(client, &contents_url, &branch, response, &staged).await?;
+            let meta = validate_plugin(&staged)?;
+            // The desktop Open action always requests this URL.
+            ensure!(
+                staged.join("index.html").is_file(),
+                "Missing plugin index.html"
             );
+            let previous = snapshot
+                .into_iter()
+                .find(|plugin| plugin.path == destination);
+            return Ok(StagedPlugin {
+                workspace,
+                destination,
+                meta,
+                previous,
+            });
+        }
 
-            log::debug!("Trying branch '{}' with path '{}'", try_branch, try_path);
+        anyhow::bail!(
+            "Could not find valid branch/path combination. Please check the URL is correct."
+        )
+    }
 
-            let response = client
-                .get(&api_url)
-                .header("User-Agent", "JLiverTool")
-                .header("Accept", "application/vnd.github.v3+json")
-                .send()
-                .await;
-
-            if let Ok(resp) = response {
-                if resp.status().is_success() {
-                    branch = try_branch;
-                    path = try_path;
-                    found = true;
-                    break;
-                }
+    /// Commit without awaiting or releasing the manager lock. An Arc identifies
+    /// one load, even when two versions have identical IDs and metadata.
+    pub fn install_plugin(&mut self, staged: StagedPlugin) -> Result<String> {
+        let StagedPlugin {
+            workspace,
+            destination,
+            meta,
+            previous,
+        } = staged;
+        let plugins = self.plugins.get_mut().unwrap();
+        let current = plugins.get(&meta.id);
+        let backup = workspace.path().join("old");
+        if let Some(previous) = &previous {
+            ensure!(
+                current.is_some_and(|plugin| Arc::ptr_eq(previous, plugin)),
+                "Plugin at {:?} changed or has a different ID; retry the import",
+                destination
+            );
+            ensure!(
+                destination.symlink_metadata()?.is_dir()
+                    && destination.join("meta.json").symlink_metadata()?.is_file()
+                    && read_meta(&destination)?.id == meta.id,
+                "Refusing to replace unrelated directory: {:?}",
+                destination
+            );
+            fs::rename(&destination, &backup).context("Failed to back up existing plugin")?;
+        } else {
+            ensure!(
+                current.is_none() && !plugins.values().any(|plugin| plugin.path == destination),
+                "Plugin ID or directory is already in use: {}",
+                meta.id
+            );
+            // Also reject unregistered directories, files and dangling links.
+            match destination.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("Refusing to replace existing path: {:?}", destination),
             }
         }
 
-        if !found {
-            anyhow::bail!(
-                "Could not find valid branch/path combination. Please check the URL is correct."
-            );
+        if let Err(error) = fs::rename(workspace.path().join("new"), &destination) {
+            if previous.is_some() {
+                if let Err(restore) = fs::rename(&backup, &destination) {
+                    // Never let TempDir delete the only remaining copy.
+                    let _ = workspace.keep();
+                    anyhow::bail!("Install failed ({error}); rollback failed ({restore}); original plugin saved at {:?}", backup);
+                }
+            }
+            return Err(error).context("Failed to install plugin");
         }
 
-        // Extract plugin folder name from path
-        let plugin_folder_name = path
-            .split('/')
-            .last()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(repo);
-
-        log::info!(
-            "Importing plugin from GitHub: {}/{} branch:{} path:{}",
-            owner,
-            repo,
-            branch,
-            path
-        );
-
-        // Create plugin directory
-        let plugin_dir = plugins_dir.join(plugin_folder_name);
-        if plugin_dir.exists() {
-            // Remove existing plugin directory
-            fs::remove_dir_all(&plugin_dir)?;
-        }
-        fs::create_dir_all(&plugin_dir)?;
-
-        // Download plugin files recursively
-        Self::download_github_folder(owner, repo, &branch, &path, &plugin_dir).await?;
-
-        Ok(plugin_dir)
+        // Validation already succeeded. No fallible disk reads after the swap.
+        Ok(self.register_plugin(meta, destination))
     }
 
-    /// Recursively download a folder from GitHub
-    async fn download_github_folder(
-        owner: &str,
-        repo: &str,
+    async fn github_contents(
+        client: &reqwest::Client,
+        contents_url: &str,
         branch: &str,
         path: &str,
-        local_dir: &PathBuf,
-    ) -> Result<()> {
-        let api_url = format!(
-            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-            owner, repo, path, branch
-        );
-
-        log::debug!("Fetching GitHub contents: {}", api_url);
-
-        let client = reqwest::Client::new();
-        let response = client
-            .get(&api_url)
+    ) -> Result<reqwest::Response> {
+        client
+            .get(format!("{contents_url}/{path}"))
+            .query(&[("ref", branch)])
             .header("User-Agent", "JLiverTool")
             .header("Accept", "application/vnd.github.v3+json")
             .send()
             .await
-            .with_context(|| format!("Failed to fetch GitHub API: {}", api_url))?;
+            .with_context(|| format!("Failed to fetch GitHub contents: {path}"))
+    }
 
+    /// Recursively download a folder from GitHub
+    async fn download_github_folder(
+        client: &reqwest::Client,
+        contents_url: &str,
+        branch: &str,
+        response: reqwest::Response,
+        local_dir: &Path,
+    ) -> Result<()> {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -381,39 +481,48 @@ impl PluginManager {
             .with_context(|| "Failed to parse GitHub API response")?;
 
         for item in contents {
+            validate_name(&item.name)?;
             let local_path = local_dir.join(&item.name);
 
             if item.content_type == "file" {
-                if let Some(download_url) = item.download_url {
-                    log::debug!("Downloading file: {} -> {:?}", item.name, local_path);
-
-                    let file_response = client
-                        .get(&download_url)
-                        .header("User-Agent", "JLiverTool")
-                        .send()
-                        .await
-                        .with_context(|| format!("Failed to download file: {}", download_url))?;
-
-                    let bytes = file_response
-                        .bytes()
-                        .await
-                        .with_context(|| format!("Failed to read file content: {}", item.name))?;
-
-                    fs::write(&local_path, &bytes)
-                        .with_context(|| format!("Failed to write file: {:?}", local_path))?;
-                }
+                let download_url = item
+                    .download_url
+                    .with_context(|| format!("Missing download URL: {}", item.path))?;
+                let file_response = client
+                    .get(&download_url)
+                    .header("User-Agent", "JLiverTool")
+                    .send()
+                    .await
+                    .with_context(|| format!("Failed to download file: {}", item.path))?;
+                ensure!(
+                    file_response.status().is_success(),
+                    "Failed to download {}: {}",
+                    item.path,
+                    file_response.status()
+                );
+                let bytes = file_response
+                    .bytes()
+                    .await
+                    .with_context(|| format!("Failed to read file content: {}", item.name))?;
+                fs::File::create_new(&local_path)?
+                    .write_all(&bytes)
+                    .with_context(|| format!("Failed to write file: {:?}", local_path))?;
             } else if item.content_type == "dir" {
-                fs::create_dir_all(&local_path)?;
+                fs::create_dir(&local_path)?;
+                let response =
+                    Self::github_contents(client, contents_url, branch, &item.path).await?;
 
                 // Recursively download subdirectory
                 Box::pin(Self::download_github_folder(
-                    owner,
-                    repo,
+                    client,
+                    contents_url,
                     branch,
-                    &item.path,
+                    response,
                     &local_path,
                 ))
                 .await?;
+            } else {
+                anyhow::bail!("Unsupported GitHub entry: {}", item.path);
             }
         }
 
