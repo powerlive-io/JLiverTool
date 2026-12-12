@@ -274,6 +274,11 @@ impl MainView {
                     });
                     self.update_tray_state();
                 }
+                Event::LoginPersistence { login, saved } if login == self.login => {
+                    self.setting_view.update(cx, |view, cx| {
+                        view.set_login_persistence(saved, cx);
+                    });
+                }
                 Event::OnlineGiftTypesFetched {
                     request_id,
                     account_uid,

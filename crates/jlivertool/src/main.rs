@@ -637,11 +637,27 @@ fn login_user_info(nav: NavData) -> UserInfoData {
 struct Login {
     id: u64,
     api: BiliApi,
+    pending_save: Option<AccountSave>,
+}
+
+#[derive(Clone)]
+enum AccountSave {
+    Login(Cookies),
+    Clear,
+}
+
+impl AccountSave {
+    fn cookies(&self) -> Option<Cookies> {
+        match self {
+            Self::Login(cookies) => Some(cookies.clone()),
+            Self::Clear => None,
+        }
+    }
 }
 
 impl Login {
     fn guest(api: BiliApi) -> Self {
-        Self { id: 0, api }
+        Self { id: 0, api, pending_save: None }
     }
 
     // Called under the watch writer so startup, QR confirmation and logout
@@ -652,21 +668,54 @@ impl Login {
         config: &RwLock<ConfigStore>,
         events: &EventSender,
     ) {
-        let (cookies, user_info) = match account {
-            Some(account) => (Some(account.cookies), account.user_info),
-            None => (None, None),
+        let (save, user_info) = match account {
+            Some(account) => (AccountSave::Login(account.cookies), account.user_info),
+            None => (AccountSave::Clear, None),
         };
         self.id += 1;
-        self.api.set_cookies(cookies.clone());
-        if let Err(e) = config.write().set_cookies(cookies) {
-            error!("Failed to persist login: {e}");
+        self.api.set_cookies(save.cookies());
+        if matches!(save, AccountSave::Clear) {
+            config.write().forget_cookies();
         }
+        self.pending_save = Some(save);
         let _ = events.send(Event::LoginStatusChanged {
             login: self.id,
             logged_in: self.api.live_identity().is_some(),
             user_info,
         });
+        self.persist(config, events, false);
     }
+
+    fn persist(&mut self, config: &RwLock<ConfigStore>, events: &EventSender, retry: bool) {
+        let Some(save) = &self.pending_save else { return };
+        if let Err(e) = config.write().set_cookies(save.cookies()) {
+            warn!("Failed to persist account change: {e}");
+        } else {
+            self.pending_save = None;
+        }
+        if retry || self.pending_save.is_some() {
+            let _ = events.send(Event::LoginPersistence {
+                login: self.id,
+                saved: self.pending_save.is_none(),
+            });
+        }
+    }
+}
+
+fn retry_login_persistence(
+    login: &watch::Sender<Login>,
+    id: u64,
+    config: &RwLock<ConfigStore>,
+    events: &EventSender,
+) {
+    // Serialize with account changes but don't reconnect the socket or
+    // repeat remote logout. A later transition supersedes this write.
+    login.send_if_modified(|current| {
+        if current.id == id {
+            current.persist(config, events, true);
+        }
+        false
+    });
 }
 
 fn finish_initial_login(
@@ -703,11 +752,12 @@ fn update_advanced_settings(
     log_level: &str,
     log_filter: &LogFilter,
 ) {
-    if let Err(e) = config.set("max_danmu_count", max_danmu) {
-        error!("Failed to save max_danmu_count: {}", e);
-    }
-    if let Err(e) = config.set("log_level", log_level) {
-        error!("Failed to save log_level: {}", e);
+    if let Err(e) = config.set_many(&[
+        ("max_danmu_count", max_danmu.into()),
+        ("log_level", log_level.into()),
+    ]) {
+        error!("Failed to save advanced settings: {e}");
+        return;
     }
     log_filter.apply(log_level);
 }
@@ -877,6 +927,9 @@ async fn handle_commands(
                     previous.logout().await
                 });
             }
+            UiCommand::RetryLoginPersistence { login: id } => {
+                retry_login_persistence(&login, id, &config, &event_tx);
+            }
             UiCommand::ChangeRoom { request_id, room_id } => {
                 if switch_tx.send((request_id, room_id)).is_err() {
                     let _ = event_tx.send(Event::RoomSwitchFinished { request_id, success: false });
@@ -915,24 +968,15 @@ async fn handle_commands(
                     "Updating window settings: lite_mode={lite_mode}, medal_display={medal_display}, interact_display={interact_display}, gift_display={gift_display}, guard_effect={guard_effect}, level_effect={level_effect}"
                 );
 
-                let config_write = config.write();
-                if let Err(e) = config_write.set("lite_mode", lite_mode) {
-                    error!("Failed to save lite_mode: {}", e);
-                }
-                if let Err(e) = config_write.set("medal_display", medal_display) {
-                    error!("Failed to save medal_display: {}", e);
-                }
-                if let Err(e) = config_write.set("interact_display", interact_display) {
-                    error!("Failed to save interact_display: {}", e);
-                }
-                if let Err(e) = config_write.set("gift_display", gift_display) {
-                    error!("Failed to save gift_display: {}", e);
-                }
-                if let Err(e) = config_write.set("guard_effect", guard_effect) {
-                    error!("Failed to save guard_effect: {}", e);
-                }
-                if let Err(e) = config_write.set("level_effect", level_effect) {
-                    error!("Failed to save level_effect: {}", e);
+                if let Err(e) = config.write().set_many(&[
+                    ("lite_mode", lite_mode.into()),
+                    ("medal_display", medal_display.into()),
+                    ("interact_display", interact_display.into()),
+                    ("gift_display", gift_display.into()),
+                    ("guard_effect", guard_effect.into()),
+                    ("level_effect", level_effect.into()),
+                ]) {
+                    error!("Failed to save window settings: {e}");
                 }
             }
             UiCommand::UpdateOpacity(opacity) => {
@@ -946,12 +990,11 @@ async fn handle_commands(
             UiCommand::UpdateTheme(theme) => {
                 info!("Updating theme to {}", theme);
 
-                // Update the UI theme
-                jlivertool_ui::set_theme(&theme);
-
                 let config_write = config.write();
                 if let Err(e) = config_write.set("theme", &theme) {
                     error!("Failed to save theme: {}", e);
+                } else {
+                    jlivertool_ui::set_theme(&theme);
                 }
             }
             UiCommand::UpdateFontSize(font_size) => {
@@ -1016,43 +1059,43 @@ async fn handle_commands(
                     "Updating TTS enabled: danmu={}, gift={}, superchat={}",
                     danmu, gift, superchat
                 );
+                if let Err(e) = config.write().set_many(&[
+                    ("tts_enabled", danmu.into()),
+                    ("tts_gift_enabled", gift.into()),
+                    ("tts_sc_enabled", superchat.into()),
+                ]) {
+                    error!("Failed to save TTS switches: {e}");
+                    continue;
+                }
                 tts_manager.set_enabled(TtsEnabled {
                     danmu,
                     gift,
                     superchat,
                 });
-                // Save to config
-                let config_write = config.write();
-                if let Err(e) = config_write.set("tts_enabled", danmu) {
-                    error!("Failed to save tts_enabled: {}", e);
-                }
-                if let Err(e) = config_write.set("tts_gift_enabled", gift) {
-                    error!("Failed to save tts_gift_enabled: {}", e);
-                }
-                if let Err(e) = config_write.set("tts_sc_enabled", superchat) {
-                    error!("Failed to save tts_sc_enabled: {}", e);
-                }
             }
             UiCommand::UpdateTtsVolume(volume) => {
                 info!("Updating TTS volume to {}", volume);
-                tts_manager.set_volume(volume);
                 if let Err(e) = config.write().set("tts_volume", volume) {
                     error!("Failed to save tts_volume: {}", e);
+                } else {
+                    tts_manager.set_volume(volume);
                 }
             }
             UiCommand::UpdateTtsProvider(provider) => {
                 let store = config.read();
-                let profile = provider.profile_key().and_then(|k| store.get(k));
-                tts_manager.set_source(provider, profile.unwrap_or_default());
                 if let Err(e) = store.set("tts_provider", provider) {
                     error!("Failed to save tts_provider: {}", e);
+                    continue;
                 }
+                let profile = provider.profile_key().and_then(|k| store.get(k));
+                tts_manager.set_source(provider, profile.unwrap_or_default());
             }
             UiCommand::UpdateTtsProfile(provider, profile) => {
                 let Some(key) = provider.profile_key() else { continue };
                 let store = config.read();
                 if let Err(e) = store.set(key, &profile) {
                     error!("Failed to save TTS profile: {e}");
+                    continue;
                 }
                 if store.get("tts_provider") == Some(provider) {
                     tts_manager.set_source(provider, profile);
@@ -1296,11 +1339,11 @@ async fn handle_commands(
             }
             UiCommand::UpdatePluginPorts { ws_port, http_port } => {
                 info!("Updating plugin ports: WS={}, HTTP={}", ws_port, http_port);
-                if let Err(e) = config.write().set("plugin_ws_port", ws_port) {
-                    error!("Failed to save plugin_ws_port: {}", e);
-                }
-                if let Err(e) = config.write().set("plugin_http_port", http_port) {
-                    error!("Failed to save plugin_http_port: {}", e);
+                if let Err(e) = config.write().set_many(&[
+                    ("plugin_ws_port", ws_port.into()),
+                    ("plugin_http_port", http_port.into()),
+                ]) {
+                    error!("Failed to save plugin ports: {e}");
                 }
             }
         }
@@ -1584,6 +1627,88 @@ mod login_tests {
 
     fn nav(logged_in: bool) -> Result<NavData> {
         Ok(serde_json::from_value(serde_json::json!({"isLogin": logged_in, "mid": 1}))?)
+    }
+
+    #[test]
+    fn unsaved_login_can_retry_without_replacing_the_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("missing");
+        let path = parent.join("config.json");
+        let config = RwLock::new(ConfigStore::with_path(path.clone())?);
+        let (tx, rx) = mpsc::channel();
+        let events = EventSender::new(tx, Arc::default());
+        let (login, mut changes) = watch::channel(Login::guest(BiliApi::default()));
+        login.send_modify(|current| {
+            current.replace(Some(qr_login::Account {
+                cookies: cookies(2, "new"),
+                user_info: None,
+            }), &config, &events);
+        });
+        assert_eq!(changes.borrow_and_update().api.live_identity(), Some((2, "device-2")));
+        assert!(matches!(rx.try_recv()?, Event::LoginStatusChanged {
+            login: 1, logged_in: true, ..
+        }));
+        assert!(matches!(rx.try_recv()?, Event::LoginPersistence { login: 1, saved: false }));
+        assert!(config.read().get_cookies().is_none());
+        std::fs::create_dir(parent)?;
+        config.read().set("theme", "light")?;
+        assert!(ConfigStore::with_path(path.clone())?.get_cookies().is_none());
+        retry_login_persistence(&login, 1, &config, &events);
+        assert!(matches!(rx.try_recv()?, Event::LoginPersistence { login: 1, saved: true }));
+        assert!(!changes.has_changed()?);
+        let saved = ConfigStore::with_path(path)?.get_config();
+        assert_eq!(saved.theme, "light");
+        assert_eq!(saved.cookies.unwrap().sessdata, "new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_logout_forgets_credentials_and_retries_only_the_current_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("config");
+        let offline = dir.path().join("offline");
+        std::fs::create_dir(&parent)?;
+        let path = parent.join("config.json");
+        let store = ConfigStore::with_path(path.clone())?;
+        let config = RwLock::new(store.clone());
+        let (tx, rx) = mpsc::channel();
+        let events = EventSender::new(tx, Arc::default());
+        let (login, mut changes) = watch::channel(Login::guest(BiliApi::default()));
+        finish_initial_login(&login, &config, &events, cookies(1, "old"), nav(true));
+        assert!(matches!(rx.try_recv()?, Event::LoginStatusChanged { login: 1, .. }));
+        std::fs::rename(&parent, &offline)?;
+        logout(&config, &login, &events, |old| async move {
+            assert_eq!(old.live_identity(), Some((1, "device-1")));
+            Ok(())
+        }).await?;
+        assert!(changes.borrow_and_update().api.live_identity().is_none());
+        assert!(!store.get_config().login);
+        assert!(store.get_cookies().is_none());
+        assert!(matches!(rx.try_recv()?, Event::LoginStatusChanged {
+            login: 2, logged_in: false, ..
+        }));
+        assert!(matches!(rx.try_recv()?, Event::LoginPersistence { login: 2, saved: false }));
+        retry_login_persistence(&login, 2, &config, &events);
+        assert!(matches!(rx.try_recv()?, Event::LoginPersistence { login: 2, saved: false }));
+        std::fs::rename(&offline, &parent)?;
+        assert!(ConfigStore::with_path(path.clone())?.get_cookies().is_some());
+        retry_login_persistence(&login, 1, &config, &events);
+        assert!(rx.try_recv().is_err());
+        retry_login_persistence(&login, 2, &config, &events);
+        assert!(matches!(rx.try_recv()?, Event::LoginPersistence { login: 2, saved: true }));
+        assert!(ConfigStore::with_path(path.clone())?.get_cookies().is_none());
+        assert!(!changes.has_changed()?);
+
+        // An unrelated writer may recover before the user presses retry.
+        store.set_cookies(Some(cookies(1, "old")))?;
+        std::fs::rename(&parent, &offline)?;
+        login.send_modify(|current| current.replace(None, &config, &events));
+        std::fs::rename(&offline, &parent)?;
+        store.set_always_on_top(true)?;
+        let saved = ConfigStore::with_path(path)?.get_config();
+        assert!(saved.always_on_top);
+        assert!(!saved.login && saved.cookies.is_none());
+        Ok(())
     }
 
     #[test]

@@ -72,6 +72,8 @@ pub enum UiCommand {
     ConfirmQrLogin { request_id: u64 },
     /// Request logout
     RequestLogout,
+    /// Retry only the current session's local save or removal.
+    RetryLoginPersistence { login: u64 },
     /// Load the authenticated creator center's category and gift catalog.
     FetchOnlineGiftTypes {
         request_id: u64,

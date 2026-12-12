@@ -116,7 +116,7 @@ impl TtsProvider {
 }
 
 /// Application configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub version: u32,
@@ -236,6 +236,15 @@ pub struct Config {
     pub extra: HashMap<String, Value>,
 }
 
+// Cookies, legacy provider keys and extension settings are private.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_auto_update_check() -> bool {
     true
 }
@@ -337,6 +346,21 @@ impl Default for Config {
 pub struct ConfigChangeEvent {
     pub key: String,
     pub value: Value,
+}
+
+fn setting_at<'a>(snapshot: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.').try_fold(snapshot, |v, part| v.get(part))
+}
+
+fn private_setting(key: &str) -> bool {
+    let root = key.split('.').next().unwrap();
+    // Only public TTS controls are safe; profiles and legacy settings
+    // can contain provider keys, including on nested edits.
+    match root {
+        "cookies" | "obs" => true,
+        "tts_provider" | "tts_enabled" | "tts_gift_enabled" | "tts_sc_enabled" | "tts_volume" => false,
+        _ => root.starts_with("tts_"),
+    }
 }
 
 /// Configuration store with persistence
@@ -450,93 +474,89 @@ impl ConfigStore {
 
     /// Keep the OBS password in the private config, not in change notifications.
     pub fn set_obs(&self, obs: &crate::obs::ObsConfig) -> Result<()> {
-        self.inner.config.write().obs = obs.clone();
-        self.save()
+        self.set("obs", obs)
     }
 
     /// Get a specific value by key (supports dot notation)
     pub fn get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
-        let config = self.inner.config.read();
-        let value = serde_json::to_value(&*config).ok()?;
-
-        let mut current = &value;
-        for part in key.split('.') {
-            current = current.get(part)?;
-        }
-
-        serde_json::from_value(current.clone()).ok()
+        serde_json::from_value(self.get_value(key)?).ok()
     }
 
     /// Get a value as JSON Value
     pub fn get_value(&self, key: &str) -> Option<Value> {
         let config = self.inner.config.read();
         let value = serde_json::to_value(&*config).ok()?;
-
-        let mut current = &value;
-        for part in key.split('.') {
-            current = current.get(part)?;
-        }
-
-        Some(current.clone())
+        setting_at(&value, key).cloned()
     }
 
     /// Set a value by key and persist
     pub fn set<T: Serialize>(&self, key: &str, value: T) -> Result<()> {
-        let json_value = serde_json::to_value(&value)?;
+        self.set_many(&[(key, serde_json::to_value(value)?)])
+    }
 
-        {
-            let mut config = self.inner.config.write();
-
-            // Convert config to JSON, update, and convert back
-            let mut config_value = serde_json::to_value(&*config)?;
-
-            // Navigate to the parent and set the value
-            let parts: Vec<&str> = key.split('.').collect();
-            if parts.len() == 1 {
-                if let Some(obj) = config_value.as_object_mut() {
-                    obj.insert(key.to_string(), json_value.clone());
-                }
-            } else {
-                let mut current = &mut config_value;
-                for (i, part) in parts.iter().enumerate() {
-                    if i == parts.len() - 1 {
-                        if let Some(obj) = current.as_object_mut() {
-                            obj.insert(part.to_string(), json_value.clone());
-                        }
-                    } else {
-                        current = current
-                            .as_object_mut()
-                            .and_then(|obj| obj.get_mut(*part))
-                            .ok_or_else(|| anyhow::anyhow!("Invalid key path: {}", key))?;
-                    }
-                }
+    /// Apply one settings command against the latest snapshot. Keep the writer
+    /// through replacement and broadcast so cloned stores cannot race a save.
+    pub fn set_many(&self, changes: &[(&str, Value)]) -> Result<()> {
+        let mut config = self.inner.config.write();
+        let mut draft = serde_json::to_value(&*config)?;
+        for (index, &(key, ref value)) in changes.iter().enumerate() {
+            anyhow::ensure!(
+                !changes[..index].iter().any(|(other, _)| *other == key),
+                "Duplicate setting path"
+            );
+            let mut parts = key.split('.');
+            let leaf = parts.next_back().context("Invalid setting path")?;
+            let mut parent = &mut draft;
+            for part in parts {
+                anyhow::ensure!(!part.is_empty(), "Invalid setting path");
+                parent = parent.get_mut(part).context("Invalid setting path")?;
             }
-
-            *config = serde_json::from_value(config_value)?;
+            anyhow::ensure!(!leaf.is_empty(), "Invalid setting path");
+            parent
+                .as_object_mut()
+                .context("Invalid setting path")?
+                .insert(leaf.to_owned(), value.clone());
         }
-
-        // Persist to file
-        self.save()?;
-
-        // Notify listeners
-        let _ = self.inner.change_tx.send(ConfigChangeEvent {
-            key: key.to_string(),
-            value: json_value,
-        });
-
+        // Deserialization diagnostics can contain the supplied value.
+        let candidate: Config = serde_json::from_value(draft)
+            .map_err(|_| anyhow::anyhow!("Invalid configuration value"))?;
+        anyhow::ensure!(candidate.version == CONFIG_VERSION, "Invalid configuration version");
+        // Serde can drop unknown nested fields or canonicalize aliases. Only
+        // notify about values that actually exist in the validated snapshot.
+        let snapshot = serde_json::to_value(&candidate)?;
+        let mut events = Vec::new();
+        for &(key, _) in changes {
+            let value = setting_at(&snapshot, key).context("Invalid setting path")?;
+            if private_setting(key) {
+                continue;
+            }
+            events.push(ConfigChangeEvent {
+                key: key.to_owned(),
+                value: value.clone(),
+            });
+        }
+        self.persist(&candidate)?;
+        *config = candidate;
+        for event in events {
+            let _ = self.inner.change_tx.send(event);
+        }
         Ok(())
     }
 
     /// Save config to file
     pub fn save(&self) -> Result<()> {
+        self.persist(&self.inner.config.read())
+    }
+
+    fn persist(&self, config: &Config) -> Result<()> {
         use std::io::Write;
 
-        let config = self.inner.config.read();
-        let content = serde_json::to_string_pretty(&*config)?;
+        let content = serde_json::to_string_pretty(config)?;
         // The config contains provider keys. Replace it with a private file
         // (0600 on Unix), including when upgrading an existing installation.
         let mut file = tempfile::NamedTempFile::new_in(self.data_dir())?;
         file.write_all(content.as_bytes())?;
+        file.as_file().sync_all()?;
         file.persist(&self.inner.config_path)?;
         debug!("Config saved to {:?}", self.inner.config_path);
         Ok(())
@@ -556,12 +576,18 @@ impl ConfigStore {
 
     /// Set cookies
     pub fn set_cookies(&self, cookies: Option<Cookies>) -> Result<()> {
-        {
-            let mut config = self.inner.config.write();
-            config.cookies = cookies.clone();
-            config.login = cookies.is_some();
-        }
-        self.save()
+        self.set_many(&[
+            ("login", cookies.is_some().into()),
+            ("cookies", serde_json::to_value(cookies)?),
+        ])
+    }
+
+    /// Revoke local access before attempting to persist an account change.
+    /// Even if the disk is unavailable, no later save may restore this session.
+    pub fn forget_cookies(&self) {
+        let mut config = self.inner.config.write();
+        config.cookies = None;
+        config.login = false;
     }
 
     /// Get current room
@@ -571,11 +597,7 @@ impl ConfigStore {
 
     /// Set current room
     pub fn set_room(&self, room: RoomId) -> Result<()> {
-        {
-            let mut config = self.inner.config.write();
-            config.room = Some(room);
-        }
-        self.save()
+        self.set("room", room)
     }
 
     /// Get opacity directly (avoids JSON serialization)
@@ -633,11 +655,7 @@ impl ConfigStore {
     /// Set window config
     pub fn set_window_config(&self, window_type: WindowType, config: WindowConfig) -> Result<()> {
         let key = format!("{:?}", window_type).to_lowercase();
-        {
-            let mut cfg = self.inner.config.write();
-            cfg.windows.insert(key, config);
-        }
-        self.save()
+        self.set(&format!("windows.{key}"), config)
     }
 
     /// Get the serialized dashboard dock layout.
@@ -647,10 +665,7 @@ impl ConfigStore {
 
     /// Persist the serialized dashboard dock layout.
     pub fn set_dashboard_layout(&self, layout: Value) -> Result<()> {
-        {
-            self.inner.config.write().dashboard_layout = Some(layout);
-        }
-        self.save()
+        self.set("dashboard_layout", layout)
     }
 
     /// Check if always on top is enabled
@@ -660,11 +675,7 @@ impl ConfigStore {
 
     /// Set always on top
     pub fn set_always_on_top(&self, value: bool) -> Result<()> {
-        {
-            let mut config = self.inner.config.write();
-            config.always_on_top = value;
-        }
-        self.save()
+        self.set("always_on_top", value)
     }
 
     /// Check if merge rooms is enabled
@@ -699,6 +710,116 @@ impl Default for ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_validation_and_replace_failures_publish_nothing_until_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        let store = ConfigStore::with_path(path.clone())?;
+        store.set("extension", serde_json::json!({"keep": 42}))?;
+        let before = std::fs::read(&path)?;
+        let mut events = store.subscribe();
+        for invalid in ["plugin_http_port", "theme.subkey", "missing.key", "obs.unknown"] {
+            let error = store.set_many(&[
+                ("plugin_ws_port", 9001.into()),
+                (invalid, "private-value".into()),
+            ]).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-value"));
+        }
+        assert_eq!(std::fs::read(&path)?, before);
+
+        // A directory at the target fails at persist, even with elevated permissions.
+        let original = dir.path().join("original");
+        std::fs::rename(&path, &original)?;
+        std::fs::create_dir(&path)?;
+        let ports = [("plugin_ws_port", 9001.into()), ("plugin_http_port", 9000.into())];
+        assert!(store.set_many(&ports).is_err());
+        assert!(store.set("theme", "light").is_err());
+        assert!(store.set_cookies(Some(Cookies::default())).is_err());
+        assert!(store.set_obs(&crate::obs::ObsConfig {
+            enabled: true, ..Default::default()
+        }).is_err());
+        assert!(store.set_room(RoomId::new(1, 2, 3)).is_err());
+        assert!(store.set_always_on_top(true).is_err());
+        assert!(store.set_window_config(WindowType::Main, WindowConfig::default()).is_err());
+        assert!(store.set_dashboard_layout(serde_json::json!({"panel": 1})).is_err());
+        assert_eq!(serde_json::to_vec_pretty(&store.get_config())?, before);
+        assert!(events.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&original, &path)?;
+        store.clone().set("extension.keep", 43)?;
+        assert_eq!(events.try_recv()?.key, "extension.keep");
+        store.set_many(&ports)?;
+        for (key, value) in ports {
+            let event = events.try_recv()?;
+            assert_eq!((event.key.as_str(), event.value), (key, value));
+        }
+        assert!(events.try_recv().is_err());
+        let saved = ConfigStore::with_path(path)?.get_config();
+        assert_eq!((saved.plugin_ws_port, saved.plugin_http_port), (9001, 9000));
+        assert_eq!(saved.extra["extension"]["keep"], 43);
+        assert_eq!(saved.theme, default_theme());
+        Ok(())
+    }
+
+    #[test]
+    fn cloned_writers_preserve_both_batches_and_keep_notifications_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        let store = ConfigStore::with_path(path.clone())?;
+        let mut events = store.subscribe();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let other = store.clone();
+            let writer = scope.spawn(|| {
+                start.wait();
+                store.set_many(&[("lite_mode", true.into()), ("gift_display", false.into())])
+            });
+            start.wait();
+            other.set_many(&[("tts_enabled", true.into()), ("tts_sc_enabled", true.into())])?;
+            writer.join().unwrap()
+        })?;
+        for _ in 0..2 {
+            let first = events.try_recv()?.key;
+            let second = events.try_recv()?.key;
+            assert!(matches!(
+                (first.as_str(), second.as_str()),
+                ("lite_mode", "gift_display") | ("tts_enabled", "tts_sc_enabled")
+            ));
+        }
+        let saved = ConfigStore::with_path(path)?.get_config();
+        assert!(saved.lite_mode && !saved.gift_display && saved.tts_enabled && saved.tts_sc_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn private_settings_do_not_reach_subscribers_or_debug_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CONFIG_FILENAME);
+        let store = ConfigStore::with_path(path.clone())?;
+        let mut events = store.subscribe();
+        store.set_many(&[
+            ("tts_openrouter", serde_json::json!({"api_key": "private-key"})),
+            ("tts_aliyun_access_key_secret", "private-secret".into()),
+            ("obs.connection.password", "private-password".into()),
+            ("tts_enabled", true.into()),
+        ])?;
+        store.set("tts_volcengine.api_key", "private-key")?;
+        store.set_cookies(Some(Cookies {
+            sessdata: "private-cookie".into(), ..Default::default()
+        }))?;
+        assert_eq!(events.try_recv()?.key, "tts_enabled");
+        assert_eq!(events.try_recv()?.key, "login");
+        assert!(events.try_recv().is_err());
+        let saved = ConfigStore::with_path(path)?.get_config();
+        assert!(!format!("{saved:?}").contains("private-"));
+        assert_eq!(saved.tts_openrouter.api_key, "private-key");
+        assert_eq!(saved.obs.connection.password, "private-password");
+        assert_eq!(saved.cookies.unwrap().sessdata, "private-cookie");
+        Ok(())
+    }
 
     #[test]
     fn invalid_fields_do_not_reset_unrelated_settings_on_first_window_save() -> Result<()> {

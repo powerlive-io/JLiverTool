@@ -733,9 +733,14 @@ impl BiliApi {
         form.insert("biliCSRF".to_string(), cookies.bili_jct.clone());
 
         let url = "https://passport.bilibili.com/login/exit/v2";
-        let _: ApiResponse<serde_json::Value> = self.post_form(url, &form).await?;
-        Ok(())
+        check_logout(self.post_form(url, &form).await?)
     }
+}
+
+fn check_logout(response: ApiResponse<serde_json::Value>) -> Result<()> {
+    // Successful logout need not return data. Do not log server-supplied text.
+    anyhow::ensure!(response.code == 0, "Logout API error {}", response.code);
+    Ok(())
 }
 
 fn parse_set_cookie(header: &str) -> Option<(&str, &str)> {
@@ -770,6 +775,19 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn logout_requires_business_success_but_not_data() {
+        let response = |code| super::ApiResponse {
+            code,
+            message: "private server detail".into(),
+            data: None,
+        };
+        super::check_logout(response(0)).unwrap();
+        let err = super::check_logout(response(-111)).unwrap_err().to_string();
+        assert!(err.contains("-111"));
+        assert!(!err.contains("private"));
+    }
 
     #[tokio::test]
     async fn logout_post_times_out_on_stalled_response_body() {
