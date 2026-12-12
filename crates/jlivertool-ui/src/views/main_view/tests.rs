@@ -338,6 +338,7 @@ fn live_actions_and_partial_room_changes_converge_without_replaying_history(cx: 
         RoomChangeMessage::from_raw(&json!({"data": data})).unwrap(),
     ));
     let metadata = |login| RoomEvent::RoomMetadata {
+        room_id: jlivertool_core::types::RoomId::new(0, 111, 211),
         login, title: "权威标题".into(), area_id: 56, live_status: 1,
     };
     let check = |cx: &mut TestAppContext, title: &str, area, live| {
@@ -391,6 +392,7 @@ fn open_title_editor_tracks_changes_until_edited(cx: &mut TestAppContext) {
     let (_, window) = cx.add_window_view(|w, cx| Root::new(settings, w, cx));
     let submit_after_refresh = |window: &mut VisualTestContext, title: &str| {
         events.send(RoomEvent::RoomMetadata {
+            room_id: jlivertool_core::types::RoomId::new(0, 111, 211),
             login: 1, title: title.into(), area_id: 42, live_status: 0,
         }.in_session(1)).unwrap();
         main.update(window, |m, cx| m.process_events(cx));

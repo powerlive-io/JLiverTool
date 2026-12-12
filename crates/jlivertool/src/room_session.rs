@@ -81,6 +81,8 @@ struct Snapshot {
     title: String,
     live_status: u8,
     area_id: u64,
+    area_name: String,
+    parent_area_name: String,
 }
 
 impl Snapshot {
@@ -90,6 +92,8 @@ impl Snapshot {
                 title: info.title,
                 live_status: info.live_status,
                 area_id: info.area_id,
+                area_name: info.area_name,
+                parent_area_name: info.parent_area_name,
             }),
             Ok(Ok(_)) => {
                 warn!("Ignoring room info for a different room");
@@ -103,20 +107,33 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
+enum ExpectedArea {
+    Id(u64),
+    Names { area: String, parent: String },
+}
+
 /// Expected fields from recent writes and socket announcements. A title/area
 /// packet must not cancel a pending live check, or vice versa.
 #[derive(Clone, Default)]
 struct Refresh {
     live: Option<bool>,
     title: Option<String>,
-    area_id: Option<u64>,
+    area: Option<ExpectedArea>,
 }
 
 impl Refresh {
     fn matches(&self, snapshot: &Snapshot) -> bool {
         self.live.is_none_or(|live| (snapshot.live_status == 1) == live)
             && self.title.as_ref().is_none_or(|title| snapshot.title == *title)
-            && self.area_id.is_none_or(|area| snapshot.area_id == area)
+            && match &self.area {
+                Some(ExpectedArea::Id(id)) => snapshot.area_id == *id,
+                Some(ExpectedArea::Names { area, parent }) => {
+                    (area.is_empty() || snapshot.area_name == *area)
+                        && (parent.is_empty() || snapshot.parent_area_name == *parent)
+                }
+                None => true,
+            }
     }
 }
 
@@ -172,7 +189,16 @@ impl RoomSession {
                         return false;
                     }
                     let request = pending.get_or_insert_default();
-                    request.area_id = change.area_id;
+                    // A title-only packet leaves the last area expectation intact.
+                    // For name-only changes, the old ID is not a reliable target.
+                    if let Some(id) = change.area_id {
+                        request.area = Some(ExpectedArea::Id(id));
+                    } else if !change.area_name.is_empty() || !change.parent_area_name.is_empty() {
+                        request.area = Some(ExpectedArea::Names {
+                            area: change.area_name.clone(),
+                            parent: change.parent_area_name.clone(),
+                        });
+                    }
                     if !change.title.is_empty() {
                         request.title = Some(change.title.clone());
                     }
@@ -203,6 +229,7 @@ impl RoomSession {
             if let Some(snapshot) = snapshot.filter(|_| current.id == login.id) {
                 self.publish(RoomEvent::RoomMetadata {
                     login: login.id,
+                    room_id: self.room.clone(),
                     title: snapshot.title,
                     live_status: snapshot.live_status,
                     area_id: snapshot.area_id,
@@ -530,7 +557,8 @@ async fn readback<F: Future<Output = Option<Snapshot>>>(
     for delay in [INITIAL_DELAY, Duration::from_secs(1), MAX_DELAY] {
         sleep(delay).await;
         if let Some(snapshot) = load().await {
-            if request.matches(&snapshot) || delay == MAX_DELAY {
+            // Never publish an inconsistent snapshot over a newer socket event.
+            if request.matches(&snapshot) {
                 return Some(snapshot);
             }
         }
@@ -710,7 +738,7 @@ mod tests {
         );
         assert!(matches!(events.try_recv(), Ok(Event::Room { event: RoomEvent::RoomChange(_), .. })));
         assert!(matches!(*requests.borrow_and_update(), Some(Refresh {
-            live: Some(true), area_id: Some(88), ..
+            live: Some(true), area: Some(ExpectedArea::Id(88)), ..
         })));
         session.finish_action(4, RoomAction::StopLive, Ok(None));
         finished(RoomOperation::StopLive, true);
@@ -722,6 +750,31 @@ mod tests {
         start(4, 0, json!({"rtmp": {"addr": "old", "code": "old"}}));
         assert!(events.try_recv().is_err());
         assert!(!requests.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn name_only_area_change_waits_for_matching_room_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, _events) = test_session(&dir);
+        let change = |data| handle_message(
+            "ROOM_CHANGE", &json!({"data": data}), session.room.real_id(), 4,
+            &session, &session.database, &session.tts,
+        );
+        change(json!({"area_name": "音乐", "parent_area_name": "娱乐"}));
+        change(json!({"title": "new"}));
+        let request = session.refresh.borrow().clone().unwrap();
+        let mut answers = [(11, "旧分区"), (22, "音乐")].into_iter();
+        let snapshot = readback(request, || {
+            std::future::ready(answers.next().map(|(area_id, name)| Snapshot {
+                area_id, area_name: name.into(), parent_area_name: "娱乐".into(),
+                title: "new".into(), ..Default::default()
+            }))
+        }).await.unwrap();
+        assert_eq!(snapshot.area_id, 22);
+        change(json!({"area_id": 33}));
+        change(json!({"title": "updated"}));
+        assert!(matches!(session.refresh.borrow().as_ref().unwrap().area,
+            Some(ExpectedArea::Id(33))));
     }
 
     #[tokio::test]

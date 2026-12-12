@@ -111,8 +111,9 @@ impl MainView {
                 self.live_status = live_status;
                 self.sync_room_metadata(cx);
             }
-            RoomEvent::RoomMetadata { login, title, live_status, area_id } => {
-                if login == self.login && (self.room_title != title
+            RoomEvent::RoomMetadata { login, room_id, title, live_status, area_id } => {
+                if login == self.login && self.room.as_ref().is_some_and(|r| r.real_id() == room_id.real_id())
+                    && (self.room_title != title
                     || self.area_id != area_id || self.live_status != live_status)
                 {
                     self.room_title = title;

@@ -190,7 +190,8 @@ impl PluginEvent {
             RoomEvent::NewGuard(msg) => Some(PluginEvent::NewGuard(msg.into())),
             RoomEvent::NewSuperChat(msg) => Some(PluginEvent::NewSuperChat(msg.into())),
             RoomEvent::NewInteract(msg) => Some(PluginEvent::NewInteract(msg.into())),
-            RoomEvent::UpdateRoom { room_id, title, live_status, .. } => Some(PluginEvent::UpdateRoom {
+            RoomEvent::UpdateRoom { room_id, title, live_status, .. }
+            | RoomEvent::RoomMetadata { room_id, title, live_status, .. } => Some(PluginEvent::UpdateRoom {
                 room_id: room_id.real_id(),
                 title: title.clone(),
                 live_status: *live_status,
@@ -207,6 +208,22 @@ impl PluginEvent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn metadata_readbacks_keep_the_update_room_wire_contract() {
+        let event = RoomEvent::RoomMetadata {
+            room_id: jlivertool_core::types::RoomId::new(7, 111, 42),
+            login: 3,
+            title: "updated".into(),
+            live_status: 1,
+            area_id: 99,
+        }.in_session(5);
+        let update = PluginEvent::from_core_event(&event).unwrap();
+        assert_eq!(update.channel(), "update_room");
+        assert_eq!(serde_json::to_value(update).unwrap()["data"], json!({
+            "room_id": 111, "title": "updated", "live_status": 1
+        }));
+    }
 
     #[test]
     fn gift_wire_prices_preserve_legacy_integers_and_distinguish_free_gifts() {

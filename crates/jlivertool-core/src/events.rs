@@ -45,6 +45,7 @@ pub enum RoomEvent {
     /// Same-room readback, not a new session or a history replay boundary.
     RoomMetadata {
         login: u64,
+        room_id: RoomId,
         title: String,
         live_status: u8,
         area_id: u64,
