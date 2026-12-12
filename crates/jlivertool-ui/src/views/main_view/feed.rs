@@ -2,13 +2,14 @@ use super::{DanmuListItemView, DanmuRowOptions, DisplayMessage, SelectedUserStat
 use gpui::base::{animation::ease_out_cubic, motion::MotionReveal};
 use gpui::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui::*;
+#[cfg(not(target_family = "wasm"))]
+use jlivertool_core::config::{default_max_danmu_count, DANMU_COUNT_OPTIONS};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
 use web_time::{Duration, Instant};
 
-pub(super) const MAX_DANMU_COUNT: usize = 200;
 const TAIL_SLIDE: Duration = Duration::from_millis(160);
 // A burst should catch up immediately rather than animate a screenful of rows.
 const MAX_SLIDING_MESSAGES: usize = 8;
@@ -16,7 +17,11 @@ const MAX_SLIDING_MESSAGES: usize = 8;
 /// The regular window and the dashboard mount the same feed (never both at once).
 /// History retains filtered gifts; the scroller only indexes visible messages.
 pub(crate) struct DanmuFeed {
+    #[cfg(not(target_family = "wasm"))]
+    limit: usize,
     history: VecDeque<(usize, Arc<DisplayMessage>)>,
+    // Local-only prefix of evicted rows while the reader is away from the tail.
+    reading: VecDeque<(usize, Arc<DisplayMessage>)>,
     visible: VecDeque<(usize, Arc<DisplayMessage>)>,
     next_id: usize,
     epoch: u64,
@@ -30,7 +35,15 @@ pub(crate) struct DanmuFeed {
 impl DanmuFeed {
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn new(selected_user: SelectedUserState, cx: &mut Context<Self>) -> Self {
-        Self::with_options(selected_user, Default::default(), cx)
+        let feed = Self::with_options(selected_user, Default::default(), cx);
+        // Returning by wheel/scrollbar must release the buffer even in a quiet room.
+        cx.observe(&feed.scroll, |feed, scroll, cx| {
+            if !feed.reading.is_empty() && scroll.read(cx).is_following_tail() {
+                feed.trim(cx);
+            }
+        })
+        .detach();
+        feed
     }
 
     pub(super) fn with_options(
@@ -39,7 +52,10 @@ impl DanmuFeed {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            limit: default_max_danmu_count(),
             history: VecDeque::new(),
+            reading: VecDeque::new(),
             visible: VecDeque::new(),
             next_id: 0,
             epoch: 0,
@@ -74,35 +90,80 @@ impl DanmuFeed {
             self.sliding.pop_first();
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl DanmuFeed {
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(super) fn set_limit(&mut self, limit: usize, cx: &mut Context<Self>) {
+        let limit = if DANMU_COUNT_OPTIONS.contains(&limit) {
+            limit
+        } else {
+            default_max_danmu_count()
+        };
+        if self.limit != limit {
+            self.limit = limit;
+            if self.history.len() < limit && !self.reading.is_empty() {
+                self.refill_history();
+                // Phone deltas cannot prepend older IDs. Send a full snapshot.
+                self.epoch += 1;
+            }
+            self.trim(cx);
+            cx.notify();
+        }
+    }
+
+    fn refill_history(&mut self) {
+        // Only the boundary moves; the desktop's visible rows stay in order.
+        while self.history.len() < self.limit {
+            let Some(row) = self.reading.pop_back() else {
+                break;
+            };
+            self.history.push_front(row);
+        }
+    }
+
+    fn trim(&mut self, cx: &mut Context<Self>) {
+        // Keep at most one extra window for reading. Splicing just the expired
+        // visible prefix preserves the scroller's anchor until that row expires.
+        let reading_limit = if self.scroll.read(cx).is_following_tail() {
+            0
+        } else {
+            self.limit
+        };
+        while self.history.len() > self.limit {
+            self.reading.push_back(self.history.pop_front().unwrap());
+        }
+        let mut removed = 0;
+        while self.reading.len() > reading_limit {
+            let (id, _) = self.reading.pop_front().unwrap();
+            if self.visible.front().is_some_and(|entry| entry.0 == id) {
+                self.visible.pop_front();
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.scroll.update(cx, |s, cx| s.splice(0..removed, 0, cx));
+            cx.notify();
+        }
+    }
 
     pub(super) fn push(&mut self, message: DisplayMessage, cx: &mut Context<Self>) {
         let entry = (self.next_id, Arc::new(message));
         self.next_id += 1;
         let show = self.shows(&entry.1);
-        let following = self.scroll.read(cx).is_following_tail();
         if show {
             self.reveal_tail(std::iter::once(entry.0), cx);
             self.visible.push_back(entry.clone());
         }
         self.history.push_back(entry);
-        let mut removed = 0;
-        if following {
-            while self.history.len() > MAX_DANMU_COUNT {
-                let (id, _) = self.history.pop_front().unwrap();
-                if self.visible.front().is_some_and(|entry| entry.0 == id) {
-                    self.visible.pop_front();
-                    removed += 1;
-                }
-            }
+        self.trim(cx);
+        if show {
+            self.scroll.update(cx, |s, cx| s.append(1, cx));
         }
-        self.scroll.update(cx, |s, cx| {
-            if removed > 0 {
-                s.splice(0..removed, 0, cx);
-            }
-            if show {
-                s.append(1, cx);
-            }
-        });
         cx.notify();
     }
 
@@ -110,6 +171,7 @@ impl DanmuFeed {
         self.epoch += 1;
         self.sliding.clear();
         self.history.clear();
+        self.reading.clear();
         self.visible.clear();
         self.scroll.update(cx, |s, cx| s.reset(0, cx));
         cx.notify();
@@ -118,6 +180,7 @@ impl DanmuFeed {
     pub(super) fn follow_tail(&mut self, cx: &mut Context<Self>) {
         self.sliding.clear();
         self.scroll.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.trim(cx);
     }
 
     pub(super) fn is_reading_history(&self, cx: &App) -> bool {
@@ -129,10 +192,14 @@ impl DanmuFeed {
         keep: impl Fn(&DisplayMessage) -> bool,
         cx: &mut Context<Self>,
     ) {
+        self.reading.retain(|(_, msg)| keep(msg));
         self.history.retain(|(_, msg)| keep(msg));
+        self.refill_history();
         self.refilter(cx);
     }
+}
 
+impl DanmuFeed {
     fn refilter(&mut self, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.sliding.clear();
@@ -142,8 +209,9 @@ impl DanmuFeed {
             .then(|| self.visible.get(offset.item_ix).map(|entry| entry.0))
             .flatten();
         self.visible = self
-            .history
+            .reading
             .iter()
+            .chain(&self.history)
             .filter(|(_, m)| self.shows(m))
             .cloned()
             .collect();
@@ -189,13 +257,17 @@ impl DanmuFeed {
 
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn snapshot(&self, theme: String) -> super::PanelSnapshot {
+        // The desktop reading position must not change the phone's live window.
+        let start = self.reading.back().map_or(0, |(last, _)| {
+            self.visible.partition_point(|(id, _)| id <= last)
+        });
         super::PanelSnapshot {
             epoch: self.epoch,
-            first: self.visible.front().map(|(id, _)| *id),
+            first: self.visible.get(start).map(|(id, _)| *id),
             options: self.options,
             opacity: self.opacity,
             theme,
-            rows: self.visible.iter().cloned().collect(),
+            rows: self.visible.range(start..).cloned().collect(),
         }
     }
 
@@ -746,6 +818,93 @@ mod tests {
     }
 
     #[gpui::test]
+    fn buffered_rows_refill_live_history_after_filtering_and_raising_the_limit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui::init);
+        let feed = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        feed.update(cx, |f, cx| {
+            f.set_limit(50, cx);
+            for _ in 0..50 {
+                f.push(danmu("old"), cx);
+            }
+            f.scroll.update(cx, |s, cx| s.scroll_to_item(10, cx));
+            f.push(danmu("remove"), cx);
+            for _ in 0..49 {
+                f.push(danmu("new"), cx);
+            }
+            f.retain(
+                |m| !matches!(m, DisplayMessage::Danmu(d) if d.content == "remove"),
+                cx,
+            );
+            let before = f.snapshot("dark".into());
+            assert_eq!(before.first, Some(49));
+            assert_eq!(before.rows.len(), 50);
+
+            f.set_limit(200, cx);
+            let mut update = f.snapshot("dark".into());
+            update.after(before.epoch, before.rows.last().unwrap().0);
+            assert_eq!(update.first, Some(0));
+            assert_eq!(
+                update.rows.len(),
+                99,
+                "send the restored prefix to existing viewers"
+            );
+            f.follow_tail(cx);
+            assert_eq!(f.scroll.read(cx).item_count(), 99);
+            assert_eq!(f.history.front().unwrap().0, 0);
+            assert_eq!(f.history.back().unwrap().0, 99);
+        });
+    }
+
+    #[gpui::test]
+    fn reading_buffer_expires_old_rows_and_releases_on_scroll_to_bottom(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        let feed = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
+        feed.update(cx, |f, cx| {
+            f.set_limit(50, cx);
+            for _ in 0..50 {
+                f.push(danmu("old"), cx);
+            }
+        });
+        let win = cx.open_window(size(px(320.), px(220.)), |w, cx| {
+            Root::new(feed.clone(), w, cx)
+        });
+        let mut v = VisualTestContext::from_window(win.into(), cx);
+        v.run_until_parked();
+        let scroll = |v: &mut VisualTestContext, delta| {
+            v.simulate_event(ScrollEvent {
+                position: point(px(100.), px(100.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            v.run_until_parked();
+        };
+        scroll(&mut v, 500.);
+        feed.update(cx, |f, cx| {
+            assert!(f.is_reading_history(cx));
+            for _ in 0..500 {
+                f.push(danmu("new"), cx);
+            }
+            assert_eq!((f.reading.len(), f.history.len()), (50, 50));
+            assert_eq!(f.visible.front().unwrap().0, 450);
+            assert_eq!(f.scroll.read(cx).item_count(), 100);
+            assert_eq!(f.scroll.read(cx).logical_scroll_top().item_ix, 0);
+            let snapshot = f.snapshot("dark".into());
+            assert_eq!(snapshot.first, Some(500));
+            assert_eq!(snapshot.rows.len(), 50);
+        });
+        v.run_until_parked();
+        scroll(&mut v, -10000.);
+        feed.read_with(cx, |f, cx| {
+            assert!(f.scroll.read(cx).is_following_tail());
+            assert!(f.reading.is_empty());
+            assert_eq!(f.visible.front().unwrap().0, 500);
+            assert_eq!(f.scroll.read(cx).item_count(), 50);
+        });
+    }
+
+    #[gpui::test]
     fn reading_history_survives_new_messages_filters_and_front_eviction(cx: &mut TestAppContext) {
         cx.update(gpui::init);
         let feed = cx.new(|cx| DanmuFeed::new(Default::default(), cx));
@@ -755,7 +914,7 @@ mod tests {
         )
         .unwrap();
         feed.update(cx, |f, cx| {
-            for _ in 0..MAX_DANMU_COUNT / 2 {
+            for _ in 0..f.limit() / 2 {
                 f.push(DisplayMessage::Gift(gift.clone()), cx);
                 f.push(danmu("hello"), cx);
             }
@@ -805,10 +964,21 @@ mod tests {
             if before % 2 == 0 { before + 1 } else { before },
             "when a gift disappears anchor the next danmu"
         );
+        let filtered = anchor(cx, "before eviction");
+        feed.update(cx, |f, cx| {
+            for _ in 0..=f.limit() {
+                f.push(danmu("new"), cx);
+            }
+            assert_eq!(f.reading.len(), f.limit());
+            assert_eq!(f.scroll.read(cx).item_count(), f.visible.len());
+        });
+        v.run_until_parked();
+        assert_eq!(anchor(cx, "after eviction"), filtered);
         feed.update(cx, |f, cx| {
             f.follow_tail(cx);
+            assert!(f.reading.is_empty());
             f.push(DisplayMessage::Gift(gift), cx);
-            assert_eq!(f.history.len(), MAX_DANMU_COUNT);
+            assert_eq!(f.history.len(), f.limit());
             assert_eq!(f.scroll.read(cx).item_count(), f.visible.len());
             f.set_style(
                 DanmuRowOptions {
@@ -818,7 +988,7 @@ mod tests {
                 1.,
                 cx,
             );
-            assert_eq!(f.scroll.read(cx).item_count(), MAX_DANMU_COUNT);
+            assert_eq!(f.scroll.read(cx).item_count(), f.limit());
         });
     }
 }

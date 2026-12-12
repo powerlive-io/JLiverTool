@@ -415,7 +415,9 @@ impl MainView {
 
             view.on_advanced_settings_change({
                 let tx = command_tx.clone();
-                move |max_danmu, log_level, _window, _cx| {
+                let feed = feed.clone();
+                move |max_danmu, log_level, _window, cx| {
+                    feed.update(cx, |feed, cx| feed.set_limit(max_danmu, cx));
                     let _ = tx.send(UiCommand::UpdateAdvancedSettings { max_danmu, log_level });
                 }
             });
@@ -597,6 +599,8 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let cfg = config.read().get_config();
+        // A room update can arrive before ConfigLoaded on startup.
+        self.feed.update(cx, |feed, cx| feed.set_limit(cfg.max_danmu_count, cx));
         self.setting_view.update(cx, |view, cx| {
             view.load_obs_connection(cfg.obs.connection);
             view.set_tts_source(
