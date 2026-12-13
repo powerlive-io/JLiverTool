@@ -41,7 +41,6 @@ pub struct TrayState {
     pub logged_in: bool,
     pub is_room_owner: bool,
     pub connected: bool,
-    pub window_visible: bool,
     pub click_through: bool,
 }
 
@@ -116,16 +115,15 @@ impl TrayManager {
         }
     }
 
+    /// Only the native window owns visibility, not room or click-through updates.
+    pub(crate) fn update_window_visibility(&self, visible: bool) {
+        self.menu_ids
+            .show_hide
+            .set_text(menu::window_action_text(visible));
+    }
+
     /// Update the menu based on current state
     fn update_menu(&mut self) {
-        // Update Show/Hide Window text
-        let show_hide_text = if self.state.window_visible {
-            "隐藏窗口"
-        } else {
-            "显示窗口"
-        };
-        self.menu_ids.show_hide.set_text(show_hide_text);
-
         // Update click-through text
         let click_through_text = if self.state.click_through {
             "关闭鼠标穿透"

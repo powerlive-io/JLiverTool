@@ -15,17 +15,20 @@ pub struct MenuIds {
     pub quit: MenuItem,
 }
 
+pub(super) fn window_action_text(visible: bool) -> &'static str {
+    if visible {
+        "隐藏窗口"
+    } else {
+        "显示窗口"
+    }
+}
+
 /// Build the tray context menu
 pub fn build_menu(state: &TrayState) -> Result<(Menu, MenuIds), Box<dyn std::error::Error>> {
     let menu = Menu::new();
 
-    // Show/Hide Window
-    let show_hide_text = if state.window_visible {
-        "隐藏窗口"
-    } else {
-        "显示窗口"
-    };
-    let show_hide = MenuItem::new(show_hide_text, true, None);
+    // The main window hasn't been created yet.
+    let show_hide = MenuItem::new(window_action_text(false), true, None);
     menu.append(&show_hide)?;
 
     // Click-through toggle
@@ -97,4 +100,15 @@ pub fn build_menu(state: &TrayState) -> Result<(Menu, MenuIds), Box<dyn std::err
     };
 
     Ok((menu, menu_ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_action_text;
+
+    #[test]
+    fn window_action_offers_the_opposite_of_native_visibility() {
+        assert_eq!(window_action_text(true), "隐藏窗口");
+        assert_eq!(window_action_text(false), "显示窗口");
+    }
 }

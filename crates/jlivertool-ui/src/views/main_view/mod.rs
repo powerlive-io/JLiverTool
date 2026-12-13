@@ -674,7 +674,6 @@ impl MainView {
                 logged_in: self.logged_in,
                 is_room_owner,
                 connected: self.connected,
-                window_visible: true, // We don't track this in MainView currently
                 click_through: false, // Managed by TrayManager directly
             };
             tray.lock().update_state(state);
