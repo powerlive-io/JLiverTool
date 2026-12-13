@@ -146,6 +146,6 @@ mod tests {
         feed.simulate_click(name.center(), Modifiers::default());
         assert!(rx
             .try_iter()
-            .any(|cmd| matches!(cmd, UiCommand::FetchUserInfo { uid: 42 })));
+            .any(|cmd| matches!(cmd, UiCommand::FetchUserInfo { uid: 42, .. })));
     }
 }

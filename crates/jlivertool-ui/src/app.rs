@@ -110,7 +110,7 @@ pub enum UiCommand {
     /// Update always on top setting
     UpdateAlwaysOnTop(bool),
     /// Fetch user info by UID
-    FetchUserInfo { uid: u64 },
+    FetchUserInfo { uid: u64, request_id: u64 },
     /// Save window bounds
     SaveWindowBounds {
         window_type: WindowType,

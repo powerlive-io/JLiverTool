@@ -57,11 +57,9 @@ impl MainView {
     fn render_user_info_overlay(
         &self,
         selected: &SelectedUser,
-        history: Vec<(String, i64)>,
         opacity: f32,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let state_for_close = self.selected_user.clone();
-
         div()
             .id("user-info-overlay")
             .occlude()
@@ -77,10 +75,11 @@ impl MainView {
                     .relative()
                     .w_full()
                     .max_w(px(300.0))
-                    .child(UserInfoCard::render_element(selected, history))
+                    .child(UserInfoCard::render_element(selected, cx))
                     .child(
                         div()
                             .id("close-card-btn")
+                            .debug_selector(|| "close-card-btn".into())
                             .absolute()
                             .top(px(-8.0))
                             .right(px(-8.0))
@@ -97,10 +96,10 @@ impl MainView {
                             .text_size(px(14.0))
                             .text_color(Colors::text_secondary())
                             .child("×")
-                            .on_click(move |_, _, cx| {
-                                *state_for_close.borrow_mut() = None;
-                                cx.refresh_windows();
-                            }),
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.selected_user = None;
+                                cx.notify();
+                            })),
                     ),
             )
     }
@@ -822,29 +821,7 @@ impl Render for MainView {
             }
         }
 
-        {
-            let mut selected = self.selected_user.borrow_mut();
-            if let Some(ref mut user) = *selected {
-                if user.fetched_info.is_none() && !user.fetch_requested {
-                    user.fetch_requested = true;
-                    let uid = user.sender.uid;
-                    let _ = self.command_tx.send(UiCommand::FetchUserInfo { uid });
-                }
-            }
-        }
-
         let opacity = self.opacity;
-        let selected_user = self.selected_user.borrow().clone();
-        let danmu_history: Vec<(String, i64)> = if let Some(ref selected) = selected_user {
-            if let (Some(db), Some(room)) = (&self.database, &self.room) {
-                db.get_danmus_by_user(room.real_id(), selected.sender.uid, 50)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
 
         if let Some(dashboard) = self.dashboard_view.clone() {
             return v_flex()
@@ -859,12 +836,8 @@ impl Render for MainView {
                         .overflow_hidden()
                         .child(dashboard),
                 )
-                .when_some(selected_user.clone(), |this, selected| {
-                    this.child(self.render_user_info_overlay(
-                        &selected,
-                        danmu_history.clone(),
-                        opacity,
-                    ))
+                .when_some(self.selected_user.as_ref(), |this, selected| {
+                    this.child(self.render_user_info_overlay(selected, opacity, cx))
                 })
                 .child(self.update_dialog.clone())
                 .into_any_element();
@@ -877,8 +850,8 @@ impl Render for MainView {
             .child(self.render_header(window, cx))
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(self.feed.clone()))
             .child(self.render_footer(window, cx))
-            .when_some(selected_user, |this, selected| {
-                this.child(self.render_user_info_overlay(&selected, danmu_history, opacity))
+            .when_some(self.selected_user.as_ref(), |this, selected| {
+                this.child(self.render_user_info_overlay(selected, opacity, cx))
             })
             .child(self.update_dialog.clone())
             .into_any_element()

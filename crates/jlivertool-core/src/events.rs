@@ -177,10 +177,11 @@ pub enum Event {
     /// Request to logout
     RequestLogout,
 
-    /// User info fetched from API
+    /// One popup lookup attempt. Keep raw API errors out of the UI.
     UserInfoFetched {
         uid: u64,
-        user_info: UserInfoData,
+        request_id: u64,
+        result: Result<UserInfoData, ()>,
     },
 
     /// Plugins list refreshed
