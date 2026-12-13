@@ -38,6 +38,8 @@ directories = { workspace = true }
 notify-rust = { workspace = true }
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+jlivertool-ui = { path = "../jlivertool-ui", features = ["live-test"] }
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]

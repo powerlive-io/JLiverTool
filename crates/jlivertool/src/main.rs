@@ -5,6 +5,8 @@
 // Hide console window on Windows in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod live_stress;
 mod qr_login;
 mod room_session;
 
@@ -131,6 +133,8 @@ impl EventSender {
             }
         }
 
+        #[cfg(test)]
+        live_stress::record_enqueue();
         let result = self.tx.send(event);
         if result.is_ok() {
             self.has_events.store(true, Ordering::Relaxed);
@@ -1347,9 +1351,13 @@ fn handle_message(
                 danmu.is_mirror = false;
                 // Store in database (only non-generated messages)
                 if !danmu.is_generated {
+                    #[cfg(test)]
+                    let started = std::time::Instant::now();
                     if let Err(e) = database.insert_danmu(room_id, &danmu) {
                         warn!("Failed to store danmu: {}", e);
                     }
+                    #[cfg(test)]
+                    live_stress::record_write(started);
                 }
                 // TTS for danmu
                 tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
@@ -1398,11 +1406,15 @@ fn handle_message(
         }
         "SUPER_CHAT_MESSAGE" => {
             if let Some(sc) = SuperChatMessage::from_raw(body, room_id) {
+                #[cfg(test)]
+                let started = std::time::Instant::now();
                 match database.insert_superchat(&sc) {
                     Ok(false) => return,
                     Ok(true) => {}
                     Err(e) => warn!("Failed to store superchat: {}", e),
                 }
+                #[cfg(test)]
+                live_stress::record_write(started);
                 info!("New superchat: ¥{}", sc.price);
                 // TTS for superchat
                 tts_manager.speak(TtsMessage::superchat(
@@ -1489,11 +1501,15 @@ fn emit_gift(
     database: &Arc<Database>,
     tts_manager: &Arc<TtsManager>,
 ) {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     match database.insert_gift(&gift) {
         Ok(false) => return,
         Ok(true) => {}
         Err(e) => warn!("Failed to store gift: {}", e),
     }
+    #[cfg(test)]
+    live_stress::record_write(started);
     info!(
         "New gift: id={} x{} ({}, price={})",
         gift.gift_info.id, gift.num, gift.gift_info.coin_type, gift.gift_info.price

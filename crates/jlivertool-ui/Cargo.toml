@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+# The desktop binary's tests link this crate as a dependency (without cfg(test)).
+live-test = []
+
 [dependencies]
 gpui = { workspace = true, features = ["assets"] }
 jiff = "1"

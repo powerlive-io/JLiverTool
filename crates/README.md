@@ -137,6 +137,30 @@ cargo bench --locked --profile perf --bench live_history --bench gift_panel -- -
 
 原始样本与估计值在 `target/criterion/`。两次运行应使用相同的采样参数；可在 `--` 后加 `--warm-up-time 1 --measurement-time 3 --sample-size 30` 进行较短的本机对比。
 
+### 离线直播消息全链路压测
+
+在仓库根目录运行。需事先缓存锁文件中的依赖并安装桌面构建工具；测试使用临时配置、全新 SQLite 文件和模拟房间，不读取应用数据、不登录、不联网。普通 `cargo test` 跳过此测试，没有耗时门槛。
+
+```bash
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+# 冒烟；去掉这三个 JLIVE_* 参数即使用默认值（5000 条，每批 100 条，间隔 100 ms）
+JLIVE_COUNT=1200 JLIVE_BURST=120 JLIVE_INTERVAL_MS=50 \
+  cargo test --locked --offline -p jlivertool --bin jlivertool live_stress::offline_pipeline -- --exact --ignored --nocapture
+```
+
+每 100 条包含 90 条弹幕、9 笔不同交易的礼物、1 条不同 ID 的 SC，循环使用 251 个模拟观众。总数和每批条数必须为正；间隔是相邻批次开始之间的最短毫秒数，设为 `0` 可连续施压。单个生产线程先准备一批模拟服务器包，再依次执行真实的 `BiliWsMessage::parse`、`handle_message`、逐条写库、`RoomSession` 和 `EventSender` 发送。生产跟不上时不补发积压批次。另一个线程按墙钟推进 GPUI 测试时钟，运行 `MainView` 的 200 ms 轮询和真实事件处理。测试核对分类入库数、入队数、出队数和可见列表追加数。
+
+- `throughput`：总条数除以首批开始解析到最后一条追加进 `DanmuFeed.visible` 的时间，含批间等待、后续模拟包准备和轮询。`burst_to_visible` 从**每批开始解析**计时，包含同批排队；每次追加都打点，即使该条随后被淘汰。不是屏幕呈现延迟。
+- `ui_queue_peak` / `ui_queue_final`：按发送前和 `try_recv` 成功后的时间戳还原 UI 通道的峰值和最终深度（边界包含正在交接的事件）。`ui_queue_wait` 为这两点间的时间。`sqlite_total` / `sqlite_write` 为同步插入调用的累计 / 单次耗时，含锁与提交。延迟报告均值和最近秩 p95、p99。
+- 不含真实网络、压缩解码、重连、插件广播、语音播放、原生窗口布局绘制或 GPU；不是发布版性能。比较版本时固定机器、文件系统、构建参数和负载，多次运行并保留输出。
+
+测峰值内存时，直接运行上面 Cargo 输出的 `Running unittests ... (路径)` 中的**测试可执行文件**，避免把编译器或 Cargo 计入。用实际路径替换下列示例；macOS 的 `maximum resident set size` 单位为字节，Linux 用 `/usr/bin/time -v`（KiB）。包含测试进程初始化、每批模拟包、随总条数线性增长的时间戳与统计开销，不是单独的队列内存。
+
+```bash
+JLIVE_COUNT=1200 JLIVE_BURST=120 JLIVE_INTERVAL_MS=50 \
+  /usr/bin/time -l target/debug/deps/jlivertool-实际哈希 --exact live_stress::offline_pipeline --ignored --nocapture
+```
+
 ### 原生窗口的 CPU / GPU 占用
 
 macOS 上可以用 Xcode Instruments 测真正的 Metal 窗口，而不是把无头基准的耗时当作 GPU 占用率。在已解锁的桌面运行，测试窗口会自动打开和关闭；请保持其可见，前后使用相同的显示器、刷新率和窗口焦点状态。

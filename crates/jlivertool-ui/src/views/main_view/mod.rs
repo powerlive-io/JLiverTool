@@ -52,6 +52,17 @@ use std::{
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::Duration,
 };
 
+/// Per-test GPUI timestamps, in FIFO order. No sampling or extra event fields.
+#[cfg(feature = "live-test")]
+#[derive(Default)]
+pub struct LiveTimings {
+    pub dequeued: std::cell::RefCell<Vec<std::time::Instant>>,
+    pub visible: std::cell::RefCell<Vec<std::time::Instant>>,
+}
+
+#[cfg(feature = "live-test")]
+impl gpui::Global for LiveTimings {}
+
 /// Available commands for the command autocomplete
 #[cfg(not(target_family = "wasm"))]
 pub const AVAILABLE_COMMANDS: &[(&str, &str)] = &[
