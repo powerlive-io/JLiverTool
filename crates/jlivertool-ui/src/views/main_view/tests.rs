@@ -913,6 +913,183 @@ fn mobile_menu_reopens_the_live_qr_and_stops_sharing(cx: &mut TestAppContext) {
     }
 }
 
+fn popup_message(uid: u64, text: &str) -> DanmuMessage {
+    DanmuMessage::from_raw(&json!({"info": [[], text, [uid, "小满"]]}), None).unwrap()
+}
+
+fn popup_request(commands: &mpsc::Receiver<UiCommand>, expected_uid: u64) -> u64 {
+    let mut requests = commands.try_iter().filter_map(|cmd| match cmd {
+        UiCommand::FetchUserInfo { uid, request_id } => Some((uid, request_id)),
+        _ => None,
+    });
+    let (uid, id) = requests.next().unwrap();
+    assert_eq!(uid, expected_uid);
+    assert!(requests.next().is_none());
+    id
+}
+
+#[gpui::test]
+fn user_popup_retries_only_the_current_lookup_and_rejects_late_results(cx: &mut TestAppContext) {
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 123, 1)).unwrap();
+    events.send(RoomEvent::NewDanmu(popup_message(42, "你好")).in_session(1)).unwrap();
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    let flush = |window: &mut VisualTestContext| {
+        main.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+    };
+    let fail = |uid, request_id| Event::UserInfoFetched { uid, request_id, result: Err(()) };
+    let success = |request_id| Event::UserInfoFetched {
+        uid: 42,
+        request_id,
+        result: Ok(serde_json::from_value(json!({
+            "mid": 42, "name": "小满", "face": "", "sign": "", "level": 5
+        })).unwrap()),
+    };
+    click(window, "user-0");
+    let first = popup_request(&commands, 42);
+    events.send(fail(43, first)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("user-info-loading").is_some());
+    events.send(fail(42, first)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("user-info-loading").is_none());
+    click(window, "retry-user-info");
+    let retry = popup_request(&commands, 42);
+    assert_ne!(first, retry);
+    events.send(success(first)).unwrap();
+    events.send(fail(42, first)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("user-info-loading").is_some());
+    assert!(window.debug_bounds("retry-user-info").is_none());
+
+    click(window, "close-card-btn");
+    events.send(fail(42, retry)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("close-card-btn").is_none());
+    click(window, "user-0");
+    let reopened = popup_request(&commands, 42);
+    assert_ne!(retry, reopened);
+    events.send(success(retry)).unwrap();
+    events.send(fail(42, retry)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("user-info-loading").is_some());
+    events.send(success(reopened)).unwrap();
+    events.send(fail(42, reopened)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("close-card-btn").is_some());
+    assert!(window.debug_bounds("user-info-loading").is_none());
+    assert!(window.debug_bounds("retry-user-info").is_none());
+}
+
+#[gpui::test]
+fn user_popup_caches_sqlite_history_until_relevant_danmu_or_reopen(cx: &mut TestAppContext) {
+    use jlivertool_core::database::Database;
+    use std::sync::Arc;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let db = Arc::new(Database::in_memory().unwrap());
+    let msg = popup_message(42, "你好");
+    db.insert_danmu(123, &msg).unwrap();
+    db.insert_danmu(456, &msg).unwrap();
+    db.insert_danmu(123, &popup_message(43, "其他用户")).unwrap();
+    events.send(snapshot(1, 123, 1)).unwrap();
+    events.send(RoomEvent::NewDanmu(msg.clone()).in_session(1)).unwrap();
+    let main = cx.new(|cx| {
+        let mut main = MainView::new(rx, tx, Default::default(), cx);
+        main.set_database(db.clone());
+        main
+    });
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    let flush = |window: &mut VisualTestContext| {
+        main.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+    };
+    click(window, "user-0");
+    let request_id = popup_request(&commands, 42);
+    assert!(window.debug_bounds("history-row-0").is_some());
+    assert!(window.debug_bounds("history-row-1").is_none());
+
+    // Silent writes distinguish a cached snapshot from a read on every frame.
+    db.insert_danmu(123, &msg).unwrap();
+    let mut generated = msg.clone();
+    generated.is_generated = true;
+    events.send(RoomEvent::NewDanmu(generated).in_session(1)).unwrap();
+    events.send(RoomEvent::NewDanmu(msg.clone()).in_session(0)).unwrap();
+    events.send(RoomEvent::NewDanmu(popup_message(43, "别人")).in_session(1)).unwrap();
+    events.send(Event::UserInfoFetched { uid: 42, request_id, result: Err(()) }).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("history-row-1").is_none());
+    click(window, "retry-user-info");
+    assert!(window.debug_bounds("history-row-1").is_none());
+    let retry = popup_request(&commands, 42);
+    for _ in 0..2 {
+        events.send(RoomEvent::NewDanmu(msg.clone()).in_session(1)).unwrap();
+    }
+    flush(window);
+    assert!(window.debug_bounds("history-row-1").is_some());
+    assert!(window.debug_bounds("history-row-2").is_none());
+    db.insert_danmu(123, &msg).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("history-row-2").is_none());
+    click(window, "close-card-btn");
+    click(window, "user-0");
+    assert!(window.debug_bounds("history-row-2").is_some());
+    assert_ne!(popup_request(&commands, 42), retry);
+
+    events.send(snapshot(2, 123, 1)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("close-card-btn").is_none());
+    click(window, "user-0");
+    events.send(RoomEvent::DataCleared(ClearScope::AllHistory).in_session(2)).unwrap();
+    flush(window);
+    assert!(window.debug_bounds("close-card-btn").is_none());
+}
+
+#[gpui::test]
+fn user_popup_coalesces_reads_and_discards_in_flight_results_on_room_switch(cx: &mut TestAppContext) {
+    use jlivertool_core::database::Database;
+    use std::sync::Arc;
+
+    cx.update(gpui::init);
+    let (events, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let main = cx.new(|cx| MainView::new(rx, tx, Default::default(), cx));
+    events.send(snapshot(1, 123, 1)).unwrap();
+    let (_, window) = cx.add_window_view(|w, cx| Root::new(main.clone(), w, cx));
+    let db = Arc::new(Database::in_memory().unwrap());
+    let msg = popup_message(42, "旧房间");
+    db.insert_danmu(123, &msg).unwrap();
+    // Keep the background executor parked until the same viewer opens in the new room.
+    main.update(window, |view, cx| {
+        view.set_database(db.clone());
+        let holders = Arc::strong_count(&db);
+        view.open_user_info(msg.sender.clone(), cx);
+        let old = popup_request(&commands, 42);
+        for _ in 0..3 {
+            events.send(RoomEvent::NewDanmu(msg.clone()).in_session(1)).unwrap();
+            view.process_events(cx);
+        }
+        assert_eq!(Arc::strong_count(&db), holders + 1, "one pending query");
+        // No second query to mask a stale publication.
+        view.database = None;
+        events.send(snapshot(2, 456, 1)).unwrap();
+        view.process_events(cx);
+        assert!(view.selected_user.is_none());
+        view.open_user_info(msg.sender, cx);
+        assert_ne!(popup_request(&commands, 42), old);
+        events.send(Event::UserInfoFetched { uid: 42, request_id: old, result: Err(()) }).unwrap();
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("user-info-loading").is_some());
+    assert!(window.debug_bounds("danmu-history-container").is_none());
+}
+
 #[gpui::test]
 fn history_scrolls_to_the_last_record_without_scrolling_the_feed(cx: &mut TestAppContext) {
     use gpui::{point, px, size, ScrollDelta, ScrollEvent};
@@ -941,6 +1118,7 @@ fn history_scrolls_to_the_last_record_without_scrolling_the_feed(cx: &mut TestAp
     window.simulate_resize(size(px(550.), px(600.)));
     window.run_until_parked();
     click(window, "user-49");
+    assert!(window.debug_bounds("retry-user-info").is_some(), "command channel closed");
     let viewport = window.debug_bounds("danmu-history-container").unwrap();
     let first = window.debug_bounds("history-row-0").unwrap();
     for delta in [-5000., 5000.] {

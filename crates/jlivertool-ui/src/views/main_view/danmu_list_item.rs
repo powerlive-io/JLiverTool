@@ -8,10 +8,8 @@ use super::content_rendering::{
     DisplayMessage,
 };
 use super::emoji_image::emoji_image;
-#[cfg(not(target_family = "wasm"))]
-use super::user_info_card::SelectedUser;
 use super::username::username_label;
-use super::SelectedUserState;
+use super::UserPopupTarget;
 use super::{gift_card::medal_badge, GiftRecord};
 use crate::theme::Colors;
 use gpui::component::h_flex;
@@ -26,7 +24,7 @@ pub(super) struct DanmuListItemView<'a> {
     lite_mode: bool,
     medal_display: bool,
     opacity: f32,
-    selected_user: SelectedUserState,
+    popup_target: UserPopupTarget,
 }
 
 impl<'a> DanmuListItemView<'a> {
@@ -35,7 +33,7 @@ impl<'a> DanmuListItemView<'a> {
         index: usize,
         options: DanmuRowOptions,
         opacity: f32,
-        selected_user: SelectedUserState,
+        popup_target: UserPopupTarget,
     ) -> Self {
         Self {
             message,
@@ -44,7 +42,7 @@ impl<'a> DanmuListItemView<'a> {
             lite_mode: options.lite_mode,
             medal_display: options.medal_display,
             opacity,
-            selected_user,
+            popup_target,
         }
     }
 
@@ -100,17 +98,14 @@ impl<'a> DanmuListItemView<'a> {
         let name = name.text_color(username_color);
         #[cfg(not(target_family = "wasm"))]
         let name = {
-            let selected_user = self.selected_user.clone();
+            let target = self.popup_target.clone();
             let sender = sender.clone();
             name.text_color(username_color)
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    *selected_user.borrow_mut() = Some(SelectedUser {
-                        sender: sender.clone(),
-                        fetched_info: None,
-                        fetch_requested: false,
-                    });
-                    cx.refresh_windows();
+                    if let Some(target) = &target {
+                        let _ = target.update(cx, |view, cx| view.open_user_info(sender.clone(), cx));
+                    }
                 })
         };
         el = el.child(name);

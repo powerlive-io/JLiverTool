@@ -996,19 +996,15 @@ async fn handle_commands(
                     error!("Failed to save always_on_top: {}", e);
                 }
             }
-            UiCommand::FetchUserInfo { uid } => {
+            UiCommand::FetchUserInfo { uid, request_id } => {
                 let api_read = login.borrow().api.clone();
                 let event_tx = event_tx.clone();
 
                 tokio::spawn(async move {
-                    match api_read.get_user_info(uid).await {
-                        Ok(user_info) => {
-                            let _ = event_tx.send(Event::UserInfoFetched { uid, user_info });
-                        }
-                        Err(e) => {
-                            error!("Failed to fetch user info for {}: {}", uid, e);
-                        }
-                    }
+                    let result = api_read.get_user_info(uid).await.map_err(|e| {
+                        error!("Failed to fetch user info for {}: {}", uid, e);
+                    });
+                    let _ = event_tx.send(Event::UserInfoFetched { uid, request_id, result });
                 });
             }
             UiCommand::SaveWindowBounds {

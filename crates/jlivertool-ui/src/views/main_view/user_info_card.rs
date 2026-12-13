@@ -4,6 +4,8 @@
 //! information about a user when clicked in the danmu list.
 
 use super::content_rendering::guard_icon_url;
+use super::MainView;
+use crate::app::UiCommand;
 use crate::theme::Colors;
 use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder;
@@ -12,35 +14,141 @@ use gpui::component::h_flex;
 use gpui::component::v_flex;
 use jlivertool_core::bilibili::api::UserInfoData;
 use jlivertool_core::types::Sender;
-use std::cell::RefCell;
-use std::rc::Rc;
 
-/// Selected user data with optional fetched info
-#[derive(Clone)]
-pub struct SelectedUser {
-    pub sender: Sender,
-    pub fetched_info: Option<UserInfoData>,
-    pub fetch_requested: bool,
+enum Lookup {
+    Loading(u64),
+    Ready(Box<UserInfoData>),
+    Failed,
 }
 
-/// Shared state for user info popup
-pub type SelectedUserState = Rc<RefCell<Option<SelectedUser>>>;
+impl Lookup {
+    fn request(
+        commands: &std::sync::mpsc::Sender<UiCommand>,
+        uid: u64,
+        last_request: &mut u64,
+    ) -> Self {
+        *last_request += 1;
+        let request_id = *last_request;
+        match commands.send(UiCommand::FetchUserInfo { uid, request_id }) {
+            Ok(()) => Self::Loading(request_id),
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+pub(super) struct SelectedUser {
+    sender: Sender,
+    lookup: Lookup,
+    // The first lookup identifies this opening, even across profile retries.
+    opening: u64,
+    history: Vec<(String, i64)>,
+    history_loading: bool,
+    history_dirty: bool,
+}
+
+impl MainView {
+    pub(super) fn open_user_info(&mut self, sender: Sender, cx: &mut Context<Self>) {
+        let lookup = Lookup::request(&self.command_tx, sender.uid, &mut self.last_user_request);
+        self.selected_user = Some(SelectedUser {
+            sender,
+            lookup,
+            opening: self.last_user_request,
+            history: Vec::new(),
+            history_loading: false,
+            history_dirty: true,
+        });
+        self.refresh_user_history(cx);
+        cx.notify();
+    }
+
+    fn retry_user_info(&mut self, cx: &mut Context<Self>) {
+        let Some(user) = &mut self.selected_user else { return };
+        if matches!(user.lookup, Lookup::Failed) {
+            user.lookup =
+                Lookup::request(&self.command_tx, user.sender.uid, &mut self.last_user_request);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_user_info(
+        &mut self,
+        uid: u64,
+        request_id: u64,
+        result: Result<UserInfoData, ()>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = &mut self.selected_user else { return };
+        if user.sender.uid == uid && matches!(user.lookup, Lookup::Loading(id) if id == request_id) {
+            user.lookup = match result {
+                Ok(info) if info.mid == uid => Lookup::Ready(Box::new(info)),
+                _ => Lookup::Failed,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(super) fn invalidate_user_history(&mut self, uid: u64) {
+        if let Some(user) = &mut self.selected_user {
+            user.history_dirty |= user.sender.uid == uid;
+        }
+    }
+
+    // Collapse a drained batch into one read. Events during that read request
+    // just one follow-up, so an older snapshot never races a newer one.
+    pub(super) fn refresh_user_history(&mut self, cx: &mut Context<Self>) {
+        let (Some(user), Some(db), Some(room)) = (&mut self.selected_user, &self.database, &self.room)
+        else {
+            return;
+        };
+        if user.history_loading || !user.history_dirty {
+            return;
+        }
+        user.history_dirty = false;
+        user.history_loading = true;
+        let opening = user.opening;
+        let uid = user.sender.uid;
+        let room_id = room.real_id();
+        let db = db.clone();
+        let query = cx.background_spawn(async move { db.get_danmus_by_user(room_id, uid, 50) });
+        cx.spawn(async move |view, cx| {
+            let result = query.await;
+            let _ = view.update(cx, |view, cx| {
+                let Some(user) = view.selected_user.as_mut().filter(|u| u.opening == opening) else {
+                    return;
+                };
+                user.history_loading = false;
+                match result {
+                    Ok(rows) => {
+                        user.history = rows;
+                        cx.notify();
+                    }
+                    Err(error) => tracing::warn!("Failed to load user history: {error}"),
+                }
+                view.refresh_user_history(cx);
+            });
+        })
+        .detach();
+    }
+}
 
 /// User info card for tooltip
 pub struct UserInfoCard;
 
 impl UserInfoCard {
-    /// Create the user info card element directly (for use in Tooltip::element)
     pub fn render_element(
         selected: &SelectedUser,
-        danmu_history: Vec<(String, i64)>,
+        cx: &Context<MainView>,
     ) -> impl IntoElement {
         let sender = &selected.sender;
         let uid = sender.uid;
         let uname = sender.uname.clone();
         let face = sender.face.clone();
         let medal = sender.medal_info.clone();
-        let fetched = selected.fetched_info.clone();
+        let danmu_history = &selected.history;
+        let fetched = match &selected.lookup {
+            Lookup::Ready(info) => Some(info),
+            _ => None,
+        };
 
         // Use fetched face if available (higher quality)
         let display_face = fetched
@@ -453,7 +561,6 @@ impl UserInfoCard {
                                     v_flex().gap(px(6.0)).children(
                                         danmu_history
                                             .iter()
-                                            .take(50)
                                             .enumerate()
                                             .map(|(index, (content, timestamp))| {
                                                 let time_str = Local
@@ -487,9 +594,10 @@ impl UserInfoCard {
                 )
             })
             // Loading indicator when fetching
-            .when(fetched.is_none(), |this| {
+            .when(matches!(selected.lookup, Lookup::Loading(_)), |this| {
                 this.child(
                     h_flex()
+                        .debug_selector(|| "user-info-loading".into())
                         .w_full()
                         .gap_2()
                         .items_center()
@@ -501,6 +609,31 @@ impl UserInfoCard {
                                 .text_size(px(11.0))
                                 .text_color(Colors::text_muted())
                                 .child("加载中..."),
+                        ),
+                )
+            })
+            .when(matches!(selected.lookup, Lookup::Failed), |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_center()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(Colors::text_muted())
+                        .child("用户信息加载失败")
+                        .child(
+                            div()
+                                .id("retry-user-info")
+                                .debug_selector(|| "retry-user-info".into())
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(Colors::accent())
+                                .hover(|s| s.bg(Colors::bg_hover()))
+                                .child("重试")
+                                .on_click(cx.listener(|view, _, _, cx| view.retry_user_info(cx))),
                         ),
                 )
             })

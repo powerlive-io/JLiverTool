@@ -1,4 +1,4 @@
-use super::{DanmuListItemView, DanmuRowOptions, DisplayMessage, SelectedUserState};
+use super::{DanmuListItemView, DanmuRowOptions, DisplayMessage, UserPopupTarget};
 use gpui::base::{animation::ease_out_cubic, motion::MotionReveal};
 use gpui::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui::*;
@@ -29,13 +29,13 @@ pub(crate) struct DanmuFeed {
     sliding: BTreeMap<usize, Instant>,
     options: DanmuRowOptions,
     opacity: f32,
-    selected_user: SelectedUserState,
+    popup_target: UserPopupTarget,
 }
 
 impl DanmuFeed {
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn new(selected_user: SelectedUserState, cx: &mut Context<Self>) -> Self {
-        let feed = Self::with_options(selected_user, Default::default(), cx);
+    pub(super) fn new(popup_target: UserPopupTarget, cx: &mut Context<Self>) -> Self {
+        let feed = Self::with_options(popup_target, Default::default(), cx);
         // Returning by wheel/scrollbar must release the buffer even in a quiet room.
         cx.observe(&feed.scroll, |feed, scroll, cx| {
             if !feed.reading.is_empty() && scroll.read(cx).is_following_tail() {
@@ -47,7 +47,7 @@ impl DanmuFeed {
     }
 
     pub(super) fn with_options(
-        selected_user: SelectedUserState,
+        popup_target: UserPopupTarget,
         options: DanmuRowOptions,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -63,7 +63,7 @@ impl DanmuFeed {
             sliding: BTreeMap::new(),
             options,
             opacity: 1.,
-            selected_user,
+            popup_target,
         }
     }
 
@@ -412,7 +412,7 @@ impl Render for DanmuFeed {
                     id,
                     feed.options,
                     feed.opacity,
-                    feed.selected_user.clone(),
+                    feed.popup_target.clone(),
                 )
                 .render_element(viewport.width, window, cx)
                 .debug_selector(|| format!("feed-message-{id}"))

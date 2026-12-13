@@ -15,7 +15,7 @@ pub(crate) use panel::{PanelSnapshot, RecordEdit, RecordUpdate, ViewerUpdate};
 use content_rendering::DanmuRowOptions;
 use danmu_list_item::DanmuListItemView;
 #[cfg(target_family = "wasm")]
-type SelectedUserState = ();
+type UserPopupTarget = ();
 #[cfg(target_family = "wasm")]
 mod web;
 
@@ -32,9 +32,9 @@ mod tests;
 #[cfg(not(target_family = "wasm"))]
 mod user_info_card;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use user_info_card::SelectedUserState;
+type UserPopupTarget = Option<WeakEntity<MainView>>;
 #[cfg(not(target_family = "wasm"))]
-use user_info_card::UserInfoCard;
+use user_info_card::{SelectedUser, UserInfoCard};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::{
@@ -158,7 +158,8 @@ pub struct MainView {
     danmu_draft: Option<DanmuDraft>,
     composer_error: Option<&'static str>,
     // Selected user for info card popup
-    selected_user: SelectedUserState,
+    selected_user: Option<SelectedUser>,
+    last_user_request: u64,
     // Last saved window bounds (to avoid saving on every frame)
     last_saved_bounds: Option<(i32, i32, u32, u32)>,
     regular_window_size: Option<(u32, u32)>,
@@ -193,7 +194,6 @@ impl MainView {
         has_events: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected_user = Rc::new(RefCell::new(None));
         let setting_view = cx.new(SettingView::new);
         let update_dialog = cx.new(|_| UpdateDialog::new(command_tx.clone()));
         setting_view.update(cx, |view, cx| view.set_update_dialog(update_dialog.clone(), cx));
@@ -204,7 +204,8 @@ impl MainView {
         let superchat_view = cx.new(SuperChatView::new);
         let statistics_view = cx.new(StatisticsView::new);
         let audience_view = cx.new(|_| AudienceView::new(command_tx.clone()));
-        let feed = cx.new(|cx| DanmuFeed::new(selected_user.clone(), cx));
+        let popup_target = cx.weak_entity();
+        let feed = cx.new(|cx| DanmuFeed::new(Some(popup_target), cx));
 
         // Setup callbacks for setting view
         let tx_room = command_tx.clone();
@@ -517,7 +518,8 @@ impl MainView {
             next_send: 0,
             danmu_draft: None,
             composer_error: None,
-            selected_user,
+            selected_user: None,
+            last_user_request: 0,
             last_saved_bounds: None,
             regular_window_size: None,
             dashboard_window_size: None,

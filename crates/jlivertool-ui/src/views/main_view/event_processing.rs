@@ -68,7 +68,9 @@ impl MainView {
                 }
                 if is_new_room {
                     self.feed.update(cx, |feed, cx| feed.clear(cx));
-                    self.selected_user.borrow_mut().take();
+                }
+                if is_new_room || new_session {
+                    self.selected_user = None;
                 }
                 self.setting_view.update(cx, |view, cx| {
                     view.set_room(session, real_id, owner_uid, cx);
@@ -127,6 +129,7 @@ impl MainView {
             }
             RoomEvent::NewDanmu(danmu) => {
                 if !danmu.is_generated {
+                    self.invalidate_user_history(danmu.sender.uid);
                     self.push_display_message(DisplayMessage::Danmu(danmu), cx);
                 }
             }
@@ -218,7 +221,7 @@ impl MainView {
                 // Only reset projections. A second DELETE could erase records
                 // received since the backend committed the transaction.
                 if scope == ClearScope::AllHistory {
-                    self.selected_user.borrow_mut().take();
+                    self.selected_user = None;
                     self.feed.update(cx, |feed, cx| feed.clear(cx));
                     self.setting_view.update(cx, |view, cx| view.finish_clear(true, cx));
                 }
@@ -400,13 +403,8 @@ impl MainView {
                         self.pending_always_on_top = Some(always_on_top);
                     }
                 }
-                Event::UserInfoFetched { uid, user_info } => {
-                    let mut selected = self.selected_user.borrow_mut();
-                    if let Some(ref mut user) = *selected {
-                        if user.sender.uid == uid {
-                            user.fetched_info = Some(user_info);
-                        }
-                    }
+                Event::UserInfoFetched { uid, request_id, result } => {
+                    self.finish_user_info(uid, request_id, result, cx);
                 }
                 Event::PluginsRefreshed { plugins } => {
                     let ui_plugins: Vec<crate::views::setting_view::PluginInfo> = plugins
@@ -478,6 +476,7 @@ impl MainView {
                 _ => {}
             }
         }
+        self.refresh_user_history(cx);
         if obs_updated {
             // This drain also runs during render. Reconcile native windows afterwards,
             // using the last confirmed state even when several OBS events arrived together.
