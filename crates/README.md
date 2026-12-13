@@ -104,6 +104,18 @@ cargo run --release --locked
 
 ## 开发
 
+### 礼物和上舰消息的重放
+
+重连后，只有来源标识和事件明细都一致，才把新收到的消息当作重放。来源标识的含义来自[社区整理的协议](https://github.com/sjh8130/bili_danmaku/blob/6babc0b68f14868a2191702018943eb20e152d4e/tool_for_bili-live-dm/SEND_GIFT_V2.proto)和[开源去重实践](https://github.com/sjh8130/bili_danmaku/blob/6babc0b68f14868a2191702018943eb20e152d4e/tool_for_bili-live-dm/dedup.py)，不是平台对唯一性的承诺。
+
+- `SEND_GIFT` 读取十进制字符串 `data.tid`；`SEND_GIFT_V2` 读取每个 `gift_list` 项的 `tid`（字段 10 内的字段 9）。两种格式共同核对房间、用户、礼物 ID、价格、币种、数量和发送时间，以及折扣价、总额、动作等可选字段。同一包里多项共用一个 `tid` 时，这些项全部保留。
+- `USER_TOAST_MSG` 读取字符串 `payflow_id`，同时核对房间、用户、舰队等级、金额、数量、单位、`op_type` 和来源时间（`start_time` 或 `timestamp`，另比较 `end_time`）。一次付款可能伴随[赠送天数等其他通知](https://chat.laplace.live/event-types/interfaces/Toast.html#stableKey)，不能只按付款编号合并。历史记录仍按收到通知的时间展示。
+  本地仅接受以 ASCII 字母或数字开头、仅含这些字符及 `-`、`_` 且至少有一个非零数字的付款编号；这是一项保守限制，并非协议规定。
+
+来源标识缺失、全零、格式不可信或关键明细不全时，每条消息仍分配随机 UUID，不根据连击编号、内容相似度或到达时间猜测。这样可能保留重复记录；反之，如果平台复用标识且所有明细也完全相同，客户端无法区分两次事件。
+
+可识别的消息只把上述字段的 SHA-256 摘要用作本地 ID，不向界面、插件或日志传递原始流水号。SQLite 主键冲突时保留原记录和归档状态，不重复通知或播报。旧 UUID 记录不回填、不合并；删除记录后不再拦截对应重放。数据库写入失败时与 SC 一样，仍发送实时通知。
+
 ### 运行测试
 
 ```bash

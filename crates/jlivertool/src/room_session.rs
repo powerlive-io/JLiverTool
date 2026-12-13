@@ -815,6 +815,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identifiable_gift_and_guard_replays_do_not_reenter_the_event_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, events) = test_session(&dir);
+        let deliver_twice = |cmd, data| {
+            let body = json!({"data": data});
+            for _ in 0..2 {
+                handle_message(cmd, &body, 123, 4, &session, &session.database, &session.tts);
+            }
+        };
+        let mut gift = json!({
+            "uid": 42, "uname": "viewer", "giftId": 1, "giftName": "flower",
+            "num": 1, "price": 100, "coin_type": "gold", "timestamp": 1234,
+            "tid": "1234567890123456789"
+        });
+        deliver_twice("SEND_GIFT", gift.clone());
+        deliver_twice("USER_TOAST_MSG", json!({
+            "uid": 42, "username": "viewer", "guard_level": 3, "num": 1,
+            "price": 198000, "unit": "月", "op_type": 1, "start_time": 1234,
+            "payflow_id": "1234567890123456789"
+        }));
+        assert!(matches!(events.try_recv(), Ok(Event::Room { event: RoomEvent::NewGift(_), .. })));
+        assert!(matches!(events.try_recv(), Ok(Event::Room { event: RoomEvent::NewGuard(_), .. })));
+        assert!(events.try_recv().is_err());
+        gift["tid"] = serde_json::Value::Null;
+        deliver_twice("SEND_GIFT", gift);
+        assert_eq!(events.try_iter().count(), 2);
+        assert_eq!(session.database.get_recent_gifts(123, 10).unwrap().len(), 3);
+        assert_eq!(session.database.get_recent_guards(123, 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn room_change_requests_missing_metadata_but_rejects_old_connections() {
         let dir = tempfile::tempdir().unwrap();
         let (session, _login, events) = test_session(&dir);

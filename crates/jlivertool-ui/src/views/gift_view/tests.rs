@@ -139,7 +139,7 @@ fn save_records(view: &GiftView, db: &Database) {
         match entry.as_ref() {
             GiftEntry::Gift(gift) => db.insert_gift(gift).unwrap(),
             GiftEntry::Guard(guard) => db.insert_guard(guard).unwrap(),
-        }
+        };
     }
 }
 

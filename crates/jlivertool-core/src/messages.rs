@@ -5,6 +5,7 @@ use crate::types::{EmojiContent, MedalInfo, MergeUserInfo, Sender};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use tracing::warn;
@@ -205,6 +206,84 @@ pub struct GiftMessage {
     pub archived: bool,
 }
 
+// These IDs also reach the UI and plugins. Only persist/expose the digest, never
+// the transaction ID. Versioned tuples give unambiguous, stable field boundaries.
+fn replay_id(key: impl Serialize) -> Option<String> {
+    let bytes = serde_json::to_vec(&key).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn random_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Common wire fields of SEND_GIFT and a single SEND_GIFT_V2 gift_list item.
+/// Apply display defaults only after deciding whether the event is identifiable.
+struct GiftItem<'a> {
+    tid: Option<&'a str>,
+    price: Option<u64>,
+    discount_price: Option<u64>,
+    total_coin: Option<u64>,
+    coin_type: Option<&'a str>,
+    action: Option<&'a str>,
+    num: Option<u64>,
+    timestamp: Option<i64>,
+}
+
+impl GiftItem<'_> {
+    fn replay_id(&self, room: u64, uid: u64, gift_id: u64) -> Option<String> {
+        let tid = self.tid?;
+        if room == 0
+            || uid == 0
+            || gift_id == 0
+            || !tid.bytes().all(|b| b.is_ascii_digit())
+            || tid.bytes().all(|b| b == b'0')
+        {
+            return None;
+        }
+        replay_id((
+            "gift-v1",
+            room,
+            uid,
+            tid,
+            gift_id,
+            self.price?,
+            self.discount_price,
+            self.total_coin,
+            self.coin_type.filter(|s| !s.trim().is_empty())?,
+            self.action,
+            self.num.filter(|n| (1..=u32::MAX as u64).contains(n))?,
+            self.timestamp.filter(|t| *t > 0)?,
+        ))
+    }
+
+    fn into_message(self, room: u64, sender: Sender, gift_id: u64, name: &str) -> GiftMessage {
+        GiftMessage {
+            id: self
+                .replay_id(room, sender.uid, gift_id)
+                .unwrap_or_else(random_id),
+            room,
+            gift_info: GiftInfo {
+                id: gift_id,
+                name: name.to_string(),
+                price: self.price.unwrap_or(0),
+                coin_type: self.coin_type.unwrap_or("gold").to_string(),
+                img_basic: String::new(),
+                img_dynamic: String::new(),
+                gif: String::new(),
+                webp: String::new(),
+            },
+            sender,
+            action: self.action.unwrap_or("投喂").to_string(),
+            num: self.num.unwrap_or(1) as u32,
+            timestamp: self
+                .timestamp
+                .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            archived: false,
+        }
+    }
+}
+
 impl GiftMessage {
     pub fn total_coins(&self) -> u128 {
         u128::from(self.gift_info.price) * u128::from(self.num)
@@ -281,45 +360,17 @@ impl GiftMessage {
             return None;
         };
 
-        let price = data.get("price").and_then(|v| v.as_u64()).unwrap_or(0);
-        let coin_type = data
-            .get("coin_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("gold")
-            .to_string();
-
-        let gift_info = GiftInfo {
-            id: gift_id,
-            name: gift_name.to_string(),
-            price,
-            coin_type,
-            img_basic: String::new(),
-            img_dynamic: String::new(),
-            gif: String::new(),
-            webp: String::new(),
+        let item = GiftItem {
+            tid: data.get("tid").and_then(Value::as_str),
+            price: data.get("price").and_then(Value::as_u64),
+            discount_price: data.get("discount_price").and_then(Value::as_u64),
+            total_coin: data.get("total_coin").and_then(Value::as_u64),
+            coin_type: data.get("coin_type").and_then(Value::as_str),
+            action: data.get("action").and_then(Value::as_str),
+            num: data.get("num").and_then(Value::as_u64),
+            timestamp: data.get("timestamp").and_then(Value::as_i64),
         };
-
-        let action = data
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("投喂")
-            .to_string();
-        let num = data.get("num").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        let timestamp = data
-            .get("timestamp")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-        Some(Self {
-            id: uuid::Uuid::new_v4().to_string(),
-            room: room_id,
-            gift_info,
-            sender,
-            action,
-            num,
-            timestamp,
-            archived: false,
-        })
+        Some(item.into_message(room_id, sender, gift_id, gift_name))
     }
 
     /// Parse SEND_GIFT_V2 (base64 protobuf in `data.pb`).
@@ -402,72 +453,62 @@ impl GiftMessage {
             return Vec::new();
         }
 
+        // A tid shared by siblings may identify a purchase rather than an item.
+        // Keep *all* such items, even when their other fields are identical.
+        let mut tid_counts = HashMap::new();
+        for item in &gift_items {
+            for tid in item.get_all(9).iter().filter_map(|value| value.as_str()) {
+                *tid_counts.entry(tid).or_insert(0usize) += 1;
+            }
+        }
         gift_items
-            .into_iter()
-            .filter_map(|item| Self::from_pb_gift_item(&item, room_id, &sender))
+            .iter()
+            .filter_map(|item| {
+                let tid = item
+                    .get_str(9)
+                    .filter(|tid| item.get_all(9).len() == 1 && tid_counts.get(tid) == Some(&1));
+                Self::from_pb_gift_item(item, room_id, &sender, tid)
+            })
             .collect()
     }
 
-    fn from_pb_gift_item(item: &PbMessage, room_id: u64, sender: &Sender) -> Option<Self> {
+    fn from_pb_gift_item(
+        item: &PbMessage,
+        room_id: u64,
+        sender: &Sender,
+        tid: Option<&str>,
+    ) -> Option<Self> {
         let gift_id = item.get_u64(1).or_else(|| {
             warn!("SEND_GIFT_V2 gift item missing gift_id (field 1)");
             None
         })?;
-        let gift_name = item.get_str(2).map(str::to_string).or_else(|| {
+        let gift_name = item.get_str(2).or_else(|| {
             warn!("SEND_GIFT_V2 gift item missing gift_name (field 2)");
             None
         })?;
 
-        let num = item.get_u64(3).unwrap_or(1) as u32;
-        let price = item.get_u64(5).unwrap_or(0);
-        let coin_type = item
-            .get_str(8)
-            .unwrap_or("gold")
-            .to_string();
-        let action = item
-            .get_str(18)
-            .unwrap_or("投喂")
-            .to_string();
-        let timestamp = item
-            .get_i64(10)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-        // GiftMaterialSnapShot (field 35) for images when present
-        let (img_basic, webp, gif) = item
-            .get_message(35)
-            .map(|snap| {
-                (
-                    snap.get_str(1).unwrap_or("").to_string(),
-                    snap.get_str(2).unwrap_or("").to_string(),
-                    snap.get_str(5).unwrap_or("").to_string(),
-                )
-            })
-            .unwrap_or_default();
-
-        Some(Self {
-            id: uuid::Uuid::new_v4().to_string(),
-            room: room_id,
-            gift_info: GiftInfo {
-                id: gift_id,
-                name: gift_name,
-                price,
-                coin_type,
-                img_basic,
-                img_dynamic: String::new(),
-                gif,
-                webp,
-            },
-            sender: sender.clone(),
-            action,
-            num,
-            timestamp,
-            archived: false,
-        })
+        let mut gift = GiftItem {
+            tid,
+            num: item.get_u64(3),
+            price: item.get_u64(5),
+            discount_price: item.get_u64(6),
+            total_coin: item.get_u64(7),
+            coin_type: item.get_str(8),
+            timestamp: item.get_i64(10),
+            action: item.get_str(18),
+        }
+        .into_message(room_id, sender.clone(), gift_id, gift_name);
+        if let Some(snap) = item.get_message(35) {
+            gift.gift_info.img_basic = snap.get_str(1).unwrap_or("").to_string();
+            gift.gift_info.webp = snap.get_str(2).unwrap_or("").to_string();
+            gift.gift_info.gif = snap.get_str(5).unwrap_or("").to_string();
+        }
+        Some(gift)
     }
 }
 
 #[cfg(test)]
-mod gift_v2_tests {
+mod replay_tests {
     use super::*;
     use serde_json::json;
 
@@ -499,6 +540,148 @@ mod gift_v2_tests {
             !g.gift_info.img_basic.is_empty() || !g.gift_info.webp.is_empty(),
             "expected gift image urls from snapshot"
         );
+        assert_eq!(GiftMessage::from_raw_v2(&body, 12345)[0].id, g.id);
+        let json_gift = GiftMessage::from_raw(&gift_body(), 12345).unwrap();
+        assert_eq!(json_gift.id, g.id);
+        assert_eq!(
+            g.id,
+            "674474ec16d4924c0ec13e3eb19fae3688cdaa078d9d92c5a9bf976cb05e1fb8"
+        );
+        assert!(!serde_json::to_string(g)
+            .unwrap()
+            .contains("4797046878971663360"));
+    }
+
+    fn gift_body() -> Value {
+        json!({"data": {
+            "tid": "4797046878971663360", "uid": 475210, "uname": "viewer",
+            "giftId": 33988, "giftName": "人气票", "price": 100, "num": 1,
+            "coin_type": "gold", "action": "投喂", "timestamp": 1784649531,
+            "discount_price": 100, "total_coin": 100
+        }})
+    }
+
+    #[test]
+    fn gift_replay_requires_the_same_item() {
+        let parse = |body: &Value, room| GiftMessage::from_raw(body, room).unwrap().id;
+        let body = gift_body();
+        let id = parse(&body, 1);
+        assert_eq!(id, parse(&body, 1));
+        assert_ne!(id, parse(&body, 2));
+        for (field, value) in [
+            ("tid", json!("4797046878971663361")),
+            ("uid", json!(42)),
+            ("giftId", json!(7)),
+            ("price", json!(200)),
+            ("discount_price", json!(75)),
+            ("total_coin", json!(50)),
+            ("num", json!(2)),
+            ("coin_type", json!("silver")),
+            ("action", json!("赠送")),
+            ("timestamp", json!(1784649532)),
+        ] {
+            let mut changed = body.clone();
+            changed["data"][field] = value;
+            assert_ne!(id, parse(&changed, 1), "{field}");
+        }
+    }
+
+    #[test]
+    fn v2_bypasses_shared_tids_but_still_identifies_unique_siblings() {
+        // Root uid + uname, then repeated field 10. Each item has gift id,
+        // name, num, price, coin type, timestamp and optionally field 9 (tid).
+        let mut pb = b"\x08\x01\x12\x01A".to_vec();
+        for tid in ["123", "123", "456", "000", ""] {
+            let mut item = b"\x08\x01\x12\x01G\x18\x01\x28\x01\x42\x04gold\x50\x01".to_vec();
+            if !tid.is_empty() {
+                item.extend([0x4a, tid.len() as u8]);
+                item.extend(tid.as_bytes());
+            }
+            pb.extend([0x52, item.len() as u8]);
+            pb.extend(item);
+        }
+        let body = json!({"data": {"pb": BASE64.encode(pb)}});
+        let first = GiftMessage::from_raw_v2(&body, 1);
+        let replay = GiftMessage::from_raw_v2(&body, 1);
+        assert_eq!(first.len(), 5);
+        assert_ne!(first[0].id, first[1].id);
+        for i in 0..5 {
+            assert_eq!(first[i].id == replay[i].id, i == 2);
+        }
+    }
+
+    fn guard_body() -> Value {
+        json!({"data": {
+            "payflow_id": "1234567890123456789012345", "uid": 123, "username": "viewer",
+            "guard_level": 3, "num": 1, "unit": "月", "price": 138000, "op_type": 3,
+            "start_time": 1623612866, "end_time": 1623612866
+        }})
+    }
+
+    #[test]
+    fn guard_replay_distinguishes_toasts_for_the_same_payment() {
+        let parse = |body: &Value, room| GuardMessage::from_raw(body, room).unwrap();
+        let body = guard_body();
+        let guard = parse(&body, 1);
+        assert_eq!(guard.id, parse(&body, 1).id);
+        assert_ne!(guard.id, parse(&body, 2).id);
+        assert!(!serde_json::to_string(&guard)
+            .unwrap()
+            .contains("1234567890123456789012345"));
+        for (field, value) in [
+            ("payflow_id", json!("1234567890123456789012346")),
+            ("uid", json!(42)),
+            ("guard_level", json!(2)),
+            ("price", json!(0)),
+            ("num", json!(2)),
+            ("unit", json!("天")),
+            ("op_type", json!(1)),
+            ("start_time", json!(1623612867)),
+            ("end_time", json!(1623612867)),
+        ] {
+            let mut changed = body.clone();
+            changed["data"][field] = value;
+            assert_ne!(guard.id, parse(&changed, 1).id, "{field}");
+        }
+    }
+
+    #[test]
+    fn missing_placeholder_or_incomplete_identity_keeps_random_ids() {
+        let gift = |body: &Value| GiftMessage::from_raw(body, 1).unwrap().id;
+        let guard = |body: &Value| GuardMessage::from_raw(body, 1).unwrap().id;
+        for value in [
+            json!(""),
+            json!(" "),
+            json!("000"),
+            json!("-1"),
+            json!("null"),
+            json!(123),
+        ] {
+            let mut g = gift_body();
+            g["data"]["tid"] = value.clone();
+            let mut t = guard_body();
+            t["data"]["payflow_id"] = value;
+            assert_ne!(gift(&g), gift(&g));
+            assert_ne!(guard(&t), guard(&t));
+        }
+        for field in ["tid", "timestamp", "num", "price", "coin_type"] {
+            let mut body = gift_body();
+            body["data"].as_object_mut().unwrap().remove(field);
+            body["data"]["batch_combo_id"] = json!("combo-123");
+            assert_ne!(gift(&body), gift(&body), "{field}");
+        }
+        for field in [
+            "payflow_id",
+            "start_time",
+            "num",
+            "price",
+            "unit",
+            "op_type",
+        ] {
+            let mut body = guard_body();
+            body["data"].as_object_mut().unwrap().remove(field);
+            assert_ne!(guard(&body), guard(&body), "{field}");
+        }
     }
 }
 
@@ -518,6 +701,47 @@ pub struct GuardMessage {
 }
 
 impl GuardMessage {
+    // A payment can yield multiple toasts (e.g. a purchase and bonus days).
+    // Compare the actual toast fields, not the local reception timestamp.
+    fn replay_id(data: &Value, room: u64, uid: u64) -> Option<String> {
+        let payment = data.get("payflow_id")?.as_str()?;
+        if room == 0
+            || uid == 0
+            || !payment.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !payment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !payment.bytes().any(|b| matches!(b, b'1'..=b'9'))
+        {
+            return None;
+        }
+        let start = data.get("start_time").and_then(Value::as_u64);
+        let timestamp = data.get("timestamp").and_then(Value::as_u64);
+        if start.or(timestamp)? == 0 {
+            return None;
+        }
+        replay_id((
+            "guard-v1",
+            room,
+            uid,
+            payment,
+            data.get("guard_level")?
+                .as_u64()
+                .filter(|n| (1..=3).contains(n))?,
+            data.get("price")?.as_u64()?,
+            data.get("num")?
+                .as_u64()
+                .filter(|n| (1..=u32::MAX as u64).contains(n))?,
+            data.get("unit")?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?,
+            data.get("op_type")?.as_u64()?,
+            start,
+            data.get("end_time").and_then(Value::as_u64),
+            timestamp,
+        ))
+    }
+
     /// Parse a guard message from raw WebSocket body (USER_TOAST_MSG)
     pub fn from_raw(body: &Value, room_id: u64) -> Option<Self> {
         let data = body.get("data")?;
@@ -544,7 +768,7 @@ impl GuardMessage {
         let timestamp = chrono::Utc::now().timestamp();
 
         Some(Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: Self::replay_id(data, room_id, sender.uid).unwrap_or_else(random_id),
             room: room_id,
             sender,
             num,
