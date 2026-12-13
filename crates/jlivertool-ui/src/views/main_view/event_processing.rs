@@ -256,6 +256,10 @@ impl MainView {
     pub(super) fn process_events(&mut self, cx: &mut Context<Self>) {
         let mut obs_updated = false;
         while let Ok(event) = self.event_rx.try_recv() {
+            #[cfg(feature = "live-test")]
+            if let Some(timings) = cx.try_global::<super::LiveTimings>() {
+                timings.dequeued.borrow_mut().push(std::time::Instant::now());
+            }
             match event {
                 Event::Room { session, event } => self.process_room_event(session, event, cx),
                 Event::RoomSwitchFinished { request_id, success } => {

@@ -4661,6 +4661,7 @@ dependencies = [
  "anyhow",
  "core-text",
  "directories",
+ "gpui-kit",
  "jlivertool-core",
  "jlivertool-plugin",
  "jlivertool-ui",

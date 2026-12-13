@@ -158,6 +158,10 @@ impl DanmuFeed {
         if show {
             self.reveal_tail(std::iter::once(entry.0), cx);
             self.visible.push_back(entry.clone());
+            #[cfg(feature = "live-test")]
+            if let Some(timings) = cx.try_global::<super::LiveTimings>() {
+                timings.visible.borrow_mut().push(Instant::now());
+            }
         }
         self.history.push_back(entry);
         self.trim(cx);
