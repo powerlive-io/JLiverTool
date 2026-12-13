@@ -396,11 +396,12 @@ impl RoomSession {
         self.refresh.send_replace(None);
         tokio::select! {
             _ = follow_login(self.login.clone(), |login| async move {
-                if login.id != initial_login {
-                    self.refresh.send_replace(Some(Refresh::default()));
+                let changed_login = login.id != initial_login;
+                if changed_login {
+                    self.begin_recovery();
                 }
                 tokio::select! {
-                    _ = self.reconnect(&login) => (),
+                    _ = self.reconnect(&login, changed_login) => (),
                     _ = self.refresh_metadata(&login) => (),
                 }
             }) => (),
@@ -409,27 +410,27 @@ impl RoomSession {
         }
     }
 
-    async fn reconnect(&self, login: &Login) {
+    fn begin_recovery(&self) {
+        // Invalidate even an in-flight constrained read: events may have
+        // been missed during the gap. New announcements refine this request.
+        self.refresh.send_replace(Some(Refresh::default()));
+    }
+
+    async fn reconnect(&self, login: &Login, mut recovering: bool) {
         let mut delay = INITIAL_DELAY;
         self.publish(RoomEvent::ConnectionStatus { connected: false });
         loop {
-            if let Err(e) = self.connect(login, &mut delay).await {
+            if let Err(e) = self.connect(login, &mut delay, recovering).await {
                 warn!(room = self.room.real_id(), "Danmu connection failed: {e}");
             }
+            recovering = true;
             self.publish(RoomEvent::ConnectionStatus { connected: false });
             sleep(delay).await;
             delay = (delay * 2).min(MAX_DELAY);
-            self.refresh.send_if_modified(|pending| {
-                if pending.is_some() {
-                    return false;
-                }
-                *pending = Some(Refresh::default());
-                true
-            });
         }
     }
 
-    async fn connect(&self, login: &Login, delay: &mut Duration) -> Result<()> {
+    async fn connect(&self, login: &Login, delay: &mut Duration, recovering: bool) -> Result<()> {
         let room_id = self.room.real_id();
         let danmu = timeout(LOOKUP_TIMEOUT, login.api.get_danmu_info(room_id)).await??;
         let host = select_best_danmu_host(&danmu.host_list)
@@ -455,6 +456,9 @@ impl RoomSession {
                 match event {
                     WsEvent::Authenticated => {
                         *delay = INITIAL_DELAY;
+                        if recovering {
+                            self.begin_recovery();
+                        }
                         self.publish(RoomEvent::ConnectionStatus { connected: true });
                     }
                     WsEvent::HeartbeatReply(count) if count > 1 => {
@@ -467,10 +471,12 @@ impl RoomSession {
                             handle_message(cmd, &body, room_id, login.id, self, &self.database, &self.tts);
                         }
                     }
+                    WsEvent::Disconnected => {
+                        self.refresh.send_replace(None);
+                    }
                     // The driver returns the same error to the reconnect loop.
                     WsEvent::Connected
                     | WsEvent::Error(_)
-                    | WsEvent::Disconnected
                     | WsEvent::HeartbeatReply(_) => {}
                 }
             }
@@ -796,7 +802,12 @@ mod tests {
         session.publish_snapshot(Snapshot {
             live_status: 1, title: "old".into(), area_id: 111, ..Default::default()
         });
-        session.refresh.send_replace(Some(Refresh::default()));
+        session.publish_room_change(4, RoomEvent::LiveStart);
+        let mut pending = session.refresh.subscribe();
+        assert_eq!(pending.borrow().as_ref().unwrap().live, Some(true));
+        session.begin_recovery();
+        assert!(pending.has_changed().unwrap());
+        assert!(pending.borrow_and_update().as_ref().unwrap().matches(&Snapshot::default()));
         // Even a duplicate relative to the old connection is fresh evidence.
         session.publish_room_change(4, RoomEvent::LiveStart);
         let mut updated = Snapshot {
