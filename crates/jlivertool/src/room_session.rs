@@ -134,6 +134,9 @@ struct Revisions {
 struct ConfirmedRoom {
     fields: Refresh,
     revisions: Revisions,
+    // Writes during the gap stay authoritative even if an interim HTTP
+    // read finishes (or times out) before the socket authenticates.
+    since_disconnect: Option<Refresh>,
 }
 
 impl ConfirmedRoom {
@@ -223,13 +226,16 @@ impl RoomSession {
         apply: impl Fn(&mut Refresh),
     ) {
         confirmed.update(&apply);
+        if let Some(recovery) = &mut confirmed.since_disconnect {
+            apply(recovery);
+        }
         self.refresh.send_if_modified(|pending| {
             if let Some(request) = pending {
                 let before = request.clone();
                 apply(request);
                 *request != before
             } else if needs_read {
-                *pending = Some(confirmed.fields.clone());
+                *pending = Some(confirmed.since_disconnect.as_ref().unwrap_or(&confirmed.fields).clone());
                 true
             } else {
                 false
@@ -396,12 +402,11 @@ impl RoomSession {
         self.refresh.send_replace(None);
         tokio::select! {
             _ = follow_login(self.login.clone(), |login| async move {
-                let changed_login = login.id != initial_login;
-                if changed_login {
+                if login.id != initial_login {
                     self.begin_recovery();
                 }
                 tokio::select! {
-                    _ = self.reconnect(&login, changed_login) => (),
+                    _ = self.reconnect(&login) => (),
                     _ = self.refresh_metadata(&login) => (),
                 }
             }) => (),
@@ -411,26 +416,36 @@ impl RoomSession {
     }
 
     fn begin_recovery(&self) {
-        // Invalidate even an in-flight constrained read: events may have
-        // been missed during the gap. New announcements refine this request.
+        // Invalidate pre-disconnect constraints once, not on every failed
+        // handshake (the driver also emits Disconnected on auth failure).
+        self.confirmed.write().since_disconnect = Some(Refresh::default());
         self.refresh.send_replace(Some(Refresh::default()));
     }
 
-    async fn reconnect(&self, login: &Login, mut recovering: bool) {
+    fn authenticated(&self) {
+        if let Some(request) = self.confirmed.write().since_disconnect.take() {
+            // Read once after the gap, preserving any intervening writes.
+            self.refresh.send_replace(Some(request));
+        }
+    }
+
+    async fn reconnect(&self, login: &Login) {
         let mut delay = INITIAL_DELAY;
         self.publish(RoomEvent::ConnectionStatus { connected: false });
         loop {
-            if let Err(e) = self.connect(login, &mut delay, recovering).await {
+            if let Err(e) = self.connect(login, &mut delay).await {
                 warn!(room = self.room.real_id(), "Danmu connection failed: {e}");
             }
-            recovering = true;
+            if self.confirmed.read().since_disconnect.is_none() {
+                self.begin_recovery();
+            }
             self.publish(RoomEvent::ConnectionStatus { connected: false });
             sleep(delay).await;
             delay = (delay * 2).min(MAX_DELAY);
         }
     }
 
-    async fn connect(&self, login: &Login, delay: &mut Duration, recovering: bool) -> Result<()> {
+    async fn connect(&self, login: &Login, delay: &mut Duration) -> Result<()> {
         let room_id = self.room.real_id();
         let danmu = timeout(LOOKUP_TIMEOUT, login.api.get_danmu_info(room_id)).await??;
         let host = select_best_danmu_host(&danmu.host_list)
@@ -456,9 +471,7 @@ impl RoomSession {
                 match event {
                     WsEvent::Authenticated => {
                         *delay = INITIAL_DELAY;
-                        if recovering {
-                            self.begin_recovery();
-                        }
+                        self.authenticated();
                         self.publish(RoomEvent::ConnectionStatus { connected: true });
                     }
                     WsEvent::HeartbeatReply(count) if count > 1 => {
@@ -471,11 +484,9 @@ impl RoomSession {
                             handle_message(cmd, &body, room_id, login.id, self, &self.database, &self.tts);
                         }
                     }
-                    WsEvent::Disconnected => {
-                        self.refresh.send_replace(None);
-                    }
                     // The driver returns the same error to the reconnect loop.
                     WsEvent::Connected
+                    | WsEvent::Disconnected
                     | WsEvent::Error(_)
                     | WsEvent::HeartbeatReply(_) => {}
                 }
@@ -808,6 +819,7 @@ mod tests {
         session.begin_recovery();
         assert!(pending.has_changed().unwrap());
         assert!(pending.borrow_and_update().as_ref().unwrap().matches(&Snapshot::default()));
+        session.authenticated();
         // Even a duplicate relative to the old connection is fresh evidence.
         session.publish_room_change(4, RoomEvent::LiveStart);
         let mut updated = Snapshot {
@@ -817,6 +829,30 @@ mod tests {
         assert!(request.matches(&updated));
         updated.live_status = 0;
         assert!(!request.matches(&updated));
+    }
+
+    #[tokio::test]
+    async fn reauthentication_preserves_writes_made_after_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, _events) = test_session(&dir);
+        session.publish_room_change(4, RoomEvent::LiveEnd);
+        session.begin_recovery();
+        session.finish_action(4, RoomAction::StartLive { area_v2: 3 }, Ok(None), session.revisions());
+        session.refresh.send_replace(None); // interim read finished before authentication
+        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None), session.revisions());
+        session.authenticated();
+        let request = session.refresh.borrow().clone().unwrap();
+        let mut snapshot = Snapshot { title: "new".into(), ..Default::default() };
+        assert!(!request.matches(&snapshot));
+        snapshot.live_status = 1;
+        assert!(request.matches(&snapshot));
+        snapshot.title = "old".into();
+        assert!(!request.matches(&snapshot));
+
+        session.begin_recovery();
+        session.finish_action(4, RoomAction::StopLive, Ok(None), session.revisions());
+        session.authenticated();
+        assert_eq!(session.refresh.borrow().as_ref().unwrap().live, Some(false));
     }
 
     #[tokio::test]
