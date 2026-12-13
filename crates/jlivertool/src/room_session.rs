@@ -134,8 +134,8 @@ struct Revisions {
 struct ConfirmedRoom {
     fields: Refresh,
     revisions: Revisions,
-    // HTTP writes outlive the socket attempt. Only a completed readback
-    // (including exhaustion), or a newer conflicting event, releases them.
+    // A read timeout ends this attempt, not the write. Only a matching
+    // snapshot or a newer conflicting event can confirm or supersede it.
     unconfirmed_writes: Refresh,
     recovering: bool,
 }
@@ -317,9 +317,9 @@ impl RoomSession {
     }
 
     fn finish_readback(&self, snapshot: Option<&Snapshot>) {
-        let mut confirmed = self.confirmed.write();
-        confirmed.unconfirmed_writes = Refresh::default();
         if let Some(snapshot) = snapshot {
+            let mut confirmed = self.confirmed.write();
+            confirmed.unconfirmed_writes = Refresh::default();
             confirmed.observe(snapshot);
         }
         self.refresh.send_replace(None);
@@ -909,10 +909,15 @@ mod tests {
         assert!(pending.borrow_and_update().as_ref().unwrap().matches(&Snapshot::default()));
 
         session.finish_action(4, RoomAction::StopLive, Ok(None), session.revisions());
+        session.finish_readback(None); // exhausted before authentication
+        assert!(pending.borrow().is_none());
         session.authenticated();
         assert!(!pending.borrow().as_ref().unwrap().matches(&snapshot));
-        session.finish_readback(None); // exhausted retries
+        session.finish_readback(None); // still stale after authentication
         session.begin_recovery();
+        assert!(!pending.borrow().as_ref().unwrap().matches(&snapshot));
+        session.finish_readback(Some(&Snapshot::default()));
+        session.authenticated();
         assert!(pending.borrow().as_ref().unwrap().matches(&snapshot));
     }
 
