@@ -400,6 +400,10 @@ pub fn run_app_with_tray(
             cx.spawn(async move |cx: &mut AsyncApp| {
                 use std::sync::atomic::Ordering;
                 use std::time::Duration;
+                // Read the native state after GPUI has finished opening the window.
+                let _ = cx.update_window(window_handle, |_, window, _| {
+                    sync_tray_window_visibility(window, &tray_mgr);
+                });
                 loop {
                     // Process tray menu events (this polls MenuEvent::receiver())
                     tray_mgr.lock().process_events();
@@ -415,6 +419,7 @@ pub fn run_app_with_tray(
                                         } else {
                                             crate::platform::show_window(window);
                                         }
+                                        sync_tray_window_visibility(window, &tray_mgr);
                                     });
                                 });
                             }
@@ -426,6 +431,7 @@ pub fn run_app_with_tray(
                                 let _ = cx.update(|cx| {
                                     let _ = cx.update_window(window_handle, |_, window, _cx| {
                                         crate::platform::show_window(window);
+                                        sync_tray_window_visibility(window, &tray_mgr);
                                     });
                                     // Trigger a refresh to process the flag - safe because cx.spawn
                                     // defers the actual window opening to after render
@@ -463,6 +469,12 @@ pub fn run_app_with_tray(
             .detach();
         }
     });
+}
+
+fn sync_tray_window_visibility(window: &Window, tray: &parking_lot::Mutex<TrayManager>) {
+    // Read back the result: a native show/hide can fail or be unsupported.
+    let visible = crate::platform::is_window_visible(window);
+    tray.lock().update_window_visibility(visible);
 }
 
 fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
