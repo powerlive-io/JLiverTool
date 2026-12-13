@@ -230,33 +230,37 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a gift message
-    pub fn insert_gift(&self, gift: &GiftMessage) -> Result<()> {
+    const INSERT_GIFT: &'static str = "INSERT INTO gifts (
+        id, room_id, sender_uid, sender_uname, sender_face, medal_level, medal_name,
+        gift_id, gift_name, gift_price, coin_type, action, num, timestamp
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    ON CONFLICT(id) DO NOTHING";
+
+    /// Returns false for a replay, leaving the original row and local archive state intact.
+    pub fn insert_gift(&self, gift: &GiftMessage) -> Result<bool> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO gifts (
-                id, room_id, sender_uid, sender_uname, sender_face,
-                medal_level, medal_name,
-                gift_id, gift_name, gift_price, coin_type, action, num, timestamp
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                gift.id,
-                gift.room as i64,
-                gift.sender.uid as i64,
-                gift.sender.uname,
-                gift.sender.face,
-                gift.sender.medal_info.medal_level as i64,
-                gift.sender.medal_info.medal_name,
-                gift.gift_info.id as i64,
-                gift.gift_info.name,
-                gift.gift_info.price as i64,
-                gift.gift_info.coin_type,
-                gift.action,
-                gift.num as i64,
-                gift.timestamp,
-            ],
-        )?;
-        Ok(())
+        let mut stmt = conn.prepare_cached(Self::INSERT_GIFT)?;
+        Self::insert_gift_row(&mut stmt, gift)
+    }
+
+    fn insert_gift_row(stmt: &mut rusqlite::Statement<'_>, gift: &GiftMessage) -> Result<bool> {
+        let inserted = stmt.execute(params![
+            gift.id,
+            gift.room as i64,
+            gift.sender.uid as i64,
+            gift.sender.uname,
+            gift.sender.face,
+            gift.sender.medal_info.medal_level as i64,
+            gift.sender.medal_info.medal_name,
+            gift.gift_info.id as i64,
+            gift.gift_info.name,
+            gift.gift_info.price as i64,
+            gift.gift_info.coin_type,
+            gift.action,
+            gift.num as i64,
+            gift.timestamp,
+        ])?;
+        Ok(inserted == 1)
     }
 
     /// Insert multiple gift messages in a single transaction (batch insert)
@@ -269,31 +273,9 @@ impl Database {
         let tx = conn.transaction()?;
 
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO gifts (
-                    id, room_id, sender_uid, sender_uname, sender_face,
-                    medal_level, medal_name,
-                    gift_id, gift_name, gift_price, coin_type, action, num, timestamp
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
-            )?;
-
+            let mut stmt = tx.prepare_cached(Self::INSERT_GIFT)?;
             for gift in gifts {
-                stmt.execute(params![
-                    gift.id,
-                    gift.room as i64,
-                    gift.sender.uid as i64,
-                    gift.sender.uname,
-                    gift.sender.face,
-                    gift.sender.medal_info.medal_level as i64,
-                    gift.sender.medal_info.medal_name,
-                    gift.gift_info.id as i64,
-                    gift.gift_info.name,
-                    gift.gift_info.price as i64,
-                    gift.gift_info.coin_type,
-                    gift.action,
-                    gift.num as i64,
-                    gift.timestamp,
-                ])?;
+                Self::insert_gift_row(&mut stmt, gift)?;
             }
         }
 
@@ -301,14 +283,15 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a guard message
-    pub fn insert_guard(&self, guard: &GuardMessage) -> Result<()> {
+    /// Returns false for a replay, leaving the original row and local archive state intact.
+    pub fn insert_guard(&self, guard: &GuardMessage) -> Result<bool> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO guards (
+        let inserted = conn.execute(
+            "INSERT INTO guards (
                 id, room_id, sender_uid, sender_uname, sender_face,
                 num, unit, guard_level, price, timestamp
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO NOTHING",
             params![
                 guard.id,
                 guard.room as i64,
@@ -322,7 +305,7 @@ impl Database {
                 guard.timestamp,
             ],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     /// Returns false for a replay, leaving the original row and local archive state intact.
@@ -930,6 +913,60 @@ mod tests {
         assert!(db.delete_gift("missing").is_err());
         assert!(db.delete_guard("missing").is_err());
         assert!(db.delete_superchat("missing").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gift_and_guard_replays_preserve_archives_and_totals_after_reopening() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.db");
+        let db = Database::new(&path)?;
+        let mut gift = serde_json::json!({"data": {
+            "uid": 42, "uname": "original", "tid": "123456789", "giftId": 10,
+            "giftName": "花", "num": 2, "price": 100, "coin_type": "gold", "timestamp": 123
+        }});
+        let mut toast = serde_json::json!({"data": {
+            "uid": 42, "username": "original", "payflow_id": "123456789", "guard_level": 3,
+            "unit": "月", "op_type": 1, "num": 1, "price": 138000, "start_time": 123
+        }});
+        let first_gift = GiftMessage::from_raw(&gift, 7).unwrap();
+        let first_guard = GuardMessage::from_raw(&toast, 7).unwrap();
+        assert!(db.insert_gift(&first_gift)?);
+        assert!(db.insert_guard(&first_guard)?);
+        db.set_gift_archived(&first_gift.id, true)?;
+        db.set_guard_archived(&first_guard.id, true)?;
+        drop(db);
+
+        let db = Database::new(&path)?;
+        gift["data"]["uname"] = "replay".into();
+        toast["data"]["username"] = "replay".into();
+        let replay = GiftMessage::from_raw(&gift, 7).unwrap();
+        assert!(!db.insert_gift(&replay)?);
+        assert!(!db.insert_guard(&GuardMessage::from_raw(&toast, 7).unwrap())?);
+        db.insert_gifts_batch(&[replay])?;
+        let gifts = db.get_recent_gifts(7, 10)?;
+        let guards = db.get_recent_guards(7, 10)?;
+        assert_eq!(gifts.len(), 1);
+        assert_eq!(guards.len(), 1);
+        assert_eq!(gifts[0].sender.uname, "original");
+        assert_eq!(guards[0].sender.uname, "original");
+        assert!(gifts[0].archived && guards[0].archived);
+        let stats = db.get_gift_stats(7)?;
+        assert_eq!(stats.total_paid_gifts, 200);
+        assert_eq!(stats.total_guards, 138000);
+
+        // A related bonus toast and unidentified deliveries must still be admitted.
+        toast["data"]["unit"] = "天".into();
+        toast["data"]["price"] = 0.into();
+        assert!(db.insert_guard(&GuardMessage::from_raw(&toast, 7).unwrap())?);
+        gift["data"]["tid"] = serde_json::Value::Null;
+        toast["data"]["payflow_id"] = serde_json::Value::Null;
+        for _ in 0..2 {
+            assert!(db.insert_gift(&GiftMessage::from_raw(&gift, 7).unwrap())?);
+            assert!(db.insert_guard(&GuardMessage::from_raw(&toast, 7).unwrap())?);
+        }
+        assert_eq!(db.get_recent_gifts(7, 10)?.len(), 3);
+        assert_eq!(db.get_recent_guards(7, 10)?.len(), 4);
         Ok(())
     }
 

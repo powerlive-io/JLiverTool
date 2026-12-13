@@ -1382,16 +1382,17 @@ fn handle_message(
         }
         "USER_TOAST_MSG" => {
             if let Some(guard) = GuardMessage::from_raw(body, room_id) {
+                match database.insert_guard(&guard) {
+                    Ok(false) => return,
+                    Ok(true) => {}
+                    Err(e) => warn!("Failed to store guard: {}", e),
+                }
                 info!(
                     "New guard: {} x{} (¥{:.2})",
                     jlivertool_core::types::guard_level_name(guard.guard_level),
                     guard.num,
                     guard.price as f64 / 1000.0
                 );
-                // Store in database
-                if let Err(e) = database.insert_guard(&guard) {
-                    warn!("Failed to store guard: {}", e);
-                }
                 session.publish(RoomEvent::NewGuard(guard));
             }
         }
@@ -1488,13 +1489,15 @@ fn emit_gift(
     database: &Arc<Database>,
     tts_manager: &Arc<TtsManager>,
 ) {
+    match database.insert_gift(&gift) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(e) => warn!("Failed to store gift: {}", e),
+    }
     info!(
         "New gift: id={} x{} ({}, price={})",
         gift.gift_info.id, gift.num, gift.gift_info.coin_type, gift.gift_info.price
     );
-    if let Err(e) = database.insert_gift(&gift) {
-        warn!("Failed to store gift: {}", e);
-    }
     tts_manager.speak(TtsMessage::gift(
         &gift.sender.uname,
         &gift.gift_info.name,
