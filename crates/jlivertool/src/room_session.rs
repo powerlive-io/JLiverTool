@@ -134,9 +134,10 @@ struct Revisions {
 struct ConfirmedRoom {
     fields: Refresh,
     revisions: Revisions,
-    // Writes during the gap stay authoritative even if an interim HTTP
-    // read finishes (or times out) before the socket authenticates.
-    since_disconnect: Option<Refresh>,
+    // HTTP writes outlive the socket attempt. Only a completed readback
+    // (including exhaustion), or a newer conflicting event, releases them.
+    unconfirmed_writes: Refresh,
+    recovering: bool,
 }
 
 impl ConfirmedRoom {
@@ -145,9 +146,11 @@ impl ConfirmedRoom {
         change(&mut self.fields);
         if self.fields.live != before.live {
             self.revisions.live += 1;
+            self.unconfirmed_writes.live = None;
         }
         if self.fields.title != before.title {
             self.revisions.title += 1;
+            self.unconfirmed_writes.title = None;
         }
     }
 
@@ -226,16 +229,19 @@ impl RoomSession {
         apply: impl Fn(&mut Refresh),
     ) {
         confirmed.update(&apply);
-        if let Some(recovery) = &mut confirmed.since_disconnect {
-            apply(recovery);
-        }
         self.refresh.send_if_modified(|pending| {
             if let Some(request) = pending {
                 let before = request.clone();
                 apply(request);
                 *request != before
             } else if needs_read {
-                *pending = Some(confirmed.since_disconnect.as_ref().unwrap_or(&confirmed.fields).clone());
+                let mut request = if confirmed.recovering {
+                    confirmed.unconfirmed_writes.clone()
+                } else {
+                    confirmed.fields.clone()
+                };
+                apply(&mut request);
+                *pending = Some(request);
                 true
             } else {
                 false
@@ -293,10 +299,12 @@ impl RoomSession {
                 _ = requests.changed() => continue,
                 snapshot = readback(request, || Snapshot::load(&login.api, &self.room)) => snapshot,
             };
-            self.refresh.send_replace(None);
             let current = self.login.borrow();
-            if let Some(snapshot) = snapshot.filter(|_| current.id == login.id) {
-                self.confirmed.write().observe(&snapshot);
+            if current.id != login.id {
+                continue; // follow_login drops this loop on the next poll.
+            }
+            self.finish_readback(snapshot.as_ref());
+            if let Some(snapshot) = snapshot {
                 self.publish(RoomEvent::RoomMetadata {
                     login: login.id,
                     room_id: self.room.clone(),
@@ -306,6 +314,15 @@ impl RoomSession {
                 });
             }
         }
+    }
+
+    fn finish_readback(&self, snapshot: Option<&Snapshot>) {
+        let mut confirmed = self.confirmed.write();
+        confirmed.unconfirmed_writes = Refresh::default();
+        if let Some(snapshot) = snapshot {
+            confirmed.observe(snapshot);
+        }
+        self.refresh.send_replace(None);
     }
 
     fn publish_snapshot(&self, snapshot: Snapshot) {
@@ -416,17 +433,28 @@ impl RoomSession {
     }
 
     fn begin_recovery(&self) {
-        // Invalidate pre-disconnect constraints once, not on every failed
-        // handshake (the driver also emits Disconnected on auth failure).
-        self.confirmed.write().since_disconnect = Some(Refresh::default());
-        self.refresh.send_replace(Some(Refresh::default()));
+        self.confirmed.write().recovering = true;
+        self.recover_metadata();
     }
 
     fn authenticated(&self) {
-        if let Some(request) = self.confirmed.write().since_disconnect.take() {
-            // Read once after the gap, preserving any intervening writes.
-            self.refresh.send_replace(Some(request));
+        let recovering = std::mem::take(&mut self.confirmed.write().recovering);
+        if recovering {
+            self.recover_metadata();
         }
+    }
+
+    fn recover_metadata(&self) {
+        // Forget socket-only constraints across gaps. Do not restart the
+        // bounded retry loop on every handshake if the target is unchanged.
+        let request = self.confirmed.read().unconfirmed_writes.clone();
+        self.refresh.send_if_modified(|pending| {
+            if pending.as_ref() == Some(&request) {
+                return false;
+            }
+            *pending = Some(request);
+            true
+        });
     }
 
     async fn reconnect(&self, login: &Login) {
@@ -436,7 +464,7 @@ impl RoomSession {
             if let Err(e) = self.connect(login, &mut delay).await {
                 warn!(room = self.room.real_id(), "Danmu connection failed: {e}");
             }
-            if self.confirmed.read().since_disconnect.is_none() {
+            if !self.confirmed.read().recovering {
                 self.begin_recovery();
             }
             self.publish(RoomEvent::ConnectionStatus { connected: false });
@@ -606,12 +634,14 @@ impl RoomSession {
         } else if superseded {
             return;
         } else if !matches!(action, RoomAction::SendDanmu { .. }) {
-            self.record_change(&mut confirmed, true, |fields| match &action {
+            let apply = |fields: &mut Refresh| match &action {
                 RoomAction::UpdateRoomTitle(title) => fields.title = Some(title.clone()),
                 RoomAction::StartLive { .. } => fields.live = Some(true),
                 RoomAction::StopLive => fields.live = Some(false),
                 RoomAction::SendDanmu { .. } => unreachable!(),
-            });
+            };
+            self.record_change(&mut confirmed, true, apply);
+            apply(&mut confirmed.unconfirmed_writes);
         }
         drop(confirmed);
         self.publish(RoomEvent::ActionFinished { login, operation, success: result.is_ok() });
@@ -838,7 +868,6 @@ mod tests {
         session.publish_room_change(4, RoomEvent::LiveEnd);
         session.begin_recovery();
         session.finish_action(4, RoomAction::StartLive { area_v2: 3 }, Ok(None), session.revisions());
-        session.refresh.send_replace(None); // interim read finished before authentication
         session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None), session.revisions());
         session.authenticated();
         let request = session.refresh.borrow().clone().unwrap();
@@ -853,6 +882,53 @@ mod tests {
         session.finish_action(4, RoomAction::StopLive, Ok(None), session.revisions());
         session.authenticated();
         assert_eq!(session.refresh.borrow().as_ref().unwrap().live, Some(false));
+    }
+
+    #[tokio::test]
+    async fn writes_survive_first_handshake_failure_and_rapid_disconnect_until_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, _events) = test_session(&dir);
+        session.publish_snapshot(Snapshot { area_id: 42, ..Default::default() });
+        session.finish_action(4, RoomAction::StartLive { area_v2: 42 }, Ok(None), session.revisions());
+        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None), session.revisions());
+        session.begin_recovery(); // first handshake failed
+        let mut pending = session.refresh.subscribe();
+        let mut snapshot = Snapshot { title: "new".into(), ..Default::default() };
+        assert!(!pending.borrow().as_ref().unwrap().matches(&snapshot));
+        session.authenticated();
+        session.begin_recovery(); // disconnected before the first read matched
+        session.authenticated();
+        assert!(!pending.has_changed().unwrap(), "retries must not restart the same read");
+        snapshot.live_status = 1;
+        assert!(pending.borrow().as_ref().unwrap().matches(&snapshot));
+        snapshot.title = "old".into();
+        assert!(!pending.borrow().as_ref().unwrap().matches(&snapshot));
+        snapshot.title = "new".into();
+        session.finish_readback(Some(&snapshot));
+        session.begin_recovery();
+        assert!(pending.borrow_and_update().as_ref().unwrap().matches(&Snapshot::default()));
+
+        session.finish_action(4, RoomAction::StopLive, Ok(None), session.revisions());
+        session.authenticated();
+        assert!(!pending.borrow().as_ref().unwrap().matches(&snapshot));
+        session.finish_readback(None); // exhausted retries
+        session.begin_recovery();
+        assert!(pending.borrow().as_ref().unwrap().matches(&snapshot));
+    }
+
+    #[tokio::test]
+    async fn socket_reversal_releases_only_the_conflicting_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, _events) = test_session(&dir);
+        session.finish_action(4, RoomAction::StartLive { area_v2: 3 }, Ok(None), session.revisions());
+        session.finish_action(4, RoomAction::UpdateRoomTitle("new".into()), Ok(None), session.revisions());
+        session.publish_room_change(4, RoomEvent::LiveStart);
+        assert_eq!(session.confirmed.read().unconfirmed_writes.live, Some(true));
+        session.publish_room_change(4, RoomEvent::LiveEnd);
+        session.begin_recovery();
+        let request = session.refresh.borrow().clone().unwrap();
+        assert_eq!(request.live, None);
+        assert_eq!(request.title.as_deref(), Some("new"));
     }
 
     #[tokio::test]
