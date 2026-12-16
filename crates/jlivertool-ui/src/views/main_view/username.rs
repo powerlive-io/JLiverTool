@@ -107,6 +107,7 @@ mod tests {
                     ..Default::default()
                 },
                 content: "晚上好".into(),
+                metadata: Default::default(),
                 is_generated: false,
                 is_special: false,
                 is_mirror: false,

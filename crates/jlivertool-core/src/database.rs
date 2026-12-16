@@ -1,12 +1,84 @@
 //! SQLite database for storing danmus, gifts, guards, and superchats
 
-use crate::messages::{DanmuMessage, GiftMessage, GuardMessage, SuperChatMessage};
-use crate::types::{MedalInfo, Sender};
+use crate::messages::{DanmuMessage, DanmuMetadata, GiftMessage, GuardMessage, SuperChatMessage};
+use crate::types::{EmojiContent, MedalInfo, Sender};
 use anyhow::Result;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Row};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Only the non-column fields. In particular, don't duplicate the text, face
+/// URL and username on every row or persist the original WebSocket envelope.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DanmuDetails {
+    metadata: DanmuMetadata,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_mirror: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_generated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emoji_content: Option<EmojiContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    side_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_uname: Option<String>,
+}
+
+fn medal_json(medal: &MedalInfo) -> serde_json::Result<Option<String>> {
+    (medal != &MedalInfo::default())
+        .then(|| serde_json::to_string(medal))
+        .transpose()
+}
+
+/// Old rows have NULL extensions. A damaged extension should likewise affect
+/// only that field of one row, not prevent the room's history from loading.
+fn read_json<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<T>> {
+    Ok(row
+        .get_ref(column)?
+        .as_bytes()
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(bytes).ok()))
+}
+
+fn read_sender(row: &Row<'_>) -> rusqlite::Result<Sender> {
+    let medal_info = if let Some(medal) = read_json(row, "medal_json")? {
+        medal
+    } else {
+        let mut medal = MedalInfo {
+            medal_level: row.get::<_, Option<u8>>("medal_level")?.unwrap_or_default(),
+            medal_name: row
+                .get::<_, Option<String>>("medal_name")?
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        // Only danmus had these columns. Old rows cannot distinguish a dark
+        // badge from a lit one; show a recorded badge unless explicitly unlit.
+        if row.as_ref().column_index("medal_anchor_roomid").is_ok() {
+            medal.anchor_uname = row
+                .get::<_, Option<String>>("medal_anchor_uname")?
+                .unwrap_or_default();
+            medal.anchor_roomid = row
+                .get::<_, Option<i64>>("medal_anchor_roomid")?
+                .unwrap_or_default() as u64;
+            medal.guard_level = row
+                .get::<_, Option<u8>>("medal_guard_level")?
+                .unwrap_or_default();
+            medal.is_lighted = medal.medal_level > 0 && !medal.medal_name.is_empty();
+        }
+        medal
+    };
+    Ok(Sender {
+        uid: row.get::<_, i64>("sender_uid")? as u64,
+        uname: row.get("sender_uname")?,
+        face: row
+            .get::<_, Option<String>>("sender_face")?
+            .unwrap_or_default(),
+        medal_info,
+    })
+}
 
 /// Database store for JLiverTool
 #[derive(Clone)]
@@ -135,6 +207,24 @@ impl Database {
         // Add archived column if it doesn't exist (migration for existing databases)
         let _ = conn.execute("ALTER TABLE superchats ADD COLUMN archived INTEGER DEFAULT 0", []);
 
+        // Additive, nullable extensions: no rewrite of existing history. Check
+        // each column so interrupted upgrades can resume without hiding errors.
+        for (table, column) in [
+            ("danmus", "medal_json"),
+            ("danmus", "details_json"),
+            ("gifts", "medal_json"),
+            ("superchats", "medal_json"),
+        ] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
+
         // Create indexes for common queries
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_danmus_room_timestamp ON danmus(room_id, timestamp DESC)",
@@ -162,30 +252,48 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a danmu message
+    const INSERT_DANMU: &'static str = "INSERT INTO danmus (
+        room_id, sender_uid, sender_uname, sender_face,
+        medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
+        content, is_special, timestamp, medal_json, details_json
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE(?12, unixepoch()), ?13, ?14)";
+
     pub fn insert_danmu(&self, room_id: u64, danmu: &DanmuMessage) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO danmus (
-                room_id, sender_uid, sender_uname, sender_face,
-                medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
-                content, is_special, timestamp
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                room_id as i64,
-                danmu.sender.uid as i64,
-                danmu.sender.uname,
-                danmu.sender.face,
-                danmu.sender.medal_info.medal_level as i64,
-                danmu.sender.medal_info.medal_name,
-                danmu.sender.medal_info.anchor_uname,
-                danmu.sender.medal_info.anchor_roomid as i64,
-                danmu.sender.medal_info.guard_level as i64,
-                danmu.content,
-                danmu.is_special as i64,
-                chrono::Utc::now().timestamp(),
-            ],
-        )?;
+        let mut stmt = conn.prepare_cached(Self::INSERT_DANMU)?;
+        Self::insert_danmu_row(&mut stmt, room_id, danmu)
+    }
+
+    fn insert_danmu_row(
+        stmt: &mut rusqlite::Statement<'_>,
+        room_id: u64,
+        danmu: &DanmuMessage,
+    ) -> Result<()> {
+        let medal = &danmu.sender.medal_info;
+        let details = DanmuDetails {
+            metadata: danmu.metadata,
+            is_mirror: danmu.is_mirror,
+            is_generated: danmu.is_generated,
+            emoji_content: danmu.emoji_content.clone(),
+            side_index: (danmu.side_index != -1).then_some(danmu.side_index),
+            reply_uname: danmu.reply_uname.clone(),
+        };
+        stmt.execute(params![
+            room_id as i64,
+            danmu.sender.uid as i64,
+            danmu.sender.uname,
+            danmu.sender.face,
+            medal.medal_level,
+            medal.medal_name,
+            medal.anchor_uname,
+            medal.anchor_roomid as i64,
+            medal.guard_level,
+            danmu.content,
+            danmu.is_special,
+            danmu.metadata.sent_at_ms.map(|ms| ms / 1000),
+            medal_json(medal)?,
+            serde_json::to_string(&details)?,
+        ])?;
         Ok(())
     }
 
@@ -197,32 +305,11 @@ impl Database {
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let timestamp = chrono::Utc::now().timestamp();
 
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO danmus (
-                    room_id, sender_uid, sender_uname, sender_face,
-                    medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
-                    content, is_special, timestamp
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-            )?;
-
+            let mut stmt = tx.prepare_cached(Self::INSERT_DANMU)?;
             for danmu in danmus {
-                stmt.execute(params![
-                    room_id as i64,
-                    danmu.sender.uid as i64,
-                    danmu.sender.uname,
-                    danmu.sender.face,
-                    danmu.sender.medal_info.medal_level as i64,
-                    danmu.sender.medal_info.medal_name,
-                    danmu.sender.medal_info.anchor_uname,
-                    danmu.sender.medal_info.anchor_roomid as i64,
-                    danmu.sender.medal_info.guard_level as i64,
-                    danmu.content,
-                    danmu.is_special as i64,
-                    timestamp,
-                ])?;
+                Self::insert_danmu_row(&mut stmt, room_id, danmu)?;
             }
         }
 
@@ -232,8 +319,8 @@ impl Database {
 
     const INSERT_GIFT: &'static str = "INSERT INTO gifts (
         id, room_id, sender_uid, sender_uname, sender_face, medal_level, medal_name,
-        gift_id, gift_name, gift_price, coin_type, action, num, timestamp
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        gift_id, gift_name, gift_price, coin_type, action, num, timestamp, medal_json
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
     ON CONFLICT(id) DO NOTHING";
 
     /// Returns false for a replay, leaving the original row and local archive state intact.
@@ -259,6 +346,7 @@ impl Database {
             gift.action,
             gift.num as i64,
             gift.timestamp,
+            medal_json(&gift.sender.medal_info)?,
         ])?;
         Ok(inserted == 1)
     }
@@ -316,8 +404,8 @@ impl Database {
                 id, room_id, sender_uid, sender_uname, sender_face,
                 medal_level, medal_name,
                 message, price, start_time, end_time,
-                background_color, background_bottom_color, timestamp
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                background_color, background_bottom_color, timestamp, medal_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO NOTHING",
             params![
                 sc.id,
@@ -334,6 +422,7 @@ impl Database {
                 sc.background_color,
                 sc.background_bottom_color,
                 sc.timestamp,
+                medal_json(&sc.sender.medal_info)?,
             ],
         )?;
         Ok(inserted == 1)
@@ -346,7 +435,7 @@ impl Database {
             "SELECT id, room_id, sender_uid, sender_uname, sender_face,
                     medal_level, medal_name,
                     gift_id, gift_name, gift_price, coin_type, action, num, timestamp,
-                    COALESCE(archived, 0) as archived
+                    COALESCE(archived, 0) as archived, medal_json
              FROM gifts
              WHERE room_id = ?1
              ORDER BY timestamp DESC, id DESC
@@ -358,16 +447,7 @@ impl Database {
                 Ok(GiftMessage {
                     id: row.get(0)?,
                     room: row.get::<_, i64>(1)? as u64,
-                    sender: Sender {
-                        uid: row.get::<_, i64>(2)? as u64,
-                        uname: row.get(3)?,
-                        face: row.get(4)?,
-                        medal_info: MedalInfo {
-                            medal_level: row.get::<_, i64>(5)? as u8,
-                            medal_name: row.get(6)?,
-                            ..Default::default()
-                        },
-                    },
+                    sender: read_sender(row)?,
                     gift_info: crate::messages::GiftInfo {
                         id: row.get::<_, i64>(7)? as u64,
                         name: row.get(8)?,
@@ -435,7 +515,7 @@ impl Database {
                     medal_level, medal_name,
                     message, price, start_time, end_time,
                     background_color, background_bottom_color, timestamp,
-                    COALESCE(archived, 0) as archived
+                    COALESCE(archived, 0) as archived, medal_json
              FROM superchats
              WHERE room_id = ?1
              ORDER BY timestamp DESC, id DESC
@@ -447,16 +527,7 @@ impl Database {
                 Ok(SuperChatMessage {
                     id: row.get(0)?,
                     room: row.get::<_, i64>(1)? as u64,
-                    sender: Sender {
-                        uid: row.get::<_, i64>(2)? as u64,
-                        uname: row.get(3)?,
-                        face: row.get(4)?,
-                        medal_info: MedalInfo {
-                            medal_level: row.get::<_, i64>(5)? as u8,
-                            medal_name: row.get(6)?,
-                            ..Default::default()
-                        },
-                    },
+                    sender: read_sender(row)?,
                     message: row.get(7)?,
                     price: row.get::<_, i64>(8)? as u64,
                     start_time: row.get(9)?,
@@ -513,7 +584,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT sender_uid, sender_uname, sender_face,
                     medal_level, medal_name, medal_anchor_uname, medal_anchor_roomid, medal_guard_level,
-                    content, is_special
+                    content, is_special, medal_json, details_json
              FROM danmus
              WHERE room_id = ?1 AND timestamp >= ?2 AND id <= ?3
              ORDER BY timestamp DESC, id DESC
@@ -523,27 +594,19 @@ impl Database {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut danmus = stmt
             .query_map(params![room_id as i64, since, max_id, limit], |row| {
+                let details: DanmuDetails = read_json(row, "details_json")?.unwrap_or_default();
                 Ok(DanmuMessage {
-                    sender: Sender {
-                        uid: row.get::<_, i64>(0)? as u64,
-                        uname: row.get(1)?,
-                        face: row.get(2)?,
-                        medal_info: MedalInfo {
-                            medal_level: row.get::<_, i64>(3)? as u8,
-                            medal_name: row.get(4)?,
-                            anchor_uname: row.get(5)?,
-                            anchor_roomid: row.get::<_, i64>(6)? as u64,
-                            guard_level: row.get::<_, i64>(7)? as u8,
-                            ..Default::default()
-                        },
-                    },
-                    content: row.get(8)?,
-                    is_special: row.get::<_, i64>(9)? != 0,
-                    is_mirror: false,
-                    is_generated: false,
-                    emoji_content: None,
-                    side_index: -1,
-                    reply_uname: None,
+                    sender: read_sender(row)?,
+                    content: row.get("content")?,
+                    is_special: row
+                        .get::<_, Option<bool>>("is_special")?
+                        .unwrap_or_default(),
+                    metadata: details.metadata,
+                    is_mirror: details.is_mirror,
+                    is_generated: details.is_generated,
+                    emoji_content: details.emoji_content,
+                    side_index: details.side_index.unwrap_or(-1),
+                    reply_uname: details.reply_uname,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1178,6 +1241,139 @@ mod tests {
         assert_eq!(db.get_time_based_stats(1, start)?, stats);
         let series = db.get_time_series_stats(1, start, 10)?;
         assert_eq!(series.iter().map(|p| p.danmu_count).sum::<u64>(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_restores_each_danmu_and_indexes_by_send_time_after_reopening() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite");
+        let db = Database::new(&path)?;
+        let mut body = serde_json::json!({"info": [
+            [0, 5, 18, 0, 1700000001123_i64, 0, 0, "", 0, 0, 0, "", 0, {}, {},
+             {"show_reply": true, "reply_uname": "小林"}],
+            "later", [7, "小满"], [10, "粉丝", "主播", 123, 11, "", 0, 22, 33, 44, 1, 1, 9]
+        ]});
+        let mut later = DanmuMessage::from_raw(&body, None).unwrap();
+        later.is_mirror = true;
+        later.side_index = 0;
+        assert_eq!(later.reply_uname.as_deref(), Some("小林"));
+        assert_eq!(later.metadata.color, Some(0));
+        body["info"][0][4] = 1_700_000_000.into();
+        body["info"][0][15] = serde_json::json!({"extra": "malformed"});
+        body["info"][1] = "earlier".into();
+        body["info"][3][11] = 0.into();
+        let earlier = DanmuMessage::from_raw(&body, None).unwrap();
+        assert_eq!(earlier.metadata.sent_at_ms, Some(1_700_000_000_000));
+        assert!(earlier.reply_uname.is_none());
+        db.insert_danmus_batch(1, &[later.clone(), earlier.clone()])?;
+        drop(db);
+
+        let db = Database::new(&path)?;
+        let boundary = db.danmu_high_water_mark()?;
+        assert_eq!(
+            db.get_danmu_history(1, 1_700_000_001, 10, boundary)?,
+            [later.clone()]
+        );
+        assert_eq!(db.get_recent_danmus(1, 10)?, [earlier, later]);
+        assert_eq!(
+            db.get_danmus_by_user(1, 7, 10)?,
+            [
+                ("later".into(), 1_700_000_001),
+                ("earlier".into(), 1_700_000_000)
+            ]
+        );
+        assert_eq!(
+            db.get_time_based_stats_range(1, 1_700_000_000, 1_700_000_000)?
+                .danmu_count,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_and_damaged_history_falls_back_per_row_without_losing_new_messages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite");
+        {
+            let db = Database::new(&path)?;
+            db.conn.lock().execute_batch(
+                "ALTER TABLE danmus DROP COLUMN medal_json;
+                 ALTER TABLE danmus DROP COLUMN details_json;
+                 ALTER TABLE gifts DROP COLUMN medal_json;
+                 ALTER TABLE superchats DROP COLUMN medal_json;
+                 INSERT INTO danmus (room_id, sender_uid, sender_uname, content, timestamp)
+                     VALUES (1, 7, '小满', 'no badge', 1), (1, 7, '小满', 'legacy', 2),
+                            (1, 7, '小满', 'damaged', 3);
+                 UPDATE danmus SET medal_level=10, medal_name='粉丝', medal_anchor_uname='主播',
+                     medal_anchor_roomid=123, medal_guard_level=2 WHERE timestamp > 1;",
+            )?;
+        }
+        let db = Database::new(&path)?;
+        db.conn.lock().execute_batch(
+            "UPDATE danmus SET medal_json='bad', details_json='{' WHERE timestamp=3;",
+        )?;
+        let mut new = DanmuMessage::from_raw(
+            &serde_json::json!({"info": [[0, 1, 25, 123, 0], "new", [7, "小满"]]}),
+            None,
+        )
+        .unwrap();
+        new.is_mirror = true;
+        db.insert_danmu(1, &new)?;
+        drop(db);
+
+        let db = Database::new(&path)?;
+        let rows = db.get_recent_danmus(1, 10)?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].sender.medal_info, MedalInfo::default());
+        assert_eq!(rows[1].content, "legacy");
+        assert_eq!(rows[2].content, "damaged");
+        for row in &rows[1..3] {
+            let medal = &row.sender.medal_info;
+            assert_eq!(medal.medal_name, "粉丝");
+            assert_eq!(medal.anchor_uname, "主播");
+            assert_eq!((medal.anchor_roomid, medal.guard_level), (123, 2));
+            assert!(medal.is_lighted);
+            assert_eq!(row.side_index, -1);
+            assert!(!row.is_mirror);
+        }
+        assert_eq!(rows[3], new);
+        assert!(new.metadata.sent_at_ms.is_none());
+        assert!(db.conn.lock().query_row(
+            "SELECT timestamp = created_at FROM danmus WHERE content='new'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn gifts_and_superchats_restore_the_same_sender_medal() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut body = serde_json::json!({"data": {
+            "id": 1, "uid": 7, "uname": "小满", "face": "face",
+            "user_info": {"uname": "小满", "face": "face"},
+            "giftId": 1, "giftName": "小花", "price": 30, "message": "hi",
+            "start_time": 1, "end_time": 60,
+            "medal_info": {
+                "medal_name": "粉丝", "medal_level": 23, "guard_level": 3,
+                "target_id": 9, "anchor_roomid": 123, "anchor_uname": "主播",
+                "medal_color": 11, "medal_color_border": 22, "medal_color_start": 33,
+                "medal_color_end": 44, "is_lighted": 1
+            }
+        }});
+        let gift = GiftMessage::from_raw(&body, 1).unwrap();
+        body["data"]["medal_info"]["medal_color"] = "#00000b".into();
+        let sc = SuperChatMessage::from_raw(&body, 1).unwrap();
+        assert!(sc.sender.medal_info.is_lighted);
+        assert_eq!(sc.sender.medal_info.medal_color, 11);
+        assert_eq!(sc.sender.medal_info.medal_color_end, 44);
+        assert_eq!(sc.sender.medal_info.anchor_uid, 9);
+        assert_eq!(gift.sender, sc.sender);
+        db.insert_gifts_batch(std::slice::from_ref(&gift))?;
+        db.insert_superchat(&sc)?;
+        assert_eq!(db.get_recent_gifts(1, 1)?[0].sender, gift.sender);
+        assert_eq!(db.get_recent_superchats(1, 1)?[0].sender, sc.sender);
         Ok(())
     }
 

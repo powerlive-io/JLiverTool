@@ -37,11 +37,24 @@ static DYNAMIC_EMOJI_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLo
     map
 });
 
+/// Optional source fields, absent on older messages and local previews.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DanmuMetadata {
+    pub sent_at_ms: Option<i64>,
+    pub mode: Option<u32>,
+    pub font_size: Option<u32>,
+    pub color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_uid: Option<u64>,
+}
+
 /// Danmaku message
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DanmuMessage {
     pub sender: Sender,
     pub content: String,
+    #[serde(default)]
+    pub metadata: DanmuMetadata,
     #[serde(default)]
     pub is_generated: bool,
     #[serde(default)]
@@ -58,66 +71,93 @@ fn default_side_index() -> i32 {
     -1
 }
 
+// The header normally uses milliseconds, while info[9].ts uses seconds.
+// Reject placeholders and other units rather than indexing rows at the epoch.
+fn send_time_ms(value: &Value) -> Option<i64> {
+    match value.as_i64()? {
+        seconds @ 1_000_000_000..=9_999_999_999 => Some(seconds * 1000),
+        millis @ 1_000_000_000_000..=9_999_999_999_999 => Some(millis),
+        _ => None,
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DanmuReply {
+    show_reply: bool,
+    reply_uname: Option<String>,
+    // An absent or non-numeric ID must not discard the display name.
+    reply_mid: Value,
+}
+
+impl DanmuReply {
+    fn parse(extra: &Value) -> Self {
+        // Some versions expose the fields directly; others encode them in
+        // `extra`. Deserialize only the reply, not the rest of the wire data.
+        let reply = match (&extra["show_reply"], &extra["extra"]) {
+            (Value::Null, Value::String(json)) => serde_json::from_str(json),
+            (Value::Null, nested @ Value::Object(_)) => Self::deserialize(nested),
+            (Value::Null, _) => return Self::default(),
+            _ => Self::deserialize(extra),
+        }
+        .unwrap_or_default();
+        if reply.show_reply {
+            reply
+        } else {
+            Self::default()
+        }
+    }
+}
+
 impl DanmuMessage {
     /// Parse a danmaku message from raw WebSocket body
     pub fn from_raw(body: &Value, user_info: Option<&MergeUserInfo>) -> Option<Self> {
         let info = body.get("info")?.as_array()?;
-
-        let mut sender = Sender::default();
+        let header = info.first()?;
+        let extra = &header[15];
+        let reply = DanmuReply::parse(extra);
+        let number = |i: usize| header[i].as_u64().and_then(|v| u32::try_from(v).ok());
+        let metadata = DanmuMetadata {
+            sent_at_ms: send_time_ms(&header[4])
+                .or_else(|| send_time_ms(&body["send_time"]))
+                .or_else(|| send_time_ms(&info.get(9)?["ts"])),
+            mode: number(1),
+            font_size: number(2),
+            color: number(3),
+            reply_uid: reply.reply_mid.as_u64().filter(|&uid| uid != 0),
+        };
 
         // Get side index from merge user info
         let side_index = user_info.map(|u| u.index as i32).unwrap_or(-1);
 
         // Basic sender info: info[2] = [uid, uname, ...]
+        let mut sender = Sender {
+            face: extra["user"]["base"]["face"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            ..Default::default()
+        };
         if let Some(user_info_arr) = info.get(2).and_then(|v| v.as_array()) {
             sender.uid = user_info_arr.first()?.as_u64()?;
             sender.uname = user_info_arr.get(1)?.as_str()?.to_string();
         }
 
-        // Parse extra info for reply: info[0][15]
-        let reply_uname = info
-            .first()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.get(15))
-            .and_then(|extra| {
-                let show_reply = extra.get("show_reply")?.as_bool()?;
-                if show_reply {
-                    extra
-                        .get("reply_uname")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            });
-
-        // Parse medal info: info[3]
-        if let Some(medal_arr) = info.get(3).and_then(|v| v.as_array()) {
-            if medal_arr.len() >= 12 {
-                sender.medal_info = MedalInfo {
-                    medal_level: medal_arr.first().and_then(|v| v.as_u64()).unwrap_or(0) as u8,
-                    medal_name: medal_arr
-                        .get(1)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    anchor_uname: medal_arr
-                        .get(2)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    anchor_roomid: medal_arr.get(3).and_then(|v| v.as_u64()).unwrap_or(0),
-                    medal_color: medal_arr.get(4).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    medal_color_border: medal_arr.get(7).and_then(|v| v.as_u64()).unwrap_or(0)
-                        as u32,
-                    medal_color_start: medal_arr.get(8).and_then(|v| v.as_u64()).unwrap_or(0)
-                        as u32,
-                    medal_color_end: medal_arr.get(9).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    guard_level: medal_arr.get(10).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
-                    is_lighted: medal_arr.get(11).and_then(|v| v.as_u64()).unwrap_or(0) == 1,
-                };
-            }
+        // info[3] may be empty or omit trailing fields on older packets.
+        if let Some(medal) = info.get(3) {
+            sender.medal_info = MedalInfo {
+                medal_level: medal[0].as_u64().unwrap_or_default() as u8,
+                medal_name: medal[1].as_str().unwrap_or_default().to_owned(),
+                anchor_uname: medal[2].as_str().unwrap_or_default().to_owned(),
+                anchor_roomid: medal[3].as_u64().unwrap_or_default(),
+                medal_color: medal_color(&medal[4]),
+                medal_color_border: medal_color(&medal[7]),
+                medal_color_start: medal_color(&medal[8]),
+                medal_color_end: medal_color(&medal[9]),
+                guard_level: medal[10].as_u64().unwrap_or_default() as u8,
+                is_lighted: medal[11] == 1 || medal[11] == true,
+                anchor_uid: medal[12].as_u64().unwrap_or_default(),
+            };
         }
 
         // Content: info[1]
@@ -129,33 +169,25 @@ impl DanmuMessage {
             .to_string();
 
         // Emoji content: info[0][12] == 1 means emoji, info[0][13] is content
-        let emoji_content = info.first().and_then(|v| v.as_array()).and_then(|arr| {
-            if arr.get(12).and_then(|v| v.as_i64()) == Some(1) {
-                arr.get(13)
-                    .and_then(|v| serde_json::from_value::<EmojiContent>(v.clone()).ok())
-                    .map(|mut emoji| {
-                        // Check if this is a dynamic emoji and replace URL with WebP version
-                        // emoticon_unique format: "upower_[轴伊Joi收藏集动态表情包_贴贴]"
-                        // We need to remove "upower_" prefix, keeping the brackets
-                        let emoji_key = emoji.emoticon_unique.replace("upower_", "");
-                        if let Some(webp_url) = DYNAMIC_EMOJI_MAP.get(emoji_key.as_str()) {
-                            emoji.url = webp_url.to_string();
-                        }
-                        emoji
-                    })
-            } else {
-                None
+        let emoji_content = if header[12].as_i64() == Some(1) {
+            match &header[13] {
+                Value::String(json) => serde_json::from_str(json),
+                value => EmojiContent::deserialize(value),
             }
-        });
+            .ok()
+            .map(|mut emoji| {
+                let emoji_key = emoji.emoticon_unique.trim_start_matches("upower_");
+                if let Some(webp_url) = DYNAMIC_EMOJI_MAP.get(emoji_key) {
+                    emoji.url = webp_url.to_string();
+                }
+                emoji
+            })
+        } else {
+            None
+        };
 
         // Generated message: info[0][9] > 0
-        let is_generated = info
-            .first()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.get(9))
-            .and_then(|v| v.as_i64())
-            .map(|v| v > 0)
-            .unwrap_or(false);
+        let is_generated = header[9].as_i64().is_some_and(|v| v > 0);
 
         // Special user: info[2][2] > 0
         let is_special = info
@@ -169,13 +201,44 @@ impl DanmuMessage {
         Some(Self {
             sender,
             content,
+            metadata,
             is_generated,
             is_special,
             is_mirror: false,
             emoji_content,
             side_index,
-            reply_uname,
+            reply_uname: reply.reply_uname.filter(|s| !s.is_empty()),
         })
+    }
+}
+
+// SC can send "#RRGGBB" where other message types send an integer.
+fn medal_color(value: &Value) -> u32 {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| u32::from_str_radix(value.as_str()?.strip_prefix('#')?, 16).ok())
+        .unwrap_or_default()
+}
+
+/// SEND_GIFT and SUPER_CHAT_MESSAGE use the same medal object. Decode fields
+/// independently: a missing or malformed optional color shouldn't hide the badge.
+fn message_medal(medal: &Value) -> MedalInfo {
+    MedalInfo {
+        anchor_uid: medal["target_id"].as_u64().unwrap_or_default(),
+        anchor_roomid: medal["anchor_roomid"].as_u64().unwrap_or_default(),
+        anchor_uname: medal["anchor_uname"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        guard_level: medal["guard_level"].as_u64().unwrap_or_default() as u8,
+        medal_color: medal_color(&medal["medal_color"]),
+        medal_color_border: medal_color(&medal["medal_color_border"]),
+        medal_color_start: medal_color(&medal["medal_color_start"]),
+        medal_color_end: medal_color(&medal["medal_color_end"]),
+        medal_level: medal["medal_level"].as_u64().unwrap_or_default() as u8,
+        medal_name: medal["medal_name"].as_str().unwrap_or_default().to_owned(),
+        is_lighted: medal["is_lighted"] == 1 || medal["is_lighted"] == true,
     }
 }
 
@@ -310,7 +373,7 @@ impl GiftMessage {
             return None;
         };
 
-        let mut sender = Sender {
+        let sender = Sender {
             uid,
             uname: uname.to_string(),
             face: data
@@ -318,37 +381,8 @@ impl GiftMessage {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            ..Default::default()
+            medal_info: message_medal(&data["medal_info"]),
         };
-
-        // Parse medal info
-        if let Some(medal) = data.get("medal_info") {
-            sender.medal_info = MedalInfo {
-                medal_level: medal
-                    .get("medal_level")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                medal_name: medal
-                    .get("medal_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                anchor_uname: medal
-                    .get("anchor_uname")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                anchor_roomid: medal
-                    .get("anchor_roomid")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-                guard_level: medal
-                    .get("guard_level")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                ..Default::default()
-            };
-        }
 
         let Some(gift_id) = data.get("giftId").and_then(|v| v.as_u64()) else {
             warn!("SEND_GIFT parse failed: invalid/missing `giftId`");
@@ -437,12 +471,17 @@ impl GiftMessage {
         // MedalInfo (field 8)
         if let Some(medal) = root.get_message(8) {
             sender.medal_info = MedalInfo {
+                anchor_uid: medal.get_u64(1).unwrap_or(0),
                 medal_level: medal.get_u64(5).unwrap_or(0) as u8,
                 medal_name: medal.get_str(6).unwrap_or("").to_string(),
                 anchor_uname: medal.get_str(3).unwrap_or("").to_string(),
                 anchor_roomid: medal.get_u64(4).unwrap_or(0),
+                medal_color: medal.get_u64(7).unwrap_or(0) as u32,
+                medal_color_start: medal.get_u64(8).unwrap_or(0) as u32,
+                medal_color_end: medal.get_u64(9).unwrap_or(0) as u32,
+                medal_color_border: medal.get_u64(10).unwrap_or(0) as u32,
+                is_lighted: medal.get_u64(11) == Some(1),
                 guard_level: medal.get_u64(12).unwrap_or(0) as u8,
-                ..Default::default()
             };
         }
 
@@ -536,6 +575,11 @@ mod replay_tests {
         assert_eq!(g.timestamp, 1784649531);
         assert_eq!(g.sender.medal_info.medal_name, "轴芯");
         assert_eq!(g.sender.medal_info.medal_level, 42);
+        assert_eq!(g.sender.medal_info.anchor_uid, 61639371);
+        assert!(g.sender.medal_info.is_lighted);
+        assert_eq!(g.sender.medal_info.medal_color_start, 16736523);
+        assert_eq!(g.sender.medal_info.medal_color_end, 16765060);
+        assert_eq!(g.sender.medal_info.medal_color_border, 6809855);
         assert!(
             !g.gift_info.img_basic.is_empty() || !g.gift_info.webp.is_empty(),
             "expected gift image urls from snapshot"
@@ -803,44 +847,13 @@ impl SuperChatMessage {
     pub fn from_raw(body: &Value, room_id: u64) -> Option<Self> {
         let data = body.get("data")?;
 
-        let mut sender = Sender::default();
         let user_info = data.get("user_info")?;
-        sender.uid = data.get("uid")?.as_u64()?;
-        sender.uname = user_info.get("uname")?.as_str()?.to_string();
-        sender.face = user_info
-            .get("face")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        // Parse medal info
-        if let Some(medal) = data.get("medal_info") {
-            sender.medal_info = MedalInfo {
-                medal_level: medal
-                    .get("medal_level")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                medal_name: medal
-                    .get("medal_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                anchor_uname: medal
-                    .get("anchor_uname")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                anchor_roomid: medal
-                    .get("anchor_roomid")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-                guard_level: medal
-                    .get("guard_level")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                ..Default::default()
-            };
-        }
+        let sender = Sender {
+            uid: data.get("uid")?.as_u64()?,
+            uname: user_info.get("uname")?.as_str()?.to_string(),
+            face: user_info["face"].as_str().unwrap_or_default().to_owned(),
+            medal_info: message_medal(&data["medal_info"]),
+        };
 
         let message = data.get("message")?.as_str()?.to_string();
         let price = data.get("price")?.as_u64()?;

@@ -272,14 +272,28 @@ fn checked(command: &mut Command) -> Result<()> {
 }
 
 fn unpack_dmg(dmg: &Path, directory: &Path) -> Result<PathBuf> {
+    stage_macos_app(
+        directory,
+        |mount| {
+            checked(
+                Command::new("/usr/bin/hdiutil")
+                    .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+                    .arg(mount)
+                    .arg(dmg),
+            )
+        },
+        |mount| checked(Command::new("/usr/bin/hdiutil").arg("detach").arg(mount)),
+    )
+}
+
+fn stage_macos_app(
+    directory: &Path,
+    attach: impl FnOnce(&Path) -> Result<()>,
+    detach: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let mount = directory.join("mount");
     std::fs::create_dir(&mount)?;
-    checked(
-        Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
-            .arg(&mount)
-            .arg(dmg),
-    )?;
+    attach(&mount)?;
     let result = (|| {
         let app = std::fs::read_dir(&mount)?
             .filter_map(|e| e.ok())
@@ -294,7 +308,7 @@ fn unpack_dmg(dmg: &Path, directory: &Path) -> Result<PathBuf> {
         checked(Command::new("/usr/bin/ditto").arg(&app).arg(&staged))?;
         Ok(staged)
     })();
-    let detached = checked(Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount));
+    let detached = detach(&mount);
     match (result, detached) {
         (Ok(path), Ok(())) => Ok(path),
         (Err(e), _) | (_, Err(e)) => Err(e),
@@ -739,32 +753,78 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn extracts_macos_application_and_detaches_disk_image() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("source");
+    fn test_app(source: &Path) {
         let binary = source.join("JLiverTool.app/Contents/MacOS/jlivertool");
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, b"test application").unwrap();
-        let dmg = directory.path().join("update.dmg");
-        checked(
-            Command::new("/usr/bin/hdiutil")
-                .args(["create", "-quiet", "-srcfolder"])
-                .arg(&source)
-                .arg(&dmg),
-        )
-        .unwrap();
-        let extracted = unpack_dmg(&dmg, directory.path()).unwrap();
+    }
+
+    // Sandboxed macOS processes can run ditto but cannot allocate disk devices.
+    // Move the fixture in and out of the mount point; keep the real bundle
+    // discovery, validation and copy, including cleanup after a failed extraction.
+    #[cfg(target_os = "macos")]
+    fn stage_test_image(directory: &Path) -> Result<PathBuf> {
+        let source = directory.join("source");
+        let mut detached = false;
+        let result = stage_macos_app(
+            directory,
+            |mount| Ok(std::fs::rename(&source, mount)?),
+            |mount| {
+                std::fs::rename(mount, &source)?;
+                detached = true;
+                Ok(())
+            },
+        );
+        assert!(detached, "disk image must be detached");
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extracts_macos_application_and_detaches_disk_image() {
+        let directory = tempfile::tempdir().unwrap();
+        test_app(&directory.path().join("source"));
+        let extracted = stage_test_image(directory.path()).unwrap();
+        assert_eq!(extracted, directory.path().join("JLiverTool.app"));
         assert_eq!(
             std::fs::read(extracted.join("Contents/MacOS/jlivertool")).unwrap(),
             b"test application"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detaches_disk_image_when_the_app_is_missing_its_binary() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("source/JLiverTool.app")).unwrap();
+        let error = stage_test_image(directory.path()).unwrap_err();
+        assert!(error.to_string().contains("缺少 JLiverTool 程序"));
+        assert!(!directory.path().join("JLiverTool.app").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires macOS disk image devices; run separately in macOS CI"]
+    fn extracts_macos_application_from_real_dmg() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        test_app(&source);
+        let dmg = directory.path().join("update.dmg");
+        checked(
+            Command::new("/usr/bin/hdiutil")
+                .args(["create", "-srcfolder"])
+                .arg(&source)
+                .arg(&dmg),
+        )?;
+        let extracted = unpack_dmg(&dmg, directory.path())?;
         assert_eq!(
-            std::fs::read_dir(directory.path().join("mount"))
-                .unwrap()
-                .count(),
-            0,
+            std::fs::read(extracted.join("Contents/MacOS/jlivertool"))?,
+            b"test application"
+        );
+        assert!(
+            !directory.path().join("mount/JLiverTool.app").try_exists()?,
             "disk image must be detached"
         );
+        Ok(())
     }
 }
