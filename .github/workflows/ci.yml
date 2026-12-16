@@ -52,6 +52,9 @@ jobs:
       # The Linux job above covers the embedded mobile bundle.
       - run: cargo check --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: Exercise updater with a real disk image
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p jlivertool-core --lib update::install::tests::extracts_macos_application_from_real_dmg -- --exact --ignored
 
   docs:
     name: Documentation
