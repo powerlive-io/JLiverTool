@@ -815,6 +815,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_danmus_match_live_events_except_for_generated_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _login, events) = test_session(&dir);
+        let mut body = json!({"info": [
+            [0, 4, 25, 123456, 1700000000123_i64, 0, 0, "", 0, 0, 0, "", 1,
+             {"bulge_display": 0, "emoticon_unique": "official_1", "height": 60,
+              "in_player_area": 1, "is_dynamic": 1, "url": "https://example.org/emoji", "width": 90},
+             {}, {"user": {"base": {"face": "https://example.org/face"}},
+                  "extra": r#"{"show_reply":true,"reply_mid":12,"reply_uname":"小林"}"#}],
+            "[表情]", [42, "小满", 1], [19, "粉丝", "主播", 123, 11, "", 0, 22, 33, 44, 3, 1, 99]
+        ]});
+        let deliver = |cmd: &str, body: &serde_json::Value| {
+            handle_message(cmd, body, 123, 4, &session, &session.database, &session.tts);
+            let Event::Room {
+                event: RoomEvent::NewDanmu(msg),
+                ..
+            } = events.try_recv().unwrap()
+            else {
+                panic!("expected live danmu");
+            };
+            msg
+        };
+        let mirror = deliver("DANMU_MSG_MIRROR:1", &body);
+        assert!(mirror.is_mirror && mirror.is_special);
+        assert_eq!(mirror.sender.face, "https://example.org/face");
+        assert!(mirror.sender.medal_info.is_lighted);
+        assert_eq!(mirror.sender.medal_info.anchor_uid, 99);
+        assert_eq!(mirror.emoji_content.as_ref().unwrap().width, 90);
+        assert_eq!(mirror.reply_uname.as_deref(), Some("小林"));
+        assert_eq!(mirror.metadata.reply_uid, Some(12));
+        assert_eq!(mirror.metadata.sent_at_ms, Some(1_700_000_000_123));
+        assert_eq!(mirror.metadata.mode, Some(4));
+        assert_eq!(mirror.metadata.font_size, Some(25));
+        assert_eq!(mirror.metadata.color, Some(123456));
+
+        body["info"][3][11] = 0.into();
+        let regular = deliver("DANMU_MSG", &body);
+        assert!(!regular.is_mirror && !regular.sender.medal_info.is_lighted);
+        body["info"][0][9] = 1.into();
+        assert!(deliver("DANMU_MSG", &body).is_generated);
+        assert_eq!(
+            session.database.get_recent_danmus(123, 10).unwrap(),
+            [mirror, regular]
+        );
+    }
+
+    #[tokio::test]
     async fn identifiable_gift_and_guard_replays_do_not_reenter_the_event_queue() {
         let dir = tempfile::tempdir().unwrap();
         let (session, _login, events) = test_session(&dir);

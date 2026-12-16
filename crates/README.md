@@ -104,6 +104,14 @@ cargo run --release --locked
 
 ## 开发
 
+### 弹幕历史
+
+SQLite 保存应用解析后的弹幕，不保存原始 WebSocket 包。普通弹幕和跨房弹幕走同一条写入路径；自动生成的消息仍不入库。
+
+- `danmus.timestamp` 用于历史查询和统计，单位为 Unix 秒。优先使用消息发送时间，来源缺失或无效时使用入库时间。`created_at` 始终是本地入库时间。秒内按入库顺序恢复。
+- `details_json` 保存发送时间（`metadata.sent_at_ms`，毫秒）、弹幕样式、回复、表情、跨房和合并房间信息。头像沿用 `sender_face` 列。表情和头像只记录 URL，不缓存图片文件。
+- 弹幕、礼物和 SC 都使用 `medal_json` 保存完整的粉丝牌。旧库在首次打开时增加可空列，不重写已有记录。缺失或无法读取扩展时，按原有列恢复；旧弹幕有牌名和正等级时按点亮展示，无法还原当时的真实点亮状态。
+
 ### 礼物和上舰消息的重放
 
 重连后，只有来源标识和事件明细都一致，才把新收到的消息当作重放。来源标识的含义来自[社区整理的协议](https://github.com/sjh8130/bili_danmaku/blob/6babc0b68f14868a2191702018943eb20e152d4e/tool_for_bili-live-dm/SEND_GIFT_V2.proto)和[开源去重实践](https://github.com/sjh8130/bili_danmaku/blob/6babc0b68f14868a2191702018943eb20e152d4e/tool_for_bili-live-dm/dedup.py)，不是平台对唯一性的承诺。

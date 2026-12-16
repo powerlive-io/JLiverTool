@@ -813,6 +813,7 @@ impl MainView {
             uname: "测试用户".to_string(),
             face: String::new(),
             medal_info: MedalInfo {
+                anchor_uid: 0,
                 anchor_roomid: 0,
                 anchor_uname: String::new(),
                 guard_level: 0,
@@ -885,6 +886,7 @@ impl MainView {
                 let danmu = jlivertool_core::messages::DanmuMessage {
                     sender: fake_sender,
                     content: content.to_string(),
+                    metadata: Default::default(),
                     is_generated: false,
                     is_special: false,
                     is_mirror: false,

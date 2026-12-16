@@ -170,6 +170,8 @@ pub struct Sender {
 /// Fan medal information
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MedalInfo {
+    #[serde(default)]
+    pub anchor_uid: u64,
     pub anchor_roomid: u64,
     pub anchor_uname: String,
     pub guard_level: u8,

@@ -229,6 +229,7 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> RoomEvent {
         0 => RoomEvent::NewDanmu(DanmuMessage {
             sender,
             content: DANMU_CONTENTS[rng.index(DANMU_CONTENTS.len())].to_string(),
+            metadata: Default::default(),
             is_generated: false,
             is_special: rng.index(5) == 0,
             is_mirror: false,
@@ -1346,9 +1347,9 @@ fn handle_message(
     let base_cmd = cmd.split(':').next().unwrap_or(cmd);
 
     match base_cmd {
-        "DANMU_MSG" => {
+        "DANMU_MSG" | "DANMU_MSG_MIRROR" => {
             if let Some(mut danmu) = DanmuMessage::from_raw(body, None) {
-                danmu.is_mirror = false;
+                danmu.is_mirror = base_cmd == "DANMU_MSG_MIRROR";
                 // Store in database (only non-generated messages)
                 if !danmu.is_generated {
                     #[cfg(test)]
@@ -1358,20 +1359,6 @@ fn handle_message(
                     }
                     #[cfg(test)]
                     live_stress::record_write(started);
-                }
-                // TTS for danmu
-                tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
-                session.publish(RoomEvent::NewDanmu(danmu));
-            }
-        }
-        "DANMU_MSG_MIRROR" => {
-            if let Some(mut danmu) = DanmuMessage::from_raw(body, None) {
-                danmu.is_mirror = true;
-                // Store in database (only non-generated messages)
-                if !danmu.is_generated {
-                    if let Err(e) = database.insert_danmu(room_id, &danmu) {
-                        warn!("Failed to store danmu: {}", e);
-                    }
                 }
                 // TTS for danmu
                 tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
