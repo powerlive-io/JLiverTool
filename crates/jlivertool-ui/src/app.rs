@@ -288,7 +288,10 @@ pub fn run_app_with_tray(
         .map(|c| c.read().get_window_config(WindowType::Main))
         .unwrap_or_default();
 
-    gpui::application().with_assets(crate::assets::UiAssets).run(move |cx| {
+    let app = gpui::application().with_assets(crate::assets::UiAssets);
+    #[cfg(target_os = "macos")]
+    app.on_reopen(MacMainWindow::reopen);
+    app.run(move |cx| {
         // Initialize gpui-component
         init(cx);
         gpui::component::set_locale("zh-CN");
@@ -351,6 +354,9 @@ pub fn run_app_with_tray(
             .open_window(
                 main_window_options(bounds),
                 |window, cx| {
+                    #[cfg(target_os = "macos")]
+                    MacMainWindow::install(window, cx, tray_manager.clone());
+
                     // Create MainView
                     let main_view = cx.new(|cx| {
                         let mut view = MainView::new(event_rx, command_tx.clone(), has_events, cx);
@@ -412,16 +418,12 @@ pub fn run_app_with_tray(
                     if let Ok(cmd) = tray_rx.try_recv() {
                         match cmd {
                             TrayCommand::ToggleWindow => {
-                                let _ = cx.update(|cx| {
-                                    let _ = cx.update_window(window_handle, |_, window, _cx| {
-                                        if crate::platform::is_window_visible(window) {
-                                            crate::platform::hide_window(window);
-                                        } else {
-                                            crate::platform::show_window(window);
-                                        }
-                                        sync_tray_window_visibility(window, &tray_mgr);
-                                    });
-                                });
+                                if let Err(err) = cx.update_window(window_handle, |_, window, _| {
+                                    let visible = crate::platform::is_window_visible(window);
+                                    set_main_window_visible(window, !visible, Some(&tray_mgr));
+                                }) {
+                                    tracing::warn!(%err, "Could not toggle main window");
+                                }
                             }
                             TrayCommand::OpenSettings => {
                                 // Set the flag and show the window - MainView will open settings on next render
@@ -429,10 +431,11 @@ pub fn run_app_with_tray(
                                 // window opening to after render completes (avoiding segfault)
                                 pending_open_settings_for_spawn.store(true, Ordering::Relaxed);
                                 let _ = cx.update(|cx| {
-                                    let _ = cx.update_window(window_handle, |_, window, _cx| {
-                                        crate::platform::show_window(window);
-                                        sync_tray_window_visibility(window, &tray_mgr);
-                                    });
+                                    if let Err(err) = cx.update_window(window_handle, |_, window, _| {
+                                        set_main_window_visible(window, true, Some(&tray_mgr));
+                                    }) {
+                                        tracing::warn!(%err, "Could not show main window for settings");
+                                    }
                                     // Trigger a refresh to process the flag - safe because cx.spawn
                                     // defers the actual window opening to after render
                                     cx.refresh_windows();
@@ -471,6 +474,57 @@ pub fn run_app_with_tray(
     });
 }
 
+#[cfg(target_os = "macos")]
+struct MacMainWindow {
+    handle: AnyWindowHandle,
+    tray: Option<Arc<parking_lot::Mutex<TrayManager>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Global for MacMainWindow {}
+
+#[cfg(target_os = "macos")]
+impl MacMainWindow {
+    fn install(window: &Window, cx: &mut App, tray: Option<Arc<parking_lot::Mutex<TrayManager>>>) {
+        cx.set_global(Self {
+            handle: window.window_handle(),
+            tray,
+        });
+        // macOS keeps the application running after the last window closes.
+        // Keep MainView and its event receiver alive until an explicit quit.
+        window.on_window_should_close(cx, |window, cx| {
+            set_main_window_visible(window, false, cx.global::<Self>().tray.as_deref());
+            false
+        });
+    }
+
+    fn reopen(cx: &mut App) {
+        let Some(main) = cx.try_global::<Self>() else {
+            return;
+        };
+        if let Err(err) = cx.update_window(main.handle, |_, window, cx| {
+            set_main_window_visible(window, true, cx.global::<Self>().tray.as_deref());
+        }) {
+            tracing::warn!(%err, "Could not reopen main window from Dock");
+        }
+    }
+}
+
+fn set_main_window_visible(
+    window: &Window,
+    visible: bool,
+    tray: Option<&parking_lot::Mutex<TrayManager>>,
+) {
+    if visible {
+        crate::platform::show_window(window);
+    } else {
+        crate::platform::hide_window(window);
+    }
+    if let Some(tray) = tray {
+        sync_tray_window_visibility(window, tray);
+    }
+}
+
 fn sync_tray_window_visibility(window: &Window, tray: &parking_lot::Mutex<TrayManager>) {
     // Read back the result: a native show/hide can fail or be unsupported.
     let visible = crate::platform::is_window_visible(window);
@@ -507,5 +561,32 @@ pub fn window_bounds_from_config(
         )
     } else {
         Bounds::centered(None, size(px(default_width), px(default_height)), cx)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::MacMainWindow;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn native_close_keeps_the_same_main_window_for_reopen(cx: &mut TestAppContext) {
+        let main = cx.add_empty_window();
+        let handle = main.update(|window, cx| {
+            // simulate_close returns false without a handler. Start with AppKit's
+            // default so removing the interception fails this test.
+            window.on_window_should_close(cx, |_, _| true);
+            MacMainWindow::install(window, cx, None);
+            window.window_handle()
+        });
+        let _secondary = main.cx.add_empty_window();
+        for _ in 0..2 {
+            assert!(!main.simulate_close());
+            main.cx.update(|cx| {
+                MacMainWindow::reopen(cx);
+                assert_eq!(cx.global::<MacMainWindow>().handle, handle);
+                assert_eq!(cx.windows().len(), 2);
+            });
+        }
     }
 }
