@@ -30,6 +30,10 @@ impl GiftEntry {
         (self.timestamp(), self.id())
     }
 
+    fn display_key(&self) -> (bool, (i64, &str)) {
+        (!self.archived(), self.history_key())
+    }
+
     fn timestamp(&self) -> i64 {
         match self {
             GiftEntry::Gift(g) => g.timestamp,
@@ -261,9 +265,7 @@ impl GiftView {
             }
             self.gift_list.remove(index);
         }
-        self.gift_list.push_back(Rc::new(entry));
-
-        self.invalidate_cache();
+        self.insert_in_display_order(Rc::new(entry));
 
         if should_auto_scroll {
             let last_index = self.gift_list.len().saturating_sub(1);
@@ -272,6 +274,15 @@ impl GiftView {
         }
 
         cx.notify();
+    }
+
+    fn insert_in_display_order(&mut self, entry: Rc<GiftEntry>) {
+        let key = entry.display_key();
+        let index = self
+            .gift_list
+            .partition_point(|row| row.display_key() < key);
+        self.gift_list.insert(index, entry);
+        self.invalidate_cache();
     }
 
     /// Filter gift list based on current filters (with caching)
@@ -363,7 +374,7 @@ impl GiftView {
         // Archive state affects display order, not which records are restored.
         self.gift_list
             .make_contiguous()
-            .sort_by_key(|entry| !entry.archived());
+            .sort_by(|a, b| a.display_key().cmp(&b.display_key()));
 
         self.invalidate_cache();
 
@@ -384,9 +395,10 @@ impl GiftView {
 
     /// Toggle archived status for an entry by ID
     pub fn toggle_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(entry) = self.gift_list.iter_mut().find(|entry| entry.id() == id) else {
+        let Some(index) = self.gift_list.iter().position(|entry| entry.id() == id) else {
             return;
         };
+        let entry = &self.gift_list[index];
         let archived = !entry.archived();
         if let Some(db) = &self.database {
             let result = match entry.as_ref() {
@@ -401,18 +413,9 @@ impl GiftView {
             }
         }
         self.failed_action = None;
-        Rc::make_mut(entry).set_archived(archived);
-
-        // Re-sort the list (archived items at front)
-        let mut sorted: Vec<_> = self.gift_list.drain(..).collect();
-        sorted.sort_by(|a, b| match (a.archived(), b.archived()) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.timestamp().cmp(&b.timestamp()),
-        });
-        self.gift_list = sorted.into_iter().collect();
-
-        self.invalidate_cache();
+        let mut entry = self.gift_list.remove(index).unwrap();
+        Rc::make_mut(&mut entry).set_archived(archived);
+        self.insert_in_display_order(entry);
         cx.notify();
     }
 

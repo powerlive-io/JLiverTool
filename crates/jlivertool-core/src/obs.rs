@@ -246,6 +246,11 @@ async fn serve(
                 Some(Event::InputNameChanged { old_name, new_name }) => {
                     if let Some(value) = mixer.inputs.remove(&old_name) {
                         mixer.inputs.insert(new_name.clone(), value);
+                    } else if !mixer.inputs.contains_key(&new_name) {
+                        // A rename between GetInputList and GetInputMute can leave
+                        // neither name in the snapshot. Recheck audio capability.
+                        mixer.inputs.extend(bounded(audio_input(&client, new_name.clone()))
+                            .await.context("无法读取 OBS 音频源")?);
                     }
                     if mixer.selected.as_ref() == Some(&old_name) {
                         mixer.selected = Some(new_name);

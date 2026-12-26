@@ -57,9 +57,14 @@ async fn reply(ws: &mut Socket, request: &Value, code: u16, data: Value) {
 }
 
 async fn event(ws: &mut Socket, name: &str, data: Value) {
+    let intent = if name.starts_with("CurrentSceneCollection") {
+        2
+    } else {
+        8
+    };
     send(
         ws,
-        json!({"op":5,"d":{"eventType":name,"eventIntent":8,"eventData":data}}),
+        json!({"op":5,"d":{"eventType":name,"eventIntent":intent,"eventData":data}}),
     )
     .await;
 }
@@ -95,23 +100,33 @@ async fn handshake(listener: &TcpListener) -> Socket {
     ws
 }
 
-async fn accept_mixer(listener: &TcpListener) -> Socket {
+async fn accept_client(listener: &TcpListener) -> Socket {
     let mut ws = handshake(listener).await;
     send(&mut ws, json!({"op":2,"d":{"negotiatedRpcVersion":1}})).await;
     let request = recv(&mut ws).await;
     assert_eq!(request["d"]["requestType"], "GetVersion");
     reply(&mut ws, &request, 100, json!({"obsVersion":"28.0.0","obsWebSocketVersion":"5.0.1",
         "rpcVersion":1,"availableRequests":[],"supportedImageFormats":[],"platform":"test","platformDescription":"test"})).await;
-    let request = recv(&mut ws).await;
+    ws
+}
+
+async fn list_inputs(ws: &mut Socket, names: &[&str]) {
+    let request = recv(ws).await;
     assert_eq!(request["d"]["requestType"], "GetInputList");
-    let inputs: Vec<_> = ["USB Mic", "Desktop", "Logo"]
+    let inputs: Vec<_> = names
+        .iter()
         .map(|s| {
             json!({
                 "inputName":s,"inputKind":"plugin_input","unversionedInputKind":"plugin_input"
             })
         })
-        .into();
-    reply(&mut ws, &request, 100, json!({"inputs":inputs})).await;
+        .collect();
+    reply(ws, &request, 100, json!({"inputs":inputs})).await;
+}
+
+async fn accept_mixer(listener: &TcpListener) -> Socket {
+    let mut ws = accept_client(listener).await;
+    list_inputs(&mut ws, &["USB Mic", "Desktop", "Logo"]).await;
     for _ in 0..3 {
         let request = recv(&mut ws).await;
         assert_eq!(request["d"]["requestType"], "GetInputMute");
@@ -129,6 +144,92 @@ async fn accept_mixer(listener: &TcpListener) -> Socket {
         }
     }
     ws
+}
+
+async fn mute_probe(ws: &mut Socket, name: &str) -> Value {
+    let probe = recv(ws).await;
+    assert_eq!(probe["d"]["requestType"], "GetInputMute");
+    assert_eq!(probe["d"]["requestData"]["inputName"], name);
+    probe
+}
+
+async fn rename_during_discovery(
+    ws: &mut Socket,
+    states: &mut mpsc::UnboundedReceiver<ObsState>,
+    old: &str,
+    new: &str,
+    muted: bool,
+) {
+    list_inputs(ws, &[old]).await;
+    let probe = mute_probe(ws, old).await;
+    // Queue the rename before letting the snapshot finish with ResourceNotFound.
+    event(
+        ws,
+        "InputNameChanged",
+        json!({"oldInputName":old,"inputName":new}),
+    )
+    .await;
+    reply(ws, &probe, 600, Value::Null).await;
+    assert!(mixer(states).await.inputs.is_empty());
+
+    let probe = mute_probe(ws, new).await;
+    reply(ws, &probe, 100, json!({"inputMuted":muted})).await;
+    let recovered = mixer(states).await;
+    assert_eq!(recovered.inputs.len(), 1);
+    assert_eq!(recovered.microphone(), Some((new, muted)));
+}
+
+#[tokio::test]
+async fn queued_renames_recover_the_selected_microphone_on_startup_and_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::with_path(dir.path().join("config.json")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    store
+        .set_obs(&ObsConfig {
+            enabled: true,
+            connection: ObsConnection {
+                port: listener.local_addr().unwrap().port(),
+                password: "fixture".into(),
+                ..Default::default()
+            },
+            microphone: Some("USB Mic".into()),
+        })
+        .unwrap();
+    let (commands, rx) = mpsc::unbounded_channel();
+    let (tx, mut states) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(obs::run(store.clone(), rx, move |s| tx.send(s).unwrap()));
+    assert!(matches!(state(&mut states).await, ObsState::Connecting));
+    let mut ws = accept_client(&listener).await;
+    rename_during_discovery(&mut ws, &mut states, "USB Mic", "Studio Mic", true).await;
+
+    event(
+        &mut ws,
+        "CurrentSceneCollectionChanged",
+        json!({"sceneCollectionName":"Live"}),
+    )
+    .await;
+    rename_during_discovery(&mut ws, &mut states, "Studio Mic", "Live Mic", false).await;
+    assert_eq!(
+        store.get_config().obs.microphone.as_deref(),
+        Some("Live Mic")
+    );
+
+    // Renamed video-only or already removed inputs must not enter the mixer.
+    for (name, code) in [("Logo", 604), ("Gone", 600)] {
+        event(
+            &mut ws,
+            "InputNameChanged",
+            json!({"oldInputName":"Other","inputName":name}),
+        )
+        .await;
+        let probe = mute_probe(&mut ws, name).await;
+        reply(&mut ws, &probe, code, Value::Null).await;
+        let unchanged = mixer(&mut states).await;
+        assert_eq!(unchanged.inputs.len(), 1);
+        assert_eq!(unchanged.microphone(), Some(("Live Mic", false)));
+    }
+    drop(commands);
+    worker.await.unwrap();
 }
 
 #[tokio::test]

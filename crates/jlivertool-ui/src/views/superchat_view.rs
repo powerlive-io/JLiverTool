@@ -4,6 +4,7 @@ use crate::theme::Colors;
 use crate::views::main_view::{superchat_card, DisplayMessage};
 use crate::views::window_wrapper::WindowFrameContent;
 use gpui::component::h_flex;
+use gpui::component::input::{InputEvent, InputState};
 use gpui::component::menu::PopupMenuItem;
 use gpui::component::v_flex;
 use gpui::prelude::FluentBuilder;
@@ -30,8 +31,7 @@ pub struct SuperChatView {
     show_clear_confirm: bool,
     show_archived: bool,
     search_query: String,
-    search_input: Option<Entity<gpui::component::input::InputState>>,
-    controls_window: Option<WindowId>,
+    search_input: Option<(WindowId, Entity<InputState>, Subscription)>,
 }
 
 impl SuperChatView {
@@ -47,7 +47,6 @@ impl SuperChatView {
             show_archived: false,
             search_query: String::new(),
             search_input: None,
-            controls_window: None,
         }
     }
 
@@ -231,32 +230,30 @@ impl SuperChatView {
     fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let opacity = self.opacity;
         let window_id = window.window_handle().window_id();
-        if self.controls_window != Some(window_id) {
-            self.controls_window = Some(window_id);
-            self.search_input = None;
-        }
-
-        // Initialize search input if not already done
-        if self.search_input.is_none() {
-            let search_query = self.search_query.clone();
+        if self
+            .search_input
+            .as_ref()
+            .is_none_or(|(id, _, _)| *id != window_id)
+        {
             let input = cx.new(|cx| {
-                let mut state = gpui::component::input::InputState::new(window, cx)
-                    .placeholder("搜索用户名或内容...");
-                if !search_query.is_empty() {
-                    state.set_value(search_query, window, cx);
+                let mut state = InputState::new(window, cx).placeholder("搜索用户名或内容...");
+                if !self.search_query.is_empty() {
+                    state.set_value(self.search_query.clone(), window, cx);
                 }
                 state
             });
-            self.search_input = Some(input);
+            let subscription = cx.subscribe(&input, |view, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).text().to_string();
+                    if query != view.search_query {
+                        view.search_query = query;
+                        cx.notify();
+                    }
+                }
+            });
+            self.search_input = Some((window_id, input, subscription));
         }
-
-        let input_state = self.search_input.as_ref().unwrap().clone();
-
-        // Read current search text and update if changed
-        let current_text = input_state.read(cx).text().to_string();
-        if current_text != self.search_query {
-            self.search_query = current_text;
-        }
+        let (_, input_state, _) = self.search_input.as_ref().unwrap();
 
         v_flex()
             .w_full()
@@ -271,9 +268,9 @@ impl SuperChatView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div().flex_1().child(
-                            gpui::component::input::Input::new(&input_state).cleanable(true),
-                        ),
+                        div()
+                            .flex_1()
+                            .child(gpui::component::input::Input::new(input_state).cleanable(true)),
                     )
                     .child(
                         h_flex()
@@ -555,6 +552,52 @@ mod tests {
                 _ => panic!("unexpected non-SC record"),
             })
             .collect()
+    }
+
+    #[gpui::test]
+    fn search_edits_and_clear_notify_mobile_observers_across_windows(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        cx.update(gpui::init);
+        let view = cx.new(SuperChatView::new);
+        view.update(cx, |view, cx| {
+            let mut first = sample_sc();
+            first.sender.uname = "Alice".into();
+            view.add_superchat(first, cx);
+            let mut second = sc_at(2, 2);
+            second.message = "Alan".into();
+            view.add_superchat(second, cx);
+            view.add_superchat(sc_at(3, 3), cx);
+        });
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe(&view, move |view, cx| {
+                observed.replace(mobile_ids(view.read(cx)));
+            })
+        });
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        window.update(|window, cx| {
+            let input = view.read(cx).search_input.as_ref().unwrap().1.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.run_until_parked();
+        window.simulate_input("al");
+        window.run_until_parked();
+        assert_eq!(observed.take(), ["1", "2"]);
+        window.simulate_input("a");
+        window.run_until_parked();
+        assert_eq!(observed.take(), ["2"]);
+
+        window.update(|window, _| window.remove_window());
+        let (_, window) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+        window.update(|window, cx| {
+            let input = view.read(cx).search_input.as_ref().unwrap().1.clone();
+            assert_eq!(input.read(cx).value(), "ala");
+            input.update(cx, |input, cx| input.clean(window, cx));
+        });
+        window.run_until_parked();
+        assert_eq!(observed.take(), ["1", "2", "3"]);
     }
 
     #[gpui::test]
