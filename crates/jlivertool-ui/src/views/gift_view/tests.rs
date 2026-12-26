@@ -1,4 +1,4 @@
-use super::{GiftEntry, GiftView};
+use super::{DisplayMessage, GiftEntry, GiftView};
 use gpui::{
     point, px, size, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
@@ -19,6 +19,7 @@ fn sample_records(cx: &mut TestAppContext) -> Entity<GiftView> {
         )
         .unwrap();
         gift.id = "flower".into();
+        gift.timestamp = 1;
         view.add_gift(gift, cx);
         view.add_guard(
             GuardMessage {
@@ -29,7 +30,7 @@ fn sample_records(cx: &mut TestAppContext) -> Entity<GiftView> {
                 unit: "月".into(),
                 guard_level: 3,
                 price: 138_000,
-                timestamp: 1,
+                timestamp: 2,
                 archived: false,
             },
             cx,
@@ -152,6 +153,60 @@ fn history_pair() -> (GiftMessage, GuardMessage) {
         GiftMessage::from_raw(&body, 1).unwrap(),
         GuardMessage::from_raw(&body, 1).unwrap(),
     )
+}
+
+fn assert_visible_ids(view: &mut GiftView, expected: &[&str]) {
+    let rows = view.filtered_gift_list();
+    assert_eq!(
+        rows.iter().map(|row| row.id()).collect::<Vec<_>>(),
+        expected
+    );
+    let mobile = view.mobile_records();
+    let ids: Vec<_> = mobile
+        .iter()
+        .map(|row| match row {
+            DisplayMessage::Gift(gift) => gift.id.as_str(),
+            DisplayMessage::Guard(guard) => guard.id.as_str(),
+            _ => panic!("unexpected non-gift record"),
+        })
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[gpui::test]
+fn late_and_tied_gifts_and_guards_match_mobile_and_reload(cx: &mut TestAppContext) {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let (mut gift, mut guard) = history_pair();
+    cx.new(GiftView::new).update(cx, |view, cx| {
+        view.load_from_database(&db, 1, cx);
+        for (id, timestamp) in [("9", 2), ("1", 1)] {
+            guard.id = id.into();
+            guard.timestamp = timestamp;
+            view.add_guard(guard.clone(), cx);
+        }
+        assert_visible_ids(view, &["1", "9"]);
+        for (id, timestamp) in [("3", 3), ("10", 2), ("4", 4)] {
+            gift.id = id.into();
+            gift.timestamp = timestamp;
+            gift.archived = id == "4";
+            view.add_gift(gift.clone(), cx);
+        }
+        save_records(view, &db);
+        db.set_gift_archived("4", true).unwrap();
+        assert_visible_ids(view, &["1", "10", "9", "3"]);
+        view.show_archived = true;
+        view.invalidate_cache();
+        assert_visible_ids(view, &["4", "1", "10", "9", "3"]);
+
+        view.toggle_archived("9", cx);
+        view.toggle_archived("10", cx);
+        assert_visible_ids(view, &["10", "9", "4", "1", "3"]);
+        view.load_from_database(&db, 1, cx);
+        assert_visible_ids(view, &["10", "9", "4", "1", "3"]);
+        view.toggle_archived("10", cx);
+        view.toggle_archived("9", cx);
+        assert_visible_ids(view, &["4", "1", "10", "9", "3"]);
+    });
 }
 
 #[gpui::test]
