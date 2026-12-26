@@ -320,24 +320,7 @@ async fn plugin_startup_rolls_back_on_http_bind_failure() -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    use jlivertool_core::update::install::{self, APPLY_UPDATE_FLAG, UPDATE_RESULT_FLAG};
-    let arguments: Vec<_> = std::env::args_os().collect();
-    if arguments.get(1).is_some_and(|arg| arg == APPLY_UPDATE_FLAG) {
-        let manifest = arguments
-            .get(2)
-            .ok_or_else(|| anyhow::anyhow!("Missing update manifest"))?;
-        return install::apply_update(std::path::Path::new(manifest));
-    }
-    let mock_messages_enabled = arguments.iter().any(|arg| arg == MOCK_MESSAGES_FLAG);
-    // Get data directory and initialize logging
-    let data_dir = get_data_dir();
-    std::fs::create_dir_all(&data_dir)?;
-
-    // Initialize logging with file output
-    // Keep the guard alive for the duration of the program
-    let logs_dir = data_dir.join("logs");
-    let (_log_guard, log_filter) = init_logging(&logs_dir)?;
+fn load_config() -> Result<ConfigStore> {
     let config = ConfigStore::new().inspect_err(|e| {
         error!("Failed to load config: {e:#}");
         let _ = Notification::new()
@@ -354,114 +337,82 @@ fn main() -> Result<()> {
             ))
             .show();
     }
-    log_filter.apply(&config.get_config().log_level);
-    let config = Arc::new(RwLock::new(config));
+    Ok(config)
+}
 
-    info!("========================================");
-    info!("JLiverTool v{}", env!("CARGO_PKG_VERSION"));
-    info!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
-    info!("Data directory: {:?}", data_dir);
-    info!("========================================");
-
-    // Create channels for communication
-    let (event_tx, event_rx) = mpsc::channel::<Event>();
-    let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
-
-    // Create flag for pending events (shared between sender and UI)
-    let has_events = Arc::new(AtomicBool::new(false));
-    let update = arguments
-        .iter()
-        .position(|arg| arg == UPDATE_RESULT_FLAG)
-        .and_then(|index| arguments.get(index + 1))
-        .map(PathBuf::from)
-        .and_then(|path| match install::read_outcome(&path) {
-            Ok(outcome) => Some((path, outcome)),
-            Err(error) => {
-                warn!("Failed to read update outcome: {error:#}");
-                None
-            }
-        });
-    let update_failed = update
-        .as_ref()
-        .is_some_and(|(_, outcome)| outcome.error.is_some());
-    if let Some((_, outcome)) = &update {
-        if let Some(error) = &outcome.error {
-            let _ = event_tx.send(Event::UpdateInstallFailed {
-                version: outcome.version.clone(),
-                release_url: outcome.release_url.clone(),
-                error: error.clone(),
-            });
-            has_events.store(true, Ordering::Relaxed);
-        }
+fn scan_plugins(manager: &PluginManager, dir: &PathBuf) {
+    match manager.scan_plugins_dir(dir) {
+        Ok(loaded) => info!("Loaded {} plugins: {:?}", loaded.len(), loaded),
+        Err(e) => warn!("Failed to scan plugins directory: {e}"),
     }
+}
+
+async fn load_plugins(dir: PathBuf, settings: &jlivertool_core::config::Config) -> PluginManager {
+    let mut manager = PluginManager::new();
+    scan_plugins(&manager, &dir);
+    // Start listeners even if the first plugin has yet to be installed.
+    match start_plugin_servers(
+        &mut manager,
+        dir,
+        settings.plugin_ws_port,
+        settings.plugin_http_port,
+    )
+    .await
+    {
+        Ok((ws, http)) => info!("Plugin servers started on ports WS={ws}, HTTP={http}"),
+        Err(e) => error!("Failed to start plugin servers: {e}"),
+    }
+    manager
+}
+
+fn main() -> Result<()> {
+    use jlivertool_core::update::install::{self, APPLY_UPDATE_FLAG};
+    let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments.get(1).is_some_and(|arg| arg == APPLY_UPDATE_FLAG) {
+        let manifest = arguments
+            .get(2)
+            .ok_or_else(|| anyhow::anyhow!("Missing update manifest"))?;
+        return install::apply_update(Path::new(manifest));
+    }
+    let mock_messages_enabled = arguments.iter().any(|arg| arg == MOCK_MESSAGES_FLAG);
+    let data_dir = get_data_dir();
+    std::fs::create_dir_all(&data_dir)?;
+    let logs_dir = data_dir.join("logs");
+    let (_log_guard, log_filter) = init_logging(&logs_dir)?;
+    let config = load_config()?;
+    let settings = config.get_config();
+    log_filter.apply(&settings.log_level);
+    info!(
+        "JLiverTool v{} on {} ({}), data directory: {:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        data_dir
+    );
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let (command_tx, command_rx) = mpsc::channel();
+    let has_events = Arc::new(AtomicBool::new(false));
+    let mut event_sender = EventSender::new(event_tx, has_events.clone());
+    let update = backend_updates::PendingStartup::read(&arguments, &event_sender);
+    let auto_check = settings.auto_update_check && !update.as_ref().is_some_and(|u| u.failed);
 
     let api = BiliApi::new()?;
-
-    // Initialize plugin manager (note: plugins are loaded but webview windows
-    // need to be created separately due to thread safety constraints)
-    let mut plugin_manager = PluginManager::new();
-    let plugins_dir = config.read().data_dir().join("plugins");
-
-    match plugin_manager.scan_plugins_dir(&plugins_dir) {
-        Ok(loaded) => {
-            if !loaded.is_empty() {
-                info!("Loaded {} plugins: {:?}", loaded.len(), loaded);
-            }
-        }
-        Err(e) => {
-            warn!("Failed to scan plugins directory: {}", e);
-        }
-    }
-    // Convert plugins to UI-compatible format
-    let ui_plugins: Vec<PluginInfo> = plugin_manager
-        .get_plugins_with_paths()
-        .into_iter()
-        .map(|(meta, path)| PluginInfo {
-            id: meta.id,
-            name: meta.name,
-            author: meta.author,
-            desc: meta.desc,
-            version: meta.version,
-            enabled: true, // All loaded plugins are enabled by default
-            path,
-        })
-        .collect();
-
-    // Start WebSocket server for plugin communication (always start, even if no plugins yet)
-    // Get configured ports from config
-    let (configured_ws_port, configured_http_port) = {
-        let cfg = config.read().get_config();
-        (cfg.plugin_ws_port, cfg.plugin_http_port)
-    };
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let (ws_port, http_port) = match runtime.block_on(start_plugin_servers(
-        &mut plugin_manager,
-        plugins_dir,
-        configured_ws_port,
-        configured_http_port,
-    )) {
-        Ok((ws, http)) => {
-            info!("Plugin servers started on ports WS={ws}, HTTP={http}");
-            (Some(ws), Some(http))
-        }
-        Err(e) => {
-            error!("Failed to start plugin servers: {e}");
-            (None, None)
-        }
-    };
+    let plugin_manager =
+        runtime.block_on(load_plugins(config.data_dir().join("plugins"), &settings));
+    let ws_port = plugin_manager.ws_server().map(|server| server.port());
+    let http_port = plugin_manager.http_port();
+    let ui_plugins = plugin_list(&plugin_manager)
+        .into_iter()
+        .map(PluginInfo::from)
+        .collect();
 
-    // Create event sender with optional plugin broadcasting
-    let event_sender = {
-        let sender = EventSender::new(event_tx.clone(), has_events.clone());
-        if let Some(plugin_tx) = plugin_manager.get_event_sender() {
-            sender.with_plugin_sender(plugin_tx)
-        } else {
-            sender
-        }
-    };
+    if let Some(plugin_tx) = plugin_manager.get_event_sender() {
+        event_sender = event_sender.with_plugin_sender(plugin_tx);
+    }
 
     if mock_messages_enabled {
         info!(
@@ -471,18 +422,16 @@ fn main() -> Result<()> {
     }
 
     // Initialize database
-    let db_path = config.read().data_dir().join("jlivertool.db");
+    let db_path = config.data_dir().join("jlivertool.db");
     let database = Arc::new(Database::new(&db_path)?);
     info!("Database initialized at {:?}", db_path);
 
     // Publish settings before any background check or room event can reach the UI.
     let tts_manager = Arc::new(TtsManager::new());
-    let settings = config.read().get_config();
-    let auto_check = settings.auto_update_check && !update_failed;
     let profile = settings
         .tts_provider
         .profile_key()
-        .and_then(|key| config.read().get(key));
+        .and_then(|key| config.get(key));
     tts_manager.set_source(settings.tts_provider, profile.unwrap_or_default());
     tts_manager.set_enabled(TtsEnabled {
         danmu: settings.tts_enabled,
@@ -494,29 +443,24 @@ fn main() -> Result<()> {
     let _ = event_sender.send(initial_settings(settings));
 
     // Start command handler in separate thread
-    let event_sender_clone = event_sender.clone();
-    let config_clone = config.clone();
-    let tts_clone = tts_manager.clone();
-    let plugin_manager = Arc::new(parking_lot::Mutex::new(plugin_manager));
-    let db_clone_for_commands = database.clone();
+    let config = Arc::new(RwLock::new(config));
+    let backend = Backend {
+        event_tx: event_sender,
+        config: config.clone(),
+        api,
+        tts_manager,
+        plugin_manager: Arc::new(parking_lot::Mutex::new(plugin_manager)),
+        database: database.clone(),
+        mock_messages_enabled,
+        log_filter,
+    };
     std::thread::spawn(move || {
         runtime.block_on(async move {
             tokio::spawn(app_log::maintain(logs_dir));
             if auto_check {
-                backend_updates::check(event_sender_clone.clone(), backend_updates::Check::Startup);
+                backend_updates::check(backend.event_tx.clone(), backend_updates::Check::Startup);
             }
-            handle_commands(
-                command_rx,
-                event_sender_clone,
-                config_clone,
-                api,
-                tts_clone,
-                plugin_manager,
-                db_clone_for_commands,
-                mock_messages_enabled,
-                log_filter,
-            )
-            .await;
+            handle_commands(command_rx, backend).await;
         });
     });
 
@@ -532,12 +476,8 @@ fn main() -> Result<()> {
         ws_port,
         http_port,
         move || {
-            if let Some((path, outcome)) = update {
-                if let Err(error) = install::acknowledge_startup(&path) {
-                    warn!("Failed to acknowledge application startup: {error:#}");
-                } else if outcome.error.is_none() {
-                    info!("Update installed successfully: v{}", outcome.version);
-                }
+            if let Some(update) = update {
+                update.acknowledge();
             }
         },
     );
@@ -682,6 +622,7 @@ fn update_advanced_settings(
     log_level: &str,
     log_filter: &LogFilter,
 ) {
+    info!("Updating advanced settings: max_danmu={max_danmu}, log_level={log_level}");
     if let Err(e) = config.set_many(&[
         ("max_danmu_count", max_danmu.into()),
         ("log_level", log_level.into()),
@@ -718,9 +659,8 @@ where
     })
 }
 
-/// Handle UI commands
-async fn handle_commands(
-    command_rx: mpsc::Receiver<UiCommand>,
+/// Services handed to the command thread after desktop startup.
+struct Backend {
     event_tx: EventSender,
     config: Arc<RwLock<ConfigStore>>,
     api: BiliApi,
@@ -729,7 +669,19 @@ async fn handle_commands(
     database: Arc<Database>,
     mock_messages_enabled: bool,
     log_filter: LogFilter,
-) {
+}
+
+async fn handle_commands(command_rx: mpsc::Receiver<UiCommand>, backend: Backend) {
+    let Backend {
+        event_tx,
+        config,
+        api,
+        tts_manager,
+        plugin_manager,
+        database,
+        mock_messages_enabled,
+        log_filter,
+    } = backend;
     let (switch_tx, switch_rx) = watch::channel((0, 0));
     let (room_tx, room_rx) = tokio_mpsc::unbounded_channel();
     let (login, login_rx) = watch::channel(Login::guest(api.clone()));
@@ -757,14 +709,6 @@ async fn handle_commands(
     ));
     while let Ok(command) = command_rx.recv() {
         match command {
-            UiCommand::OpenPlugin {
-                plugin_id,
-                plugin_path,
-            } => {
-                if let Err(e) = plugin_manager.lock().open_plugin(&plugin_id, &plugin_path) {
-                    error!("Failed to open plugin {} in browser: {}", plugin_id, e);
-                }
-            }
             UiCommand::Obs(command) => {
                 let _ = obs_tx.send(command);
             }
@@ -940,6 +884,12 @@ async fn handle_commands(
             UiCommand::ImportPlugin(github_url) => {
                 import_plugin(&config, &plugin_manager, &event_tx, github_url);
             }
+            UiCommand::OpenPlugin {
+                plugin_id,
+                plugin_path,
+            } => {
+                open_plugin(&plugin_manager, &plugin_id, &plugin_path);
+            }
             UiCommand::RemovePlugin {
                 plugin_id,
                 plugin_path,
@@ -950,10 +900,6 @@ async fn handle_commands(
                 max_danmu,
                 log_level,
             } => {
-                info!(
-                    "Updating advanced settings: max_danmu={}, log_level={}",
-                    max_danmu, log_level
-                );
                 update_advanced_settings(&config.write(), max_danmu, &log_level, &log_filter);
             }
             UiCommand::OpenDataFolder => {
@@ -1238,19 +1184,11 @@ fn refresh_plugins(
     plugin_manager: &parking_lot::Mutex<PluginManager>,
     event_tx: &EventSender,
 ) {
-    info!("Refreshing plugins list");
     let plugins_dir = config.read().data_dir().join("plugins");
-    info!("Plugins directory: {:?}", plugins_dir);
-
     let pm = plugin_manager.lock();
     pm.clear_plugins();
-    match pm.scan_plugins_dir(&plugins_dir) {
-        Ok(loaded) => info!("Refreshed plugins: {:?}", loaded),
-        Err(e) => warn!("Failed to scan plugins directory: {}", e),
-    }
-
+    scan_plugins(&pm, &plugins_dir);
     let plugins = plugin_list(&pm);
-    info!("Sending {} plugins to UI", plugins.len());
     let _ = event_tx.send(Event::PluginsRefreshed { plugins });
 }
 
@@ -1301,6 +1239,12 @@ fn import_plugin(
             }
         }
     });
+}
+
+fn open_plugin(manager: &parking_lot::Mutex<PluginManager>, id: &str, path: &Path) {
+    if let Err(e) = manager.lock().open_plugin(id, path) {
+        error!("Failed to open plugin {id} in browser: {e}");
+    }
 }
 
 fn remove_plugin(
