@@ -114,9 +114,9 @@ impl PluginWsServer {
                 tokio::select! {
                     result = listener.accept() => {
                         match result {
-                            Ok((stream, addr)) => {
+                            Ok((stream, peer)) => {
                                 let event_rx = event_tx.subscribe();
-                                tokio::spawn(handle_connection(stream, addr, event_rx));
+                                tokio::spawn(handle_connection(stream, peer, addr.port(), event_rx));
                             }
                             Err(e) => {
                                 log::error!("Failed to accept connection: {}", e);
@@ -152,6 +152,7 @@ impl Default for PluginWsServer {
 async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
+    server_port: u16,
     mut event_rx: broadcast::Receiver<PluginEvent>,
 ) {
     log::info!("New plugin connection from {}", addr);
@@ -172,7 +173,7 @@ async fn handle_connection(
     }));
 
     // Send welcome message
-    let welcome = WsServerMessage::Welcome { port: addr.port() };
+    let welcome = WsServerMessage::Welcome { port: server_port };
     if let Ok(msg) = serde_json::to_string(&welcome) {
         let _ = ws_sender.send(Message::Text(msg)).await;
     }

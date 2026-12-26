@@ -231,32 +231,32 @@ fn inject_script_into_html(html: &str) -> String {
     // Create inline script tag with the full script content
     let script_tag = format!("<script>\n{}\n</script>", JLIVER_API_JS);
 
-    // Try to inject after <head> tag
-    if let Some(pos) = html.to_lowercase().find("<head>") {
-        let insert_pos = pos + 6; // Length of "<head>"
-        let mut result = String::with_capacity(html.len() + script_tag.len() + 1);
-        result.push_str(&html[..insert_pos]);
-        result.push('\n');
-        result.push_str(&script_tag);
-        result.push_str(&html[insert_pos..]);
-        return result;
-    }
-
-    // Try to inject after <head ...> with attributes
-    let lower = html.to_lowercase();
-    if let Some(head_start) = lower.find("<head") {
-        if let Some(head_end) = lower[head_start..].find('>') {
-            let insert_pos = head_start + head_end + 1;
-            let mut result = String::with_capacity(html.len() + script_tag.len() + 1);
-            result.push_str(&html[..insert_pos]);
-            result.push('\n');
-            result.push_str(&script_tag);
-            result.push_str(&html[insert_pos..]);
-            return result;
+    // Tag names are ASCII. Unicode case conversion can change byte offsets
+    // before the tag, making those offsets invalid in the original document.
+    let lower = html.to_ascii_lowercase();
+    for (start, _) in lower.match_indices("<head") {
+        let tail = &html[start + "<head".len()..];
+        if !tail.starts_with('>') && !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Some(end) = tail.find('>') {
+            let (before, after) = html.split_at(start + "<head".len() + end + 1);
+            return format!("{before}\n{script_tag}{after}");
         }
     }
 
     // Fallback: inject at the beginning of the document
     log::warn!("Could not find <head> tag, injecting at beginning");
     format!("{}\n{}", script_tag, html)
+}
+
+#[test]
+fn injection_preserves_unicode_offsets_and_ignores_header_elements() {
+    for head in ["<HEAD>", "<Head lang=\"zh\">"] {
+        let prefix = format!("<!-- İ -->{head}");
+        let html = inject_script_into_html(&format!("{prefix}标题"));
+        assert!(html.starts_with(&format!("{prefix}\n<script>")));
+        assert!(html.ends_with("</script>标题"));
+    }
+    assert!(inject_script_into_html("<header>title</header>").starts_with("<script>"));
 }

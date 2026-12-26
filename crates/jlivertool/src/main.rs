@@ -275,6 +275,50 @@ fn mock_event(rng: &mut MockRng, sequence: u64) -> RoomEvent {
     }
 }
 
+// Start both listeners before sharing the manager with the command handler.
+// The command runtime keeps their tasks alive for the application lifetime.
+async fn start_plugin_servers(
+    manager: &mut PluginManager,
+    plugins_dir: PathBuf,
+    ws_port: u16,
+    http_port: u16,
+) -> Result<(u16, u16)> {
+    let ws = manager.start_ws_server_on_port(ws_port).await?;
+    match manager
+        .start_http_server_on_port(plugins_dir, http_port)
+        .await
+    {
+        Ok(http) => Ok((ws, http)),
+        Err(error) => {
+            manager.stop_ws_server().await;
+            Err(error)
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugin_startup_rolls_back_on_http_bind_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut manager = PluginManager::new();
+    let result = start_plugin_servers(
+        &mut manager,
+        dir.path().to_owned(),
+        0,
+        occupied.local_addr()?.port(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(manager.get_event_sender().is_none());
+    assert!(manager.http_port().is_none());
+
+    let (ws, http) = start_plugin_servers(&mut manager, dir.path().to_owned(), 0, 0).await?;
+    assert_eq!(manager.ws_server().unwrap().port(), ws);
+    assert_eq!(manager.http_port(), Some(http));
+    assert!(manager.get_event_sender().is_some());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     use jlivertool_core::update::install::{self, APPLY_UPDATE_FLAG, UPDATE_RESULT_FLAG};
     let arguments: Vec<_> = std::env::args_os().collect();
@@ -354,10 +398,10 @@ fn main() -> Result<()> {
 
     // Initialize plugin manager (note: plugins are loaded but webview windows
     // need to be created separately due to thread safety constraints)
-    let plugin_manager = Arc::new(parking_lot::Mutex::new(PluginManager::new()));
+    let mut plugin_manager = PluginManager::new();
     let plugins_dir = config.read().data_dir().join("plugins");
 
-    match plugin_manager.lock().scan_plugins_dir(&plugins_dir) {
+    match plugin_manager.scan_plugins_dir(&plugins_dir) {
         Ok(loaded) => {
             if !loaded.is_empty() {
                 info!("Loaded {} plugins: {:?}", loaded.len(), loaded);
@@ -369,7 +413,6 @@ fn main() -> Result<()> {
     }
     // Convert plugins to UI-compatible format
     let ui_plugins: Vec<PluginInfo> = plugin_manager
-        .lock()
         .get_plugins_with_paths()
         .into_iter()
         .map(|(meta, path)| PluginInfo {
@@ -390,89 +433,29 @@ fn main() -> Result<()> {
         (cfg.plugin_ws_port, cfg.plugin_http_port)
     };
 
-    let (ws_port, http_port, plugin_event_tx) = {
-        let plugin_manager_clone = plugin_manager.clone();
-        let plugins_dir_clone = plugins_dir.clone();
-        let (port_tx, port_rx) = std::sync::mpsc::channel::<
-            Option<(
-                u16,
-                u16,
-                tokio::sync::broadcast::Sender<jlivertool_plugin::PluginEvent>,
-            )>,
-        >();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("Failed to create tokio runtime for plugin WS server");
-
-            runtime.block_on(async move {
-                // Start the WebSocket server on configured port
-                let ws_result = {
-                    let mut pm = plugin_manager_clone.lock();
-                    pm.start_ws_server_on_port(configured_ws_port).await
-                };
-
-                let ws_port = match ws_result {
-                    Ok(port) => {
-                        info!("Plugin WebSocket server started on port {}", port);
-                        port
-                    }
-                    Err(e) => {
-                        error!("Failed to start plugin WebSocket server: {}", e);
-                        let _ = port_tx.send(None);
-                        return;
-                    }
-                };
-
-                // Start the HTTP server on configured port
-                let http_result = {
-                    let mut pm = plugin_manager_clone.lock();
-                    pm.start_http_server_on_port(plugins_dir_clone, configured_http_port)
-                        .await
-                };
-
-                let http_port = match http_result {
-                    Ok(port) => {
-                        info!("Plugin HTTP server started on port {}", port);
-                        port
-                    }
-                    Err(e) => {
-                        error!("Failed to start plugin HTTP server: {}", e);
-                        let _ = port_tx.send(None);
-                        return;
-                    }
-                };
-
-                // Get the event sender
-                let event_sender = {
-                    let pm = plugin_manager_clone.lock();
-                    pm.get_event_sender()
-                };
-
-                if let Some(sender) = event_sender {
-                    let _ = port_tx.send(Some((ws_port, http_port, sender)));
-                } else {
-                    let _ = port_tx.send(None);
-                }
-
-                // Keep the runtime alive to maintain the servers
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-                }
-            });
-        });
-        // Wait for the ports and event sender to be available
-        match port_rx.recv().unwrap_or(None) {
-            Some((ws_port, http_port, sender)) => (Some(ws_port), Some(http_port), Some(sender)),
-            None => (None, None, None),
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (ws_port, http_port) = match runtime.block_on(start_plugin_servers(
+        &mut plugin_manager,
+        plugins_dir,
+        configured_ws_port,
+        configured_http_port,
+    )) {
+        Ok((ws, http)) => {
+            info!("Plugin servers started on ports WS={ws}, HTTP={http}");
+            (Some(ws), Some(http))
+        }
+        Err(e) => {
+            error!("Failed to start plugin servers: {e}");
+            (None, None)
         }
     };
 
     // Create event sender with optional plugin broadcasting
     let event_sender = {
         let sender = EventSender::new(event_tx.clone(), has_events.clone());
-        if let Some(plugin_tx) = plugin_event_tx {
+        if let Some(plugin_tx) = plugin_manager.get_event_sender() {
             sender.with_plugin_sender(plugin_tx)
         } else {
             sender
@@ -511,14 +494,9 @@ fn main() -> Result<()> {
     let event_sender_clone = event_sender.clone();
     let config_clone = config.clone();
     let tts_clone = tts_manager.clone();
-    let plugin_manager_clone = plugin_manager.clone();
+    let plugin_manager = Arc::new(parking_lot::Mutex::new(plugin_manager));
     let db_clone_for_commands = database.clone();
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create tokio runtime");
-
         runtime.block_on(async move {
             tokio::spawn(app_log::maintain(logs_dir));
             handle_commands(
@@ -527,7 +505,7 @@ fn main() -> Result<()> {
                 config_clone,
                 api,
                 tts_clone,
-                plugin_manager_clone,
+                plugin_manager,
                 db_clone_for_commands,
                 mock_messages_enabled,
                 log_filter,
@@ -821,6 +799,14 @@ async fn handle_commands(
     ));
     while let Ok(command) = command_rx.recv() {
         match command {
+            UiCommand::OpenPlugin {
+                plugin_id,
+                plugin_path,
+            } => {
+                if let Err(e) = plugin_manager.lock().open_plugin(&plugin_id, &plugin_path) {
+                    error!("Failed to open plugin {} in browser: {}", plugin_id, e);
+                }
+            }
             UiCommand::Obs(command) => {
                 let _ = obs_tx.send(command);
             }

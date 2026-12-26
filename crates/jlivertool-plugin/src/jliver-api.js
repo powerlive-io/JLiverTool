@@ -23,24 +23,41 @@
     const pendingRequests = new Map();
     const eventCallbacks = new Map();
 
+    // Serialized event types omit the underscores in PluginEvent::channel().
+    const channelAliases = new Map([
+        'new_danmu', 'new_gift', 'new_guard', 'new_superchat', 'new_interact',
+        'update_room', 'update_online', 'live_start', 'live_end'
+    ].map(channel => [channel.replace(/_/g, ''), channel]));
+
+    function normalizeChannel(channel) {
+        const lower = channel.toLowerCase();
+        return channelAliases.get(lower) || lower;
+    }
+
     // Connect to WebSocket server
     function connect() {
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
             return;
         }
 
-        ws = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+        const socket = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+        ws = socket;
 
-        ws.onopen = function() {
+        socket.onopen = function() {
+            if (ws !== socket) return;
             console.log('JLiverTool: Connected to plugin server');
             reconnectDelay = INITIAL_RECONNECT_DELAY;
-            if (reconnectTimer) {
-                clearTimeout(reconnectTimer);
-                reconnectTimer = null;
+            // Inline plugins can make requests before the handshake completes.
+            for (const pending of pendingRequests.values()) {
+                if (pending.message) {
+                    socket.send(pending.message);
+                    pending.message = null;
+                }
             }
         };
 
-        ws.onmessage = function(event) {
+        socket.onmessage = function(event) {
+            if (ws !== socket) return;
             try {
                 const msg = JSON.parse(event.data);
                 handleMessage(msg);
@@ -49,25 +66,29 @@
             }
         };
 
-        ws.onclose = function() {
+        socket.onclose = function() {
+            if (ws !== socket) return;
+            ws = null;
+            rejectPendingRequests();
             console.log('JLiverTool: Disconnected from plugin server');
             scheduleReconnect();
         };
 
-        ws.onerror = function(error) {
+        socket.onerror = function(error) {
+            if (ws !== socket) return;
             console.error('JLiverTool: WebSocket error', error);
         };
     }
 
     function scheduleReconnect() {
-        if (!reconnectTimer) {
-            const delay = reconnectDelay;
-            reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
-            reconnectTimer = setTimeout(function() {
-                reconnectTimer = null;
-                connect();
-            }, delay);
-        }
+        if (reconnectTimer !== null) return;
+        const timer = setTimeout(function() {
+            if (reconnectTimer !== timer) return;
+            reconnectTimer = null;
+            connect();
+        }, reconnectDelay);
+        reconnectTimer = timer;
+        reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
     }
 
     function handleMessage(msg) {
@@ -78,7 +99,7 @@
 
             case 'Event':
                 // Dispatch event to registered callbacks
-                const eventType = msg.Event.type.toLowerCase();
+                const eventType = normalizeChannel(msg.Event.type);
                 const callbacks = eventCallbacks.get(eventType) || [];
                 const allCallbacks = eventCallbacks.get('*') || [];
 
@@ -92,26 +113,18 @@
                 break;
 
             case 'Response':
-                // Resolve pending request
-                const resolver = pendingRequests.get(msg.id);
-                if (resolver) {
+            case 'Error': {
+                const pending = pendingRequests.get(msg.id);
+                if (pending) {
                     pendingRequests.delete(msg.id);
-                    resolver.resolve(msg.data);
-                }
-                break;
-
-            case 'Error':
-                // Reject pending request or log error
-                if (msg.id) {
-                    const resolver = pendingRequests.get(msg.id);
-                    if (resolver) {
-                        pendingRequests.delete(msg.id);
-                        resolver.reject(new Error(msg.message));
-                    }
-                } else {
+                    clearTimeout(pending.timer);
+                    if (msg.type === 'Response') pending.resolve(msg.data);
+                    else pending.reject(new Error(msg.message));
+                } else if (!msg.id && msg.type === 'Error') {
                     console.error('JLiverTool: Server error', msg.message);
                 }
                 break;
+            }
         }
     }
 
@@ -123,50 +136,54 @@
         }
     }
 
+    function rejectPendingRequests() {
+        // Never replay a request (e.g. openUrl) on a replacement connection.
+        for (const pending of pendingRequests.values()) {
+            clearTimeout(pending.timer);
+            pending.reject(new Error('WebSocket disconnected'));
+        }
+        pendingRequests.clear();
+    }
+
     function request(method, params) {
         return new Promise((resolve, reject) => {
+            if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+                reject(new Error('WebSocket not connected'));
+                return;
+            }
             const id = String(++requestId);
-            pendingRequests.set(id, { resolve, reject });
-
-            sendMessage({
-                type: 'Request',
-                id: id,
-                method: method,
-                params: params || {}
-            });
-
-            // Timeout after 30 seconds
-            setTimeout(() => {
-                if (pendingRequests.has(id)) {
-                    pendingRequests.delete(id);
-                    reject(new Error('Request timeout'));
-                }
+            const message = JSON.stringify({ type: 'Request', id, method, params: params || {} });
+            const connected = ws.readyState === WebSocket.OPEN;
+            if (connected) ws.send(message);
+            const timer = setTimeout(() => {
+                pendingRequests.delete(id);
+                reject(new Error('Request timeout'));
             }, 30000);
+            pendingRequests.set(id, { resolve, reject, timer, message: connected ? null : message });
         });
     }
 
     // Public API
     window.jliverAPI = {
         // Register event callback
-        // Channels: 'new_danmu', 'new_gift', 'new_guard', 'new_superchat',
-        //           'new_interact', 'update_room', 'update_online', 'live_start', 'live_end'
+        // Accept channel names (new_gift) or serialized event types (NewGift).
         // Use '*' to receive all events
         register: function(channel, callback) {
-            const channelLower = channel.toLowerCase();
-            if (!eventCallbacks.has(channelLower)) {
-                eventCallbacks.set(channelLower, []);
+            const name = normalizeChannel(channel);
+            if (!eventCallbacks.has(name)) {
+                eventCallbacks.set(name, []);
             }
-            eventCallbacks.get(channelLower).push(callback);
+            eventCallbacks.get(name).push(callback);
 
             // Subscribe on server
             sendMessage({
                 type: 'Subscribe',
-                channels: [channelLower]
+                channels: [name]
             });
 
             // Return unregister function
             return function unregister() {
-                const callbacks = eventCallbacks.get(channelLower);
+                const callbacks = eventCallbacks.get(name);
                 if (callbacks) {
                     const idx = callbacks.indexOf(callback);
                     if (idx >= 0) {
@@ -188,15 +205,21 @@
 
         // Connection status
         isConnected: function() {
-            return ws && ws.readyState === WebSocket.OPEN;
+            return ws?.readyState === WebSocket.OPEN;
         },
 
         // Reconnect manually
         reconnect: function() {
             reconnectDelay = INITIAL_RECONNECT_DELAY;
-            if (ws) {
-                ws.close();
+            if (reconnectTimer !== null) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
             }
+            // Retire the old socket before close() can trigger its handlers.
+            const previous = ws;
+            ws = null;
+            rejectPendingRequests();
+            previous?.close();
             connect();
         }
     };

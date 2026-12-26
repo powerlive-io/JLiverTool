@@ -34,8 +34,8 @@ fn assert_original(manager: &PluginManager, path: &Path) {
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
-// Serve both the Contents API and raw downloads on loopback. The last file
-// is nested, so a failure there follows a complete-looking meta/index pair.
+// GitHub's version uses a different entry from the installed index.html.
+// The last file is nested, so a failure there follows a complete-looking meta/index pair.
 async fn stage(
     manager: &PluginManager,
     root: &Path,
@@ -51,7 +51,7 @@ async fn stage(
         })
     };
     let listing = json!([
-        file("meta.json"), file("index.html"),
+        file("meta.json"), file("overlay.html"),
         {"name":"assets", "type":"dir", "path":"demo/assets"}
     ]);
     let assets = json!([file("style.css")]);
@@ -65,7 +65,7 @@ async fn stage(
             get(async move || Json(assets)),
         )
         .route("/meta.json", get(async move || meta))
-        .route("/index.html", get(async || "updated"))
+        .route("/overlay.html", get(async || "updated"))
         .route("/style.css", get(async move || (asset_status, "body {}")));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let snapshot = manager.plugins.read().unwrap().values().cloned().collect();
@@ -85,11 +85,83 @@ async fn update(manager: &PluginManager, root: &Path) -> StagedPlugin {
     stage(
         manager,
         root,
-        metadata("demo", "2", "index.html"),
+        metadata("demo", "2", "overlay.html"),
         StatusCode::OK,
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn local_nested_entry_url_serves_html_with_the_api_before_plugin_scripts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().to_owned();
+    let path = dir.join("demo #1");
+    fs::create_dir_all(path.join("pages"))?;
+    fs::write(
+        path.join("meta.json"),
+        metadata("different-id", "1", "./pages/overlay %23.html"),
+    )?;
+    fs::write(
+        path.join("pages/overlay %23.html"),
+        r#"<head><script src="plugin.js"></script></head>"#,
+    )?;
+    let mut manager = PluginManager::new();
+    assert_eq!(manager.scan_plugins_dir(&dir)?, ["different-id"]);
+    let http = manager.start_http_server(dir).await?;
+    assert!(manager.plugin_url("different-id", &path).is_err());
+    let ws = manager.start_ws_server().await?;
+    use futures::StreamExt;
+    let (mut client, _) = tokio_tungstenite::connect_async(manager.ws_url().unwrap()).await?;
+    let welcome = client.next().await.unwrap()?.into_text()?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&welcome)?,
+        json!({"type": "Welcome", "port": ws})
+    );
+    let url = manager.plugin_url("different-id", &path)?;
+    assert_eq!(
+        url.as_str(),
+        format!("http://127.0.0.1:{http}/demo%20%231/pages/overlay%20%2523.html?ws_port={ws}")
+    );
+
+    let html = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let (before_plugin, _) = html.split_once(r#"<script src="plugin.js">"#).unwrap();
+    assert!(before_plugin.contains(include_str!("../jliver-api.js")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_tracks_the_declared_entry_across_github_update_refresh_and_removal() {
+    let (root, mut manager, path) = installed();
+    let dir = root.path().to_owned();
+    let http = manager.start_http_server(dir.clone()).await.unwrap();
+    let ws = manager.start_ws_server().await.unwrap();
+    assert_eq!(
+        manager.plugin_url("demo", &path).unwrap().path(),
+        "/demo/index.html"
+    );
+    let staged = update(&manager, &dir).await;
+    manager.install_plugin(staged).unwrap();
+    assert!(!path.join("index.html").exists());
+    let url = manager.plugin_url("demo", &path).unwrap();
+    assert_eq!(
+        url.as_str(),
+        format!("http://127.0.0.1:{http}/demo/overlay.html?ws_port={ws}")
+    );
+    manager.clear_plugins();
+    manager.scan_plugins_dir(&dir).unwrap();
+    assert_eq!(manager.plugin_url("demo", &path).unwrap(), url);
+    assert!(manager.plugin_url("demo", &dir.join("other")).is_err());
+    manager.remove_plugin("demo", &path).unwrap();
+    assert!(manager.plugin_url("demo", &path).is_err());
 }
 
 #[tokio::test]
@@ -98,7 +170,7 @@ async fn failed_nested_file_preserves_live_plugin_and_cleans_workspace() {
     let error = stage(
         &manager,
         root.path(),
-        metadata("demo", "2", "index.html"),
+        metadata("demo", "2", "overlay.html"),
         StatusCode::NOT_FOUND,
     )
     .await
@@ -113,9 +185,10 @@ async fn invalid_metadata_or_index_never_reaches_install() {
     let (root, manager, path) = installed();
     for meta in [
         "not json".into(),
-        metadata(" ", "2", "index.html"),
+        metadata(" ", "2", "overlay.html"),
         metadata("demo", "2", "missing.html"),
         metadata("demo", "2", "assets"),
+        metadata("demo", "2", "assets/../overlay.html"),
         metadata("demo", "2", "../../demo/index.html"),
         metadata("demo", "2", path.join("index.html").to_str().unwrap()),
     ] {
@@ -139,7 +212,7 @@ async fn unrelated_destination_or_duplicate_id_is_not_replaced() {
     let other = stage(
         &manager,
         root.path(),
-        metadata("other", "2", "index.html"),
+        metadata("other", "2", "overlay.html"),
         StatusCode::OK,
     )
     .await
@@ -218,7 +291,7 @@ async fn reimport_repairs_a_missing_directory_but_not_an_unrelated_replacement()
     assert_eq!(manager.install_plugin(staged).unwrap(), "demo");
     assert_eq!(manager.get_plugin("demo").unwrap().meta.version, "2");
     assert_eq!(
-        fs::read_to_string(path.join("index.html")).unwrap(),
+        fs::read_to_string(path.join("overlay.html")).unwrap(),
         "updated"
     );
 }
