@@ -491,7 +491,7 @@ impl Database {
                     sender: Sender {
                         uid: row.get::<_, i64>(2)? as u64,
                         uname: row.get(3)?,
-                        face: row.get(4)?,
+                        face: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                         medal_info: MedalInfo::default(),
                     },
                     num: row.get::<_, i64>(5)? as u32,
@@ -532,8 +532,12 @@ impl Database {
                     price: row.get::<_, i64>(8)? as u64,
                     start_time: row.get(9)?,
                     end_time: row.get(10)?,
-                    background_color: row.get(11)?,
-                    background_bottom_color: row.get(12)?,
+                    background_color: row
+                        .get::<_, Option<String>>(11)?
+                        .unwrap_or_else(|| SuperChatMessage::DEFAULT_BACKGROUND.into()),
+                    background_bottom_color: row
+                        .get::<_, Option<String>>(12)?
+                        .unwrap_or_else(|| SuperChatMessage::DEFAULT_BOTTOM.into()),
                     timestamp: row.get(13)?,
                     archived: row.get::<_, i64>(14)? != 0,
                 })
@@ -615,7 +619,7 @@ impl Database {
         Ok(danmus)
     }
 
-    /// Get danmus by user UID with timestamp
+    /// Newest first, breaking ties by insertion order as in room history.
     pub fn get_danmus_by_user(
         &self,
         room_id: u64,
@@ -627,7 +631,7 @@ impl Database {
             "SELECT content, timestamp
              FROM danmus
              WHERE room_id = ?1 AND sender_uid = ?2
-             ORDER BY timestamp DESC
+             ORDER BY timestamp DESC, id DESC
              LIMIT ?3",
         )?;
 
@@ -1348,6 +1352,24 @@ mod tests {
     }
 
     #[test]
+    fn nullable_record_fields_do_not_prevent_panel_restore() -> Result<()> {
+        let db = Database::in_memory()?;
+        db.conn.lock().execute_batch(
+            "INSERT INTO guards (id, room_id, sender_uid, sender_uname, num, unit,
+                                 guard_level, price, timestamp)
+             VALUES ('a', 1, 7, 'viewer', 1, '月', 3, 1000, 10);
+             INSERT INTO superchats (id, room_id, sender_uid, sender_uname, message,
+                                     price, start_time, end_time, timestamp)
+             VALUES ('b', 1, 7, 'viewer', 'hi', 30, 10, 70, 10);",
+        )?;
+        assert!(db.get_recent_guards(1, 10)?[0].sender.face.is_empty());
+        let scs = db.get_recent_superchats(1, 10)?;
+        assert_eq!(scs[0].background_color, "#EDF5FF");
+        assert_eq!(scs[0].background_bottom_color, "#2A60B2");
+        Ok(())
+    }
+
+    #[test]
     fn gifts_and_superchats_restore_the_same_sender_medal() -> Result<()> {
         let db = Database::in_memory()?;
         let mut body = serde_json::json!({"data": {
@@ -1398,6 +1420,10 @@ mod tests {
         };
         assert_eq!(contents(10)?, ["cutoff", "a", "b", "c"]);
         assert_eq!(contents(2)?, ["b", "c"]);
+        assert_eq!(
+            db.get_danmus_by_user(1, 7, 2)?,
+            [("c".into(), 11), ("b".into(), 11)]
+        );
         assert!(contents(0)?.is_empty());
 
         assert!(db.get_danmu_history(1, 10, 2, empty)?.is_empty());

@@ -843,6 +843,9 @@ pub struct SuperChatMessage {
 }
 
 impl SuperChatMessage {
+    pub(crate) const DEFAULT_BACKGROUND: &'static str = "#EDF5FF";
+    pub(crate) const DEFAULT_BOTTOM: &'static str = "#2A60B2";
+
     /// Parse a superchat message from raw WebSocket body
     pub fn from_raw(body: &Value, room_id: u64) -> Option<Self> {
         let data = body.get("data")?;
@@ -863,12 +866,12 @@ impl SuperChatMessage {
         let background_color = data
             .get("background_color")
             .and_then(|v| v.as_str())
-            .unwrap_or("#EDF5FF")
+            .unwrap_or(Self::DEFAULT_BACKGROUND)
             .to_string();
         let background_bottom_color = data
             .get("background_bottom_color")
             .and_then(|v| v.as_str())
-            .unwrap_or("#2A60B2")
+            .unwrap_or(Self::DEFAULT_BOTTOM)
             .to_string();
 
         Some(Self {
