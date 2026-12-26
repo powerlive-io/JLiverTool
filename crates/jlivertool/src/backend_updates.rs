@@ -1,12 +1,54 @@
 //! Startup and manual update checks share the command runtime and result mapping.
 
 use super::EventSender;
+use jlivertool_core::update::install::{acknowledge_startup, read_outcome, UPDATE_RESULT_FLAG};
 use jlivertool_core::{events::Event, update};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tracing::{error, warn};
+use tracing::{error, info, warn};
+
+/// An update is only acknowledged after the main window has opened, even
+/// when the helper rolled back to the previous build.
+pub(super) struct PendingStartup {
+    path: PathBuf,
+    version: String,
+    pub(super) failed: bool,
+}
+
+impl PendingStartup {
+    pub(super) fn read(arguments: &[OsString], events: &EventSender) -> Option<Self> {
+        let index = arguments.iter().position(|arg| arg == UPDATE_RESULT_FLAG)?;
+        let path = PathBuf::from(arguments.get(index + 1)?);
+        let outcome = read_outcome(&path)
+            .inspect_err(|error| warn!("Failed to read update outcome: {error:#}"))
+            .ok()?;
+        let failed = outcome.error.is_some();
+        if let Some(error) = outcome.error {
+            let _ = events.send(Event::UpdateInstallFailed {
+                version: outcome.version.clone(),
+                release_url: outcome.release_url,
+                error,
+            });
+        }
+        Some(Self {
+            path,
+            version: outcome.version,
+            failed,
+        })
+    }
+
+    pub(super) fn acknowledge(self) {
+        if let Err(error) = acknowledge_startup(&self.path) {
+            warn!("Failed to acknowledge application startup: {error:#}");
+        } else if !self.failed {
+            info!("Update installed successfully: v{}", self.version);
+        }
+    }
+}
 
 pub(super) enum Check {
     Startup,
@@ -76,6 +118,32 @@ pub(super) fn install(update_running: &Arc<AtomicBool>, events: &EventSender, ve
             }
         }
     });
+}
+
+#[test]
+fn rollback_notifies_the_ui_but_waits_for_window_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcome.json");
+    let ack = dir.path().join("ack");
+    std::fs::write(
+        &path,
+        r#"{"version":"4.0.0","release_url":"https://example.com","error":"rollback"}"#,
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pending = Arc::new(AtomicBool::new(false));
+    let events = EventSender::new(tx, pending.clone());
+    let args = [UPDATE_RESULT_FLAG.into(), path.into_os_string()];
+    let update = PendingStartup::read(&args, &events).unwrap();
+    assert!(update.failed);
+    assert!(pending.load(Ordering::Relaxed));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::UpdateInstallFailed { error, .. }) if error == "rollback"
+    ));
+    assert!(!ack.exists());
+    update.acknowledge();
+    assert!(ack.is_file());
 }
 
 #[test]

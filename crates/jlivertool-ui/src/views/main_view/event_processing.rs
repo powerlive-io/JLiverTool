@@ -411,26 +411,10 @@ impl MainView {
                     self.finish_user_info(uid, request_id, result, cx);
                 }
                 Event::PluginsRefreshed { plugins } => {
-                    let ui_plugins: Vec<crate::views::setting_view::PluginInfo> = plugins
-                        .into_iter()
-                        .map(|p| crate::views::setting_view::PluginInfo {
-                            id: p.id,
-                            name: p.name,
-                            author: p.author,
-                            desc: p.desc,
-                            version: p.version,
-                            enabled: true,
-                            path: p.path,
-                        })
-                        .collect();
-                    self.set_plugins(ui_plugins, cx);
+                    self.set_plugins(plugins.into_iter().map(Into::into).collect(), cx);
                 }
-                Event::PluginImportResult { success, message } => {
+                Event::PluginImportResult { message, .. } => {
                     self.set_plugin_import_status(Some(message), cx);
-                    // Clear status after 5 seconds
-                    if success {
-                        // Status will be cleared when user starts typing a new URL
-                    }
                 }
                 Event::UpdateInstallProgress(progress) => {
                     self.update_dialog

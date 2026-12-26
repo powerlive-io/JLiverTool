@@ -70,6 +70,20 @@ pub struct PluginInfo {
     pub path: std::path::PathBuf,
 }
 
+impl From<jlivertool_core::events::PluginInfoEvent> for PluginInfo {
+    fn from(plugin: jlivertool_core::events::PluginInfoEvent) -> Self {
+        Self {
+            id: plugin.id,
+            name: plugin.name,
+            author: plugin.author,
+            desc: plugin.desc,
+            version: plugin.version,
+            enabled: true,
+            path: plugin.path,
+        }
+    }
+}
+
 /// Settings view state
 pub struct SettingView {
     // Settings data
