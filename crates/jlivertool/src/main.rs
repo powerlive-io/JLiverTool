@@ -5,6 +5,7 @@
 // Hide console window on Windows in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backend_updates;
 #[cfg(test)]
 mod live_stress;
 mod qr_login;
@@ -284,7 +285,7 @@ fn main() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Missing update manifest"))?;
         return install::apply_update(std::path::Path::new(manifest));
     }
-    let mock_messages_enabled = std::env::args().any(|arg| arg == MOCK_MESSAGES_FLAG);
+    let mock_messages_enabled = arguments.iter().any(|arg| arg == MOCK_MESSAGES_FLAG);
     // Get data directory and initialize logging
     let data_dir = get_data_dir();
     std::fs::create_dir_all(&data_dir)?;
@@ -491,21 +492,23 @@ fn main() -> Result<()> {
     let database = Arc::new(Database::new(&db_path)?);
     info!("Database initialized at {:?}", db_path);
 
-    // Initialize TTS manager
+    // Publish settings before any background check or room event can reach the UI.
     let tts_manager = Arc::new(TtsManager::new());
-    {
-        let config_read = config.read();
-        let cfg = config_read.get_config();
-        let profile = cfg.tts_provider.profile_key().and_then(|k| config_read.get(k));
-        tts_manager.set_source(cfg.tts_provider, profile.unwrap_or_default());
-        tts_manager.set_enabled(TtsEnabled {
-            danmu: cfg.tts_enabled,
-            gift: cfg.tts_gift_enabled,
-            superchat: cfg.tts_sc_enabled,
-        });
-        tts_manager.set_volume(cfg.tts_volume);
-    }
-    info!("TTS manager initialized");
+    let settings = config.read().get_config();
+    let auto_check = settings.auto_update_check && !update_failed;
+    let profile = settings
+        .tts_provider
+        .profile_key()
+        .and_then(|key| config.read().get(key));
+    tts_manager.set_source(settings.tts_provider, profile.unwrap_or_default());
+    tts_manager.set_enabled(TtsEnabled {
+        danmu: settings.tts_enabled,
+        gift: settings.tts_gift_enabled,
+        superchat: settings.tts_sc_enabled,
+    });
+    tts_manager.set_volume(settings.tts_volume);
+    jlivertool_ui::set_theme(&settings.theme);
+    let _ = event_sender.send(initial_settings(settings));
 
     // Start command handler in separate thread
     let event_sender_clone = event_sender.clone();
@@ -521,6 +524,9 @@ fn main() -> Result<()> {
 
         runtime.block_on(async move {
             tokio::spawn(app_log::maintain(logs_dir));
+            if auto_check {
+                backend_updates::check(event_sender_clone.clone(), backend_updates::Check::Startup);
+            }
             handle_commands(
                 command_rx,
                 event_sender_clone,
@@ -535,64 +541,6 @@ fn main() -> Result<()> {
             .await;
         });
     });
-
-    // Send initial config to UI
-    {
-        let config_read = config.read();
-        let cfg = config_read.get_config();
-
-        // Set initial theme
-        jlivertool_ui::set_theme(&cfg.theme);
-
-        let _ = event_sender.send(Event::ConfigLoaded {
-            always_on_top: cfg.always_on_top,
-            guard_effect: cfg.guard_effect,
-            level_effect: cfg.level_effect,
-            opacity: cfg.opacity,
-            lite_mode: cfg.lite_mode,
-            medal_display: cfg.medal_display,
-            interact_display: cfg.interact_display,
-            gift_display: cfg.gift_display,
-            theme: cfg.theme.clone(),
-            font_size: cfg.font_size,
-            tts_enabled: cfg.tts_enabled,
-            tts_gift_enabled: cfg.tts_gift_enabled,
-            tts_sc_enabled: cfg.tts_sc_enabled,
-            tts_volume: cfg.tts_volume,
-            max_danmu_count: cfg.max_danmu_count,
-            log_level: cfg.log_level.clone(),
-            auto_update_check: cfg.auto_update_check,
-        });
-
-        // Auto-check for updates on startup if enabled
-        if cfg.auto_update_check && !update_failed {
-            let event_tx = event_sender.clone();
-            let current_version = env!("CARGO_PKG_VERSION").to_string();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("Failed to create tokio runtime");
-
-                runtime.block_on(async move {
-                    match jlivertool_core::check_for_update(&current_version).await {
-                        Ok(update_info) => {
-                            let _ = event_tx.send(Event::UpdateCheckResult {
-                                has_update: update_info.has_update,
-                                current_version: update_info.current_version,
-                                latest_version: update_info.latest_version,
-                                release_url: update_info.release_url,
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!("Auto update check failed: {}", e);
-                        }
-                    }
-                });
-            });
-        }
-    }
 
     // Run UI on main thread with tray support
     // Tray icon is now initialized inside the GPUI event loop to avoid conflicts
@@ -617,6 +565,28 @@ fn main() -> Result<()> {
     );
 
     Ok(())
+}
+
+fn initial_settings(cfg: jlivertool_core::config::Config) -> Event {
+    Event::ConfigLoaded {
+        always_on_top: cfg.always_on_top,
+        guard_effect: cfg.guard_effect,
+        level_effect: cfg.level_effect,
+        opacity: cfg.opacity,
+        lite_mode: cfg.lite_mode,
+        medal_display: cfg.medal_display,
+        interact_display: cfg.interact_display,
+        gift_display: cfg.gift_display,
+        theme: cfg.theme,
+        font_size: cfg.font_size,
+        tts_enabled: cfg.tts_enabled,
+        tts_gift_enabled: cfg.tts_gift_enabled,
+        tts_sc_enabled: cfg.tts_sc_enabled,
+        tts_volume: cfg.tts_volume,
+        max_danmu_count: cfg.max_danmu_count,
+        log_level: cfg.log_level,
+        auto_update_check: cfg.auto_update_check,
+    }
 }
 
 /// One watch value binds the incarnation, HTTP credentials and socket identity.
@@ -1004,10 +974,12 @@ async fn handle_commands(
                 open_data_folder(&config);
             }
             UiCommand::CheckForUpdate => {
-                check_for_update(&update_running, &event_tx);
+                if !update_running.load(Ordering::Acquire) {
+                    backend_updates::check(event_tx.clone(), backend_updates::Check::Manual);
+                }
             }
             UiCommand::DownloadAndInstallUpdate { version } => {
-                install_update(&update_running, &event_tx, version);
+                backend_updates::install(&update_running, &event_tx, version);
             }
             UiCommand::UpdateAutoUpdateCheck(enabled) => {
                 set_auto_update_check(&config, enabled);
@@ -1385,67 +1357,6 @@ fn set_auto_update_check(config: &RwLock<ConfigStore>, enabled: bool) {
         "auto_update_check",
         config.write().set("auto_update_check", enabled),
     );
-}
-
-fn check_for_update(update_running: &AtomicBool, event_tx: &EventSender) {
-    if update_running.load(Ordering::Acquire) {
-        return;
-    }
-    info!("Checking for updates...");
-    let event_tx = event_tx.clone();
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
-    tokio::spawn(async move {
-        let event = match jlivertool_core::check_for_update(&current_version).await {
-            Ok(update_info) => Event::UpdateCheckResult {
-                has_update: update_info.has_update,
-                current_version: update_info.current_version,
-                latest_version: update_info.latest_version,
-                release_url: update_info.release_url,
-                error: None,
-            },
-            Err(e) => Event::UpdateCheckResult {
-                has_update: false,
-                current_version,
-                latest_version: String::new(),
-                release_url: String::new(),
-                error: Some(e.to_string()),
-            },
-        };
-        let _ = event_tx.send(event);
-    });
-}
-
-fn install_update(update_running: &Arc<AtomicBool>, event_tx: &EventSender, version: String) {
-    if update_running.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let running = update_running.clone();
-    let event_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let result = async {
-            let prepared = jlivertool_core::update::install::prepare_update(&version, |progress| {
-                let _ = event_tx.send(Event::UpdateInstallProgress(progress));
-            })
-            .await?;
-            tokio::task::spawn_blocking(move || prepared.launch()).await??;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                let _ = event_tx.send(Event::UpdateReadyToRestart);
-            }
-            Err(error) => {
-                error!("Update failed: {error:#}");
-                running.store(false, Ordering::Release);
-                let _ = event_tx.send(Event::UpdateInstallFailed {
-                    version,
-                    release_url: String::new(),
-                    error: format!("{error:#}"),
-                });
-            }
-        }
-    });
 }
 
 /// Handle incoming WebSocket message
