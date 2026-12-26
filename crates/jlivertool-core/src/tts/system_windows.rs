@@ -10,8 +10,17 @@ use windows::Win32::System::Com::{
 
 /// Windows system TTS using SAPI
 pub struct SystemTts {
+    // Fields drop in declaration order: release the interface before COM.
     voice: ISpVoice,
-    com_initialized: bool,
+    _apartment: Option<ComApartment>,
+}
+
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 
 impl SystemTts {
@@ -20,21 +29,20 @@ impl SystemTts {
         unsafe {
             // Initialize COM for this thread
             let com_result = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let com_initialized = com_result.is_ok();
-
-            if !com_initialized {
+            // Both S_OK and S_FALSE must be balanced, including on early return.
+            let apartment = if com_result.is_ok() {
+                Some(ComApartment)
+            } else {
                 // COM might already be initialized, which is fine
                 debug!("COM initialization returned: {:?}", com_result);
-            }
+                None
+            };
 
             // Create SpVoice instance
             let voice: ISpVoice = match CoCreateInstance(&SpVoice, None, CLSCTX_ALL) {
                 Ok(v) => v,
                 Err(e) => {
                     error!("Failed to create SpVoice: {:?}", e);
-                    if com_initialized {
-                        CoUninitialize();
-                    }
                     return None;
                 }
             };
@@ -43,7 +51,7 @@ impl SystemTts {
 
             Some(Self {
                 voice,
-                com_initialized,
+                _apartment: apartment,
             })
         }
     }
@@ -92,14 +100,6 @@ impl SystemTts {
 
 impl Drop for SystemTts {
     fn drop(&mut self) {
-        // Stop any ongoing speech
         self.stop();
-
-        // Uninitialize COM if we initialized it
-        if self.com_initialized {
-            unsafe {
-                CoUninitialize();
-            }
-        }
     }
 }

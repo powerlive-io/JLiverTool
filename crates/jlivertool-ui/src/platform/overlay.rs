@@ -20,23 +20,13 @@ pub(crate) fn configure(window: &Window) -> anyhow::Result<()> {
     use cocoa::appkit::NSWindowStyleMask;
     use objc::{
         msg_send,
-        runtime::{Object, NO, YES},
+        runtime::{NO, YES},
         sel, sel_impl,
     };
-    use raw_window_handle::RawWindowHandle;
 
-    let Some(handle) = super::native_window_handle(window)? else {
-        return Ok(());
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        anyhow::bail!("not an AppKit window handle");
-    };
     // GPUI creates a nonactivating NSPanel for PopUp, but with a titled
     // window mask. Keep its popup level and all-Spaces behavior, not its chrome.
-    unsafe {
-        let view = handle.ns_view.as_ptr() as *mut Object;
-        let panel: *mut Object = msg_send![view, window];
-        anyhow::ensure!(!panel.is_null(), "missing native overlay panel");
+    super::macos::with_ns_window(window, |panel| unsafe {
         let style: cocoa::foundation::NSUInteger = msg_send![panel, styleMask];
         let chrome = NSWindowStyleMask::NSTitledWindowMask
             | NSWindowStyleMask::NSFullSizeContentViewWindowMask;
@@ -45,8 +35,8 @@ pub(crate) fn configure(window: &Window) -> anyhow::Result<()> {
         let _: () = msg_send![panel, setHidesOnDeactivate: NO];
         let _: () = msg_send![panel, setCanHide: NO];
         let _: () = msg_send![panel, setIgnoresMouseEvents: YES];
-    }
-    Ok(())
+    })
+    .map(|_| ())
 }
 
 #[cfg(target_os = "linux")]

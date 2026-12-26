@@ -19,180 +19,102 @@ fn native_window_handle(
 #[cfg(target_os = "macos")]
 mod macos {
     use gpui::Window;
-    use raw_window_handle::HasWindowHandle;
+    use objc::runtime::{Object, BOOL, NO, YES};
+    use objc::{msg_send, sel, sel_impl};
+    use raw_window_handle::RawWindowHandle;
 
     /// Window level constants for macOS
     const NS_NORMAL_WINDOW_LEVEL: i64 = 0;
     const NS_FLOATING_WINDOW_LEVEL: i64 = 3; // NSFloatingWindowLevel
 
+    pub(super) fn with_ns_window<T>(
+        window: &Window,
+        action: impl FnOnce(&Object) -> T,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(handle) = super::native_window_handle(window)? else {
+            return Ok(None);
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            anyhow::bail!("Not an AppKit window handle");
+        };
+
+        // AppKit lends us the view's window. Keep the view handle in scope
+        // and restrict the window borrow to this synchronous callback.
+        let view = appkit.ns_view.as_ptr().cast::<Object>();
+        let ns_window: *mut Object = unsafe { msg_send![view, window] };
+        let Some(ns_window) = (unsafe { ns_window.as_ref() }) else {
+            anyhow::bail!("Failed to get NSWindow from NSView");
+        };
+        Ok(Some(action(ns_window)))
+    }
+
+    fn update_ns_window(window: &Window, action: impl FnOnce(&Object)) {
+        match with_ns_window(window, action) {
+            Ok(Some(())) => {}
+            Ok(None) => tracing::warn!("Failed to get window handle: NotSupported"),
+            Err(error) => tracing::warn!("{error}"),
+        }
+    }
+
     /// Set the window to always on top or normal level
     pub fn set_window_always_on_top(window: &Window, always_on_top: bool) {
-        use objc::runtime::Object;
-        use objc::{msg_send, sel, sel_impl};
-
-        // Use HasWindowHandle trait to get the raw window handle
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("Failed to get window handle: {:?}", e);
-                return;
-            }
-        };
-
-        let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() else {
-            tracing::warn!("Not an AppKit window handle");
-            return;
-        };
-
-        let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
-
-        unsafe {
-            // Get NSWindow from NSView
-            let ns_window: *mut Object = msg_send![ns_view, window];
-            if ns_window.is_null() {
-                tracing::warn!("Failed to get NSWindow from NSView");
-                return;
-            }
-
-            // Set window level
+        update_ns_window(window, |ns_window| unsafe {
             let level = if always_on_top {
                 NS_FLOATING_WINDOW_LEVEL
             } else {
                 NS_NORMAL_WINDOW_LEVEL
             };
-
             let _: () = msg_send![ns_window, setLevel: level];
             tracing::info!("Set window level to {}", level);
-        }
+        });
     }
 
     /// Show the window (make visible and bring to front)
     pub fn show_window(window: &Window) {
-        use objc::runtime::Object;
-        use objc::{msg_send, sel, sel_impl};
-
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("Failed to get window handle: {:?}", e);
-                return;
-            }
-        };
-
-        let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() else {
-            tracing::warn!("Not an AppKit window handle");
-            return;
-        };
-
-        let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
-
-        unsafe {
-            let ns_window: *mut Object = msg_send![ns_view, window];
-            if ns_window.is_null() {
-                tracing::warn!("Failed to get NSWindow from NSView");
-                return;
-            }
-
-            // Make window visible and bring to front
+        update_ns_window(window, |ns_window| unsafe {
             let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<Object>()];
             tracing::info!("Window shown");
-        }
+        });
     }
 
-    /// Hide the window (minimize to dock or hide)
+    /// Hide the window without minimizing it.
     pub fn hide_window(window: &Window) {
-        use objc::runtime::Object;
-        use objc::{msg_send, sel, sel_impl};
-
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("Failed to get window handle: {:?}", e);
-                return;
-            }
-        };
-
-        let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() else {
-            tracing::warn!("Not an AppKit window handle");
-            return;
-        };
-
-        let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
-
-        unsafe {
-            let ns_window: *mut Object = msg_send![ns_view, window];
-            if ns_window.is_null() {
-                tracing::warn!("Failed to get NSWindow from NSView");
-                return;
-            }
-
-            // Order out (hide without minimizing)
+        update_ns_window(window, |ns_window| unsafe {
             let _: () = msg_send![ns_window, orderOut: std::ptr::null::<Object>()];
             tracing::info!("Window hidden");
-        }
+        });
     }
 
     /// Check if window is visible
     pub fn is_window_visible(window: &Window) -> bool {
-        use objc::runtime::{Object, BOOL, YES};
-        use objc::{msg_send, sel, sel_impl};
-
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(_) => return false,
-        };
-
-        let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() else {
-            return false;
-        };
-
-        let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
-
-        unsafe {
-            let ns_window: *mut Object = msg_send![ns_view, window];
-            if ns_window.is_null() {
-                return false;
-            }
-
+        let visible = with_ns_window(window, |ns_window| unsafe {
             let visible: BOOL = msg_send![ns_window, isVisible];
             visible == YES
-        }
+        });
+        matches!(visible, Ok(Some(true)))
     }
+
     /// Set window click-through (ignores mouse events)
     pub fn set_window_click_through(window: &Window, click_through: bool) {
-        use objc::runtime::Object;
-        use objc::{msg_send, sel, sel_impl};
-
-        let handle = match HasWindowHandle::window_handle(window) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("Failed to get window handle: {:?}", e);
-                return;
-            }
-        };
-
-        let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() else {
-            tracing::warn!("Not an AppKit window handle");
-            return;
-        };
-
-        let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
-
-        unsafe {
-            let ns_window: *mut Object = msg_send![ns_view, window];
-            if ns_window.is_null() {
-                tracing::warn!("Failed to get NSWindow from NSView");
-                return;
-            }
-
-            let ignore: objc::runtime::BOOL = if click_through {
-                objc::runtime::YES
-            } else {
-                objc::runtime::NO
-            };
+        update_ns_window(window, |ns_window| unsafe {
+            let ignore: BOOL = if click_through { YES } else { NO };
             let _: () = msg_send![ns_window, setIgnoresMouseEvents: ignore];
             tracing::info!("Set window click-through: {}", click_through);
-        }
+        });
+    }
+
+    #[cfg(test)]
+    #[gpui::test]
+    fn headless_window_skips_appkit(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, _| {
+            assert!(with_ns_window(window, |_| ()).unwrap().is_none());
+            show_window(window);
+            assert!(!is_window_visible(window));
+            hide_window(window);
+            set_window_always_on_top(window, true);
+            set_window_click_through(window, true);
+            super::overlay::configure(window).unwrap();
+        });
     }
 }
 
