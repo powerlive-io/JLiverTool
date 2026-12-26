@@ -6,134 +6,160 @@
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
+const { randomUUID } = require("node:crypto");
+const { pipeline } = require("node:stream/promises");
+const { json } = require("node:stream/consumers");
 
 const RELEASE_DIR = "release";
+const RELEASES_URL =
+  "https://api.github.com/repos/powerlive-io/JLiverTool/releases?per_page=100";
 
-function downloadFile(url, destPath) {
+function request(url) {
   return new Promise((resolve, reject) => {
-    const dir = path.dirname(destPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const file = fs.createWriteStream(destPath);
+    let response;
     https
       .get(url, { headers: { "User-Agent": "Node.js" } }, (res) => {
-        if (res.statusCode === 302 || res.statusCode === 301) {
-          file.close();
-          fs.unlinkSync(destPath);
-          downloadFile(res.headers.location, destPath).then(resolve).catch(reject);
-          return;
-        }
-        if (res.statusCode !== 200) {
-          file.close();
-          fs.unlinkSync(destPath);
-          reject(new Error(`HTTP ${res.statusCode}: ${url}`));
-          return;
-        }
-        res.pipe(file);
-        file.on("finish", () => {
-          file.close();
-          resolve();
+        response = res;
+        res.once("aborted", () => {
+          res.destroy(new Error(`Response aborted: ${url}`));
         });
+        resolve(res);
       })
       .on("error", (err) => {
-        fs.unlink(destPath, () => {});
-        reject(err);
+        // After headers, the stream consumer owns the result.
+        if (response) response.destroy(err);
+        else reject(err);
       });
   });
 }
 
-function downloadReleaseAssets(release) {
-  const tagDir = path.join(RELEASE_DIR, release.tag_name);
-  const assets = release.assets.filter((a) => !a.name.endsWith(".blockmap"));
-  if (assets.length === 0) return Promise.resolve();
-  return Promise.all(
-    assets.map((asset) => {
-      const dest = path.join(tagDir, asset.name);
-      if (fs.existsSync(dest)) {
-        console.log(`Skip (exists) ${release.tag_name}/${asset.name}`);
-        return Promise.resolve();
-      }
-      console.log(`Downloading ${release.tag_name}/${asset.name} ...`);
-      return downloadFile(asset.browser_download_url, dest);
-    })
-  );
+async function get(url) {
+  for (let redirects = 0; ; redirects++) {
+    const res = await request(url);
+    if (res.statusCode === 200) return res;
+
+    // Drain discarded bodies; their status already determines the outcome.
+    res.on("error", () => {}).resume();
+    if (
+      ![301, 302, 303, 307, 308].includes(res.statusCode) ||
+      !res.headers.location
+    ) {
+      throw new Error(`HTTP ${res.statusCode}: ${url}`);
+    }
+    if (redirects === 5) throw new Error(`Too many redirects: ${url}`);
+    url = new URL(res.headers.location, url).href;
+  }
 }
 
-const options = {
-  hostname: "api.github.com",
-  port: 443,
-  path: "/repos/powerlive-io/JLiverTool/releases",
-  method: "GET",
-  headers: {
-    "User-Agent": "Node.js",
-  },
-};
+async function listReleases() {
+  const releases = [];
+  let url = RELEASES_URL;
+  while (url) {
+    const res = await get(url);
+    const page = await json(res);
+    if (!Array.isArray(page)) throw new Error(`Invalid release list: ${url}`);
+    for (const release of page) {
+      release.assets = release.assets.filter(
+        (a) => !a.name.endsWith(".blockmap"),
+      );
+      releases.push(release);
+    }
+    url = res.headers.link?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+  }
+  return releases;
+}
 
-const req = https.request(options, (res) => {
-  let data = "";
-  res.on("data", (d) => {
-    data += d;
-  });
-  res.on("end", () => {
-    const releases = JSON.parse(data);
-    // list all releases with assets and desc
-    // set title & language
-    let html =
-      '<html lang="zh-CN"><head><meta charset="UTF-8"><title>JLiverTool Releases</title></head><body>';
+async function downloadAsset(tag, asset) {
+  const dir = path.join(RELEASE_DIR, tag);
+  const dest = path.join(dir, asset.name);
+  const existing = fs.statSync(dest, { throwIfNoEntry: false });
+  if (existing?.isFile() && existing.size === asset.size) {
+    console.log(`Skip (exists) ${tag}/${asset.name}`);
+    return;
+  }
 
-    html += "<h1>JLiverTool Releases</h1>";
-    // contact me
-    html +=
-      '<p>如有问题请联系 <a href="https://space.bilibili.com/475210">Xinrea</a></p>';
-    releases.forEach((release) => {
-      html += `<h2>${release.name}</h2>`;
-      // show published date in human readable format (GMT+8, 2024/01/01 08:00:00)
-      const published_at = new Date(release.published_at);
-      html += `<p>${published_at.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</p>`;
-      html += `<pre>${release.body}</pre>`;
-      html += "<ul>";
-      // list all assets except *.blockmap
-      release.assets.forEach((asset) => {
-        if (!asset.name.endsWith(".blockmap")) {
-          // download url need to be constructed as raw.vjoi.cn/jlivertool/ + tag_name + / + name
-          html += `<li><a href="https://raw.vjoi.cn/jlivertool/${release.tag_name}/${asset.name}">${asset.name}</a></li>`;
-        }
-      });
-      html += "</ul>";
-    });
-    html += "</body></html>";
-    fs.writeFileSync("releases.html", html);
+  console.log(`Downloading ${tag}/${asset.name} ...`);
+  fs.mkdirSync(dir, { recursive: true });
+  const res = await get(asset.browser_download_url);
+  // Keep the old file untouched until a complete replacement can be renamed.
+  const temp = path.join(dir, `${randomUUID()}.part`);
+  try {
+    await pipeline(res, fs.createWriteStream(temp, { flags: "wx" }));
+    const size = fs.statSync(temp).size;
+    if (asset.size != null && size !== asset.size) {
+      throw new Error(
+        `${asset.name}: expected ${asset.size} bytes, got ${size}`,
+      );
+    }
+    fs.renameSync(temp, dest);
+  } catch (err) {
+    fs.rmSync(temp, { force: true });
+    throw err;
+  }
+}
 
-    // auto download all release assets to ./release/tagname/
-    (async () => {
-      for (const release of releases) {
+async function downloadReleases(releases) {
+  let failures = 0;
+  for (const release of releases) {
+    await Promise.all(
+      release.assets.map(async (asset) => {
         try {
-          await downloadReleaseAssets(release);
-        } catch (e) {
-          console.error(`Download failed for ${release.tag_name}:`, e.message);
+          await downloadAsset(release.tag_name, asset);
+        } catch (err) {
+          failures++;
+          console.error(
+            `Download failed for ${release.tag_name}:`,
+            err.message,
+          );
         }
-      }
-      console.log("All releases downloaded to ./release/<tagname>/");
-    })();
-
-    // invoke scp to upload releases.html to server
-    const { exec } = require("child_process");
-    exec(
-      "scp releases.html jwebsite:/var/www/html/tools/index.html",
-      (err, stdout, stderr) => {
-        if (err) {
-          console.error(err);
-          return;
-        }
-        console.log(stdout);
-      },
+      }),
     );
+  }
+  if (failures) throw new Error(`${failures} asset download(s) failed`);
+  console.log("All releases downloaded to ./release/<tagname>/");
+}
+
+function htmlText(value) {
+  return (value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+async function buildMirror() {
+  const releases = await listReleases();
+  await downloadReleases(releases);
+  let html =
+    '<html lang="zh-CN"><head><meta charset="UTF-8"><title>JLiverTool Releases</title></head><body>';
+  html += "<h1>JLiverTool Releases</h1>";
+  html +=
+    '<p>如有问题请联系 <a href="https://space.bilibili.com/475210">Xinrea</a></p>';
+  releases.forEach((release) => {
+    html += `<h2>${htmlText(release.name)}</h2>`;
+    const published_at = new Date(release.published_at);
+    html += `<p>${published_at.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</p>`;
+    html += `<pre>${htmlText(release.body)}</pre>`;
+    html += "<ul>";
+    release.assets.forEach((asset) => {
+      const tag = release.tag_name.split("/").map(encodeURIComponent).join("/");
+      html += `<li><a href="https://raw.vjoi.cn/jlivertool/${tag}/${encodeURIComponent(asset.name)}">${htmlText(asset.name)}</a></li>`;
+    });
+    html += "</ul>";
   });
-});
+  html += "</body></html>";
+  fs.writeFileSync("releases.html", html);
+}
 
-req.on("error", (e) => {
-  console.error(e);
-});
+if (require.main === module) {
+  buildMirror()
+    .then(() => {
+      require("node:child_process").execFileSync(
+        "scp",
+        ["releases.html", "jwebsite:/var/www/html/tools/index.html"],
+        { stdio: "inherit" },
+      );
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
+}
 
-req.end();
+module.exports = { buildMirror };

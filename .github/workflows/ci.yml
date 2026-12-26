@@ -65,6 +65,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Run offline JavaScript tests
+        run: node --test
       - run: npm ci
       - run: npm run docs:typecheck
       - run: npm run docs:build
