@@ -5,6 +5,7 @@
 // Hide console window on Windows in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backend_updates;
 #[cfg(test)]
 mod live_stress;
 mod qr_login;
@@ -328,7 +329,7 @@ fn main() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Missing update manifest"))?;
         return install::apply_update(std::path::Path::new(manifest));
     }
-    let mock_messages_enabled = std::env::args().any(|arg| arg == MOCK_MESSAGES_FLAG);
+    let mock_messages_enabled = arguments.iter().any(|arg| arg == MOCK_MESSAGES_FLAG);
     // Get data directory and initialize logging
     let data_dir = get_data_dir();
     std::fs::create_dir_all(&data_dir)?;
@@ -474,21 +475,23 @@ fn main() -> Result<()> {
     let database = Arc::new(Database::new(&db_path)?);
     info!("Database initialized at {:?}", db_path);
 
-    // Initialize TTS manager
+    // Publish settings before any background check or room event can reach the UI.
     let tts_manager = Arc::new(TtsManager::new());
-    {
-        let config_read = config.read();
-        let cfg = config_read.get_config();
-        let profile = cfg.tts_provider.profile_key().and_then(|k| config_read.get(k));
-        tts_manager.set_source(cfg.tts_provider, profile.unwrap_or_default());
-        tts_manager.set_enabled(TtsEnabled {
-            danmu: cfg.tts_enabled,
-            gift: cfg.tts_gift_enabled,
-            superchat: cfg.tts_sc_enabled,
-        });
-        tts_manager.set_volume(cfg.tts_volume);
-    }
-    info!("TTS manager initialized");
+    let settings = config.read().get_config();
+    let auto_check = settings.auto_update_check && !update_failed;
+    let profile = settings
+        .tts_provider
+        .profile_key()
+        .and_then(|key| config.read().get(key));
+    tts_manager.set_source(settings.tts_provider, profile.unwrap_or_default());
+    tts_manager.set_enabled(TtsEnabled {
+        danmu: settings.tts_enabled,
+        gift: settings.tts_gift_enabled,
+        superchat: settings.tts_sc_enabled,
+    });
+    tts_manager.set_volume(settings.tts_volume);
+    jlivertool_ui::set_theme(&settings.theme);
+    let _ = event_sender.send(initial_settings(settings));
 
     // Start command handler in separate thread
     let event_sender_clone = event_sender.clone();
@@ -499,6 +502,9 @@ fn main() -> Result<()> {
     std::thread::spawn(move || {
         runtime.block_on(async move {
             tokio::spawn(app_log::maintain(logs_dir));
+            if auto_check {
+                backend_updates::check(event_sender_clone.clone(), backend_updates::Check::Startup);
+            }
             handle_commands(
                 command_rx,
                 event_sender_clone,
@@ -513,64 +519,6 @@ fn main() -> Result<()> {
             .await;
         });
     });
-
-    // Send initial config to UI
-    {
-        let config_read = config.read();
-        let cfg = config_read.get_config();
-
-        // Set initial theme
-        jlivertool_ui::set_theme(&cfg.theme);
-
-        let _ = event_sender.send(Event::ConfigLoaded {
-            always_on_top: cfg.always_on_top,
-            guard_effect: cfg.guard_effect,
-            level_effect: cfg.level_effect,
-            opacity: cfg.opacity,
-            lite_mode: cfg.lite_mode,
-            medal_display: cfg.medal_display,
-            interact_display: cfg.interact_display,
-            gift_display: cfg.gift_display,
-            theme: cfg.theme.clone(),
-            font_size: cfg.font_size,
-            tts_enabled: cfg.tts_enabled,
-            tts_gift_enabled: cfg.tts_gift_enabled,
-            tts_sc_enabled: cfg.tts_sc_enabled,
-            tts_volume: cfg.tts_volume,
-            max_danmu_count: cfg.max_danmu_count,
-            log_level: cfg.log_level.clone(),
-            auto_update_check: cfg.auto_update_check,
-        });
-
-        // Auto-check for updates on startup if enabled
-        if cfg.auto_update_check && !update_failed {
-            let event_tx = event_sender.clone();
-            let current_version = env!("CARGO_PKG_VERSION").to_string();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("Failed to create tokio runtime");
-
-                runtime.block_on(async move {
-                    match jlivertool_core::check_for_update(&current_version).await {
-                        Ok(update_info) => {
-                            let _ = event_tx.send(Event::UpdateCheckResult {
-                                has_update: update_info.has_update,
-                                current_version: update_info.current_version,
-                                latest_version: update_info.latest_version,
-                                release_url: update_info.release_url,
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!("Auto update check failed: {}", e);
-                        }
-                    }
-                });
-            });
-        }
-    }
 
     // Run UI on main thread with tray support
     // Tray icon is now initialized inside the GPUI event loop to avoid conflicts
@@ -595,6 +543,28 @@ fn main() -> Result<()> {
     );
 
     Ok(())
+}
+
+fn initial_settings(cfg: jlivertool_core::config::Config) -> Event {
+    Event::ConfigLoaded {
+        always_on_top: cfg.always_on_top,
+        guard_effect: cfg.guard_effect,
+        level_effect: cfg.level_effect,
+        opacity: cfg.opacity,
+        lite_mode: cfg.lite_mode,
+        medal_display: cfg.medal_display,
+        interact_display: cfg.interact_display,
+        gift_display: cfg.gift_display,
+        theme: cfg.theme,
+        font_size: cfg.font_size,
+        tts_enabled: cfg.tts_enabled,
+        tts_gift_enabled: cfg.tts_gift_enabled,
+        tts_sc_enabled: cfg.tts_sc_enabled,
+        tts_volume: cfg.tts_volume,
+        max_danmu_count: cfg.max_danmu_count,
+        log_level: cfg.log_level,
+        auto_update_check: cfg.auto_update_check,
+    }
 }
 
 /// One watch value binds the incarnation, HTTP credentials and socket identity.
@@ -771,24 +741,12 @@ async fn handle_commands(
         tts_manager.clone(),
     );
     tokio::spawn(session.run(switch_rx, room_rx, mock_messages_enabled));
-    if let Some(mut cookies) = config.read().get_cookies() {
-        let login = login.clone();
-        let mut startup = login.subscribe();
-        let config = config.clone();
-        let events = event_tx.clone();
-        tokio::spawn(async move {
-            cookies.ensure_buvid3();
-            let api = api.with_cookies(cookies.clone());
-            tokio::select! {
-                biased;
-                _ = startup.changed() => (),
-                result = api.nav() => finish_initial_login(&login, &config, &events, cookies, result),
-            }
-        });
+    if let Some(cookies) = config.read().get_cookies() {
+        start_initial_login(&login, &config, &event_tx, api, cookies);
     }
     let mut qr_login = qr_login::QrLogin::default();
-    let mut gift_query_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut gift_types_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut gift_query_task = None;
+    let mut gift_types_task = None;
     let update_running = Arc::new(AtomicBool::new(false));
     let (obs_tx, obs_rx) = tokio_mpsc::unbounded_channel();
     let obs_events = event_tx.clone();
@@ -814,29 +772,14 @@ async fn handle_commands(
                 request_id,
                 account_uid,
             } => {
-                if let Some(task) = gift_types_task.take() {
-                    task.abort();
-                }
+                abort_gift_task(&mut gift_types_task);
                 let api = login.borrow().api.clone();
-                let event_tx = event_tx.clone();
-                gift_types_task = Some(tokio::spawn(async move {
-                    let result = async {
-                        let nav = tokio::time::timeout(Duration::from_secs(30), api.nav())
-                            .await
-                            .map_err(|_| anyhow::anyhow!("验证登录状态超时，请稍后重试"))??;
-                        if !nav.is_login || nav.mid != Some(account_uid) {
-                            anyhow::bail!("登录状态已失效或账号已变更，请重新登录后查询");
-                        }
-                        api.get_gift_types().await
-                    }
-                    .await
-                    .map_err(|error: anyhow::Error| error.to_string());
-                    let _ = event_tx.send(Event::OnlineGiftTypesFetched {
-                        request_id,
-                        account_uid,
-                        result,
-                    });
-                }));
+                gift_types_task = Some(tokio::spawn(fetch_online_gift_types(
+                    api,
+                    event_tx.clone(),
+                    request_id,
+                    account_uid,
+                )));
             }
             UiCommand::QueryOnlineGifts {
                 request_id,
@@ -845,29 +788,17 @@ async fn handle_commands(
                 end,
                 filter,
             } => {
-                if let Some(task) = gift_query_task.take() {
-                    task.abort();
-                }
+                abort_gift_task(&mut gift_query_task);
                 let api = login.borrow().api.clone();
-                let event_tx = event_tx.clone();
-                gift_query_task = Some(tokio::spawn(async move {
-                    let result = async {
-                        let nav = tokio::time::timeout(Duration::from_secs(30), api.nav())
-                            .await
-                            .map_err(|_| anyhow::anyhow!("验证登录状态超时，请稍后重试"))??;
-                        if !nav.is_login || nav.mid != Some(account_uid) {
-                            anyhow::bail!("登录状态已失效或账号已变更，请重新登录后查询");
-                        }
-                        api.get_received_gifts(&begin, &end, &filter).await
-                    }
-                    .await
-                    .map_err(|error: anyhow::Error| error.to_string());
-                    let _ = event_tx.send(Event::OnlineGiftsFetched {
-                        request_id,
-                        account_uid,
-                        result,
-                    });
-                }));
+                gift_query_task = Some(tokio::spawn(query_online_gifts(
+                    api,
+                    event_tx.clone(),
+                    request_id,
+                    account_uid,
+                    begin,
+                    end,
+                    filter,
+                )));
             }
             UiCommand::RequestQrLogin { request_id } => {
                 qr_login.start(request_id, login.borrow().api.clone(), event_tx.clone(), None);
@@ -891,12 +822,8 @@ async fn handle_commands(
             }
             UiCommand::RequestLogout => {
                 qr_login.abort();
-                if let Some(task) = gift_types_task.take() {
-                    task.abort();
-                }
-                if let Some(task) = gift_query_task.take() {
-                    task.abort();
-                }
+                abort_gift_task(&mut gift_types_task);
+                abort_gift_task(&mut gift_query_task);
                 logout(&config, &login, &event_tx, |previous| async move {
                     previous.logout().await
                 });
@@ -911,23 +838,8 @@ async fn handle_commands(
             }
             UiCommand::Room { session, command } => {
                 if let Err(error) = room_tx.send((session, command)) {
-                    use jlivertool_ui::app::RoomCommand;
                     let (_, command) = error.0;
-                    let failure = match command {
-                        RoomCommand::Authenticated { login, action } => RoomEvent::ActionFinished {
-                            login,
-                            operation: action.operation(),
-                            success: false,
-                        },
-                        RoomCommand::FetchAudienceList { request_id } => {
-                            RoomEvent::AudienceListFailed { request_id }
-                        }
-                        RoomCommand::FetchGuardList { request_id, page } => {
-                            RoomEvent::GuardListFailed { request_id, page }
-                        }
-                        RoomCommand::ClearHistory(scope) => RoomEvent::DataClearFailed(scope),
-                    };
-                    let _ = event_tx.send(failure.in_session(session));
+                    let _ = event_tx.send(room_command_failure(command).in_session(session));
                 }
             }
             UiCommand::UpdateWindowSettings {
@@ -942,61 +854,33 @@ async fn handle_commands(
                     "Updating window settings: lite_mode={lite_mode}, medal_display={medal_display}, interact_display={interact_display}, gift_display={gift_display}, guard_effect={guard_effect}, level_effect={level_effect}"
                 );
 
-                if let Err(e) = config.write().set_many(&[
-                    ("lite_mode", lite_mode.into()),
-                    ("medal_display", medal_display.into()),
-                    ("interact_display", interact_display.into()),
-                    ("gift_display", gift_display.into()),
-                    ("guard_effect", guard_effect.into()),
-                    ("level_effect", level_effect.into()),
-                ]) {
-                    error!("Failed to save window settings: {e}");
-                }
+                report_save_error(
+                    "window settings",
+                    config.write().set_many(&[
+                        ("lite_mode", lite_mode.into()),
+                        ("medal_display", medal_display.into()),
+                        ("interact_display", interact_display.into()),
+                        ("gift_display", gift_display.into()),
+                        ("guard_effect", guard_effect.into()),
+                        ("level_effect", level_effect.into()),
+                    ]),
+                );
             }
             UiCommand::UpdateOpacity(opacity) => {
-                info!("Updating opacity to {}", opacity);
-
-                let config_write = config.write();
-                if let Err(e) = config_write.set("opacity", opacity) {
-                    error!("Failed to save opacity: {}", e);
-                }
+                save_setting(&config, "opacity", "opacity", opacity);
             }
             UiCommand::UpdateTheme(theme) => {
-                info!("Updating theme to {}", theme);
-
-                let config_write = config.write();
-                if let Err(e) = config_write.set("theme", &theme) {
-                    error!("Failed to save theme: {}", e);
-                } else {
-                    jlivertool_ui::set_theme(&theme);
-                }
+                update_theme(&config, &theme);
             }
             UiCommand::UpdateFontSize(font_size) => {
-                info!("Updating font size to {}", font_size);
-
-                let config_write = config.write();
-                if let Err(e) = config_write.set("font_size", font_size) {
-                    error!("Failed to save font_size: {}", e);
-                }
+                save_setting(&config, "font_size", "font size", font_size);
             }
             UiCommand::UpdateAlwaysOnTop(always_on_top) => {
-                info!("Updating always on top to {}", always_on_top);
-
-                let config_write = config.write();
-                if let Err(e) = config_write.set("always_on_top", always_on_top) {
-                    error!("Failed to save always_on_top: {}", e);
-                }
+                save_setting(&config, "always_on_top", "always on top", always_on_top);
             }
             UiCommand::FetchUserInfo { uid, request_id } => {
-                let api_read = login.borrow().api.clone();
-                let event_tx = event_tx.clone();
-
-                tokio::spawn(async move {
-                    let result = api_read.get_user_info(uid).await.map_err(|e| {
-                        error!("Failed to fetch user info for {}: {}", uid, e);
-                    });
-                    let _ = event_tx.send(Event::UserInfoFetched { uid, request_id, result });
-                });
+                let api = login.borrow().api.clone();
+                tokio::spawn(fetch_user_info(api, event_tx.clone(), uid, request_id));
             }
             UiCommand::SaveWindowBounds {
                 window_type,
@@ -1011,212 +895,56 @@ async fn handle_commands(
                     width,
                     height,
                 };
-                if let Err(e) = config.write().set_window_config(window_type, window_config) {
-                    error!("Failed to save window bounds: {}", e);
-                }
+                report_save_error(
+                    "window bounds",
+                    config.write().set_window_config(window_type, window_config),
+                );
             }
             UiCommand::SaveDashboardLayout(layout) => {
-                if let Err(e) = config.write().set_dashboard_layout(layout) {
-                    error!("Failed to save dashboard layout: {}", e);
-                }
+                report_save_error(
+                    "dashboard layout",
+                    config.write().set_dashboard_layout(layout),
+                );
             }
             UiCommand::UpdateTtsEnabled {
                 danmu,
                 gift,
                 superchat,
             } => {
-                info!(
-                    "Updating TTS enabled: danmu={}, gift={}, superchat={}",
-                    danmu, gift, superchat
-                );
-                if let Err(e) = config.write().set_many(&[
-                    ("tts_enabled", danmu.into()),
-                    ("tts_gift_enabled", gift.into()),
-                    ("tts_sc_enabled", superchat.into()),
-                ]) {
-                    error!("Failed to save TTS switches: {e}");
-                    continue;
-                }
-                tts_manager.set_enabled(TtsEnabled {
+                let enabled = TtsEnabled {
                     danmu,
                     gift,
                     superchat,
-                });
+                };
+                update_tts_enabled(&config, &tts_manager, enabled);
             }
             UiCommand::UpdateTtsVolume(volume) => {
-                info!("Updating TTS volume to {}", volume);
-                if let Err(e) = config.write().set("tts_volume", volume) {
-                    error!("Failed to save tts_volume: {}", e);
-                } else {
-                    tts_manager.set_volume(volume);
-                }
+                update_tts_volume(&config, &tts_manager, volume);
             }
             UiCommand::UpdateTtsProvider(provider) => {
-                let store = config.read();
-                if let Err(e) = store.set("tts_provider", provider) {
-                    error!("Failed to save tts_provider: {}", e);
-                    continue;
-                }
-                let profile = provider.profile_key().and_then(|k| store.get(k));
-                tts_manager.set_source(provider, profile.unwrap_or_default());
+                update_tts_provider(&config, &tts_manager, provider);
             }
             UiCommand::UpdateTtsProfile(provider, profile) => {
-                let Some(key) = provider.profile_key() else { continue };
-                let store = config.read();
-                if let Err(e) = store.set(key, &profile) {
-                    error!("Failed to save TTS profile: {e}");
-                    continue;
-                }
-                if store.get("tts_provider") == Some(provider) {
-                    tts_manager.set_source(provider, profile);
-                }
+                update_tts_profile(&config, &tts_manager, provider, profile);
             }
-            UiCommand::FetchTtsModels { provider, mut reply } => {
-                let profile: Option<jlivertool_core::config::TtsProfile> =
-                    provider.profile_key().and_then(|k| config.read().get(k));
-                if let Some(profile) = profile {
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = reply.closed() => {}
-                            result = jlivertool_core::tts::list_models(provider, &profile.api_key) => {
-                                let _ = reply.send(result.map_err(|e| format!("{e:#}")));
-                            }
-                        }
-                    });
-                }
+            UiCommand::FetchTtsModels { provider, reply } => {
+                fetch_tts_models(&config, provider, reply);
             }
             UiCommand::TestTts => {
                 info!("Testing TTS");
                 tts_manager.test();
             }
             UiCommand::RefreshPlugins => {
-                info!("Refreshing plugins list");
-                let plugins_dir = config.read().data_dir().join("plugins");
-                info!("Plugins directory: {:?}", plugins_dir);
-
-                // Rescan plugins directory
-                let pm = plugin_manager.lock();
-                // Clear existing plugins and rescan
-                pm.clear_plugins();
-                match pm.scan_plugins_dir(&plugins_dir) {
-                    Ok(loaded) => {
-                        info!("Refreshed plugins: {:?}", loaded);
-                    }
-                    Err(e) => {
-                        warn!("Failed to scan plugins directory: {}", e);
-                    }
-                }
-
-                // Send updated plugin list to UI
-                let plugin_events: Vec<jlivertool_core::events::PluginInfoEvent> = pm
-                    .get_plugins_with_paths()
-                    .into_iter()
-                    .map(|(meta, path)| jlivertool_core::events::PluginInfoEvent {
-                        id: meta.id,
-                        name: meta.name,
-                        author: meta.author,
-                        desc: meta.desc,
-                        version: meta.version,
-                        path,
-                    })
-                    .collect();
-                info!("Sending {} plugins to UI", plugin_events.len());
-
-                let _ = event_tx.send(Event::PluginsRefreshed {
-                    plugins: plugin_events,
-                });
+                refresh_plugins(&config, &plugin_manager, &event_tx);
             }
             UiCommand::ImportPlugin(github_url) => {
-                info!("Importing plugin from GitHub: {}", github_url);
-                let plugins_dir = config.read().data_dir().join("plugins");
-                let pm = plugin_manager.clone();
-                let event_tx = event_tx.clone();
-                let download = pm.lock().download_plugin_from_github(github_url, plugins_dir);
-
-                tokio::spawn(async move {
-                    match download.await {
-                        Ok(staged) => {
-                            let mut pm = pm.lock();
-                            match pm.install_plugin(staged) {
-                                Ok(plugin_id) => {
-                                    info!("Successfully imported plugin: {}", plugin_id);
-                                    let _ = event_tx.send(Event::PluginImportResult {
-                                        success: true,
-                                        message: format!("插件 {} 导入成功", plugin_id),
-                                    });
-
-                                    // Refresh plugins list
-                                    let plugin_events: Vec<
-                                        jlivertool_core::events::PluginInfoEvent,
-                                    > = pm
-                                        .get_plugins_with_paths()
-                                        .into_iter()
-                                        .map(|(meta, path)| {
-                                            jlivertool_core::events::PluginInfoEvent {
-                                                id: meta.id,
-                                                name: meta.name,
-                                                author: meta.author,
-                                                desc: meta.desc,
-                                                version: meta.version,
-                                                path,
-                                            }
-                                        })
-                                        .collect();
-                                    let _ = event_tx.send(Event::PluginsRefreshed {
-                                        plugins: plugin_events,
-                                    });
-                                }
-                                Err(e) => {
-                                    error!("Failed to load plugin: {}", e);
-                                    let _ = event_tx.send(Event::PluginImportResult {
-                                        success: false,
-                                        message: format!("加载插件失败: {}", e),
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            error!("Failed to download plugin: {}", e);
-                            let _ = event_tx.send(Event::PluginImportResult {
-                                success: false,
-                                message: format!("下载失败: {}", e),
-                            });
-                        }
-                    }
-                });
+                import_plugin(&config, &plugin_manager, &event_tx, github_url);
             }
             UiCommand::RemovePlugin {
                 plugin_id,
                 plugin_path,
             } => {
-                info!("Removing plugin: {} at {:?}", plugin_id, plugin_path);
-                let pm = plugin_manager.lock();
-
-                match pm.remove_plugin(&plugin_id, &plugin_path) {
-                    Ok(()) => {
-                        info!("Successfully removed plugin: {}", plugin_id);
-
-                        // Send updated plugin list to UI
-                        let plugin_events: Vec<jlivertool_core::events::PluginInfoEvent> = pm
-                            .get_plugins_with_paths()
-                            .into_iter()
-                            .map(|(meta, path)| jlivertool_core::events::PluginInfoEvent {
-                                id: meta.id,
-                                name: meta.name,
-                                author: meta.author,
-                                desc: meta.desc,
-                                version: meta.version,
-                                path,
-                            })
-                            .collect();
-                        let _ = event_tx.send(Event::PluginsRefreshed {
-                            plugins: plugin_events,
-                        });
-                    }
-                    Err(e) => {
-                        error!("Failed to remove plugin: {}", e);
-                    }
-                }
+                remove_plugin(&plugin_manager, &event_tx, plugin_id, plugin_path);
             }
             UiCommand::UpdateAdvancedSettings {
                 max_danmu,
@@ -1229,95 +957,392 @@ async fn handle_commands(
                 update_advanced_settings(&config.write(), max_danmu, &log_level, &log_filter);
             }
             UiCommand::OpenDataFolder => {
-                info!("Opening data folder");
-                let data_dir = config.read().data_dir();
-                // Open the folder using the system's default file manager
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("open").arg(&data_dir).spawn();
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(&data_dir)
-                        .spawn();
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&data_dir)
-                        .spawn();
-                }
+                open_data_folder(&config);
             }
             UiCommand::CheckForUpdate => {
-                if update_running.load(Ordering::Acquire) { continue; }
-                info!("Checking for updates...");
-                let event_tx = event_tx.clone();
-                let current_version = env!("CARGO_PKG_VERSION").to_string();
-                tokio::spawn(async move {
-                    match jlivertool_core::check_for_update(&current_version).await {
-                        Ok(update_info) => {
-                            let _ = event_tx.send(Event::UpdateCheckResult {
-                                has_update: update_info.has_update,
-                                current_version: update_info.current_version,
-                                latest_version: update_info.latest_version,
-                                release_url: update_info.release_url,
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(Event::UpdateCheckResult {
-                                has_update: false,
-                                current_version,
-                                latest_version: String::new(),
-                                release_url: String::new(),
-                                error: Some(e.to_string()),
-                            });
-                        }
-                    }
-                });
+                if !update_running.load(Ordering::Acquire) {
+                    backend_updates::check(event_tx.clone(), backend_updates::Check::Manual);
+                }
             }
             UiCommand::DownloadAndInstallUpdate { version } => {
-                if update_running.swap(true, Ordering::AcqRel) { continue; }
-                let running = update_running.clone();
-                let event_tx = event_tx.clone();
-                tokio::spawn(async move {
-                    let result = async {
-                        let prepared = jlivertool_core::update::install::prepare_update(&version, |progress| {
-                            let _ = event_tx.send(Event::UpdateInstallProgress(progress));
-                        }).await?;
-                        tokio::task::spawn_blocking(move || prepared.launch()).await??;
-                        Ok::<(), anyhow::Error>(())
-                    }.await;
-                    match result {
-                        Ok(()) => { let _ = event_tx.send(Event::UpdateReadyToRestart); }
-                        Err(error) => {
-                            error!("Update failed: {error:#}");
-                            running.store(false, Ordering::Release);
-                            let _ = event_tx.send(Event::UpdateInstallFailed {
-                                version, release_url: String::new(), error: format!("{error:#}"),
-                            });
-                        }
-                    }
-                });
+                backend_updates::install(&update_running, &event_tx, version);
             }
             UiCommand::UpdateAutoUpdateCheck(enabled) => {
-                info!("Updating auto update check setting: {}", enabled);
-                if let Err(e) = config.write().set("auto_update_check", enabled) {
-                    error!("Failed to save auto_update_check: {}", e);
-                }
+                set_auto_update_check(&config, enabled);
             }
             UiCommand::UpdatePluginPorts { ws_port, http_port } => {
-                info!("Updating plugin ports: WS={}, HTTP={}", ws_port, http_port);
-                if let Err(e) = config.write().set_many(&[
-                    ("plugin_ws_port", ws_port.into()),
-                    ("plugin_http_port", http_port.into()),
-                ]) {
-                    error!("Failed to save plugin ports: {e}");
-                }
+                update_plugin_ports(&config, ws_port, http_port);
             }
         }
     }
+}
+
+fn start_initial_login(
+    login: &watch::Sender<Login>,
+    config: &Arc<RwLock<ConfigStore>>,
+    event_tx: &EventSender,
+    api: BiliApi,
+    mut cookies: Cookies,
+) {
+    let login = login.clone();
+    let mut startup = login.subscribe();
+    let config = config.clone();
+    let events = event_tx.clone();
+    tokio::spawn(async move {
+        cookies.ensure_buvid3();
+        let api = api.with_cookies(cookies.clone());
+        tokio::select! {
+            biased;
+            _ = startup.changed() => (),
+            result = api.nav() => finish_initial_login(&login, &config, &events, cookies, result),
+        }
+    });
+}
+
+fn abort_gift_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task.take() {
+        task.abort();
+    }
+}
+
+async fn verify_gift_account(
+    nav: impl std::future::Future<Output = Result<NavData>>,
+    account_uid: u64,
+) -> Result<()> {
+    let nav = tokio::time::timeout(Duration::from_secs(30), nav)
+        .await
+        .map_err(|_| anyhow::anyhow!("验证登录状态超时，请稍后重试"))??;
+    if !nav.is_login || nav.mid != Some(account_uid) {
+        anyhow::bail!("登录状态已失效或账号已变更，请重新登录后查询");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_gifts_require_the_requested_logged_in_account() {
+    let nav = |is_login, mid| {
+        std::future::ready(Ok(NavData {
+            is_login,
+            mid,
+            ..NavData::default()
+        }))
+    };
+    assert!(verify_gift_account(nav(true, Some(7)), 7).await.is_ok());
+    assert!(verify_gift_account(nav(false, Some(7)), 7).await.is_err());
+    assert!(verify_gift_account(nav(true, Some(8)), 7).await.is_err());
+    assert!(verify_gift_account(nav(true, None), 7).await.is_err());
+}
+
+async fn fetch_online_gift_types(
+    api: BiliApi,
+    event_tx: EventSender,
+    request_id: u64,
+    account_uid: u64,
+) {
+    let result = async {
+        verify_gift_account(api.nav(), account_uid).await?;
+        api.get_gift_types().await
+    }
+    .await
+    .map_err(|error| error.to_string());
+    let _ = event_tx.send(Event::OnlineGiftTypesFetched {
+        request_id,
+        account_uid,
+        result,
+    });
+}
+
+async fn query_online_gifts(
+    api: BiliApi,
+    event_tx: EventSender,
+    request_id: u64,
+    account_uid: u64,
+    begin: String,
+    end: String,
+    filter: jlivertool_core::bilibili::api::GiftStreamFilter,
+) {
+    let result = async {
+        verify_gift_account(api.nav(), account_uid).await?;
+        api.get_received_gifts(&begin, &end, &filter).await
+    }
+    .await
+    .map_err(|error| error.to_string());
+    let _ = event_tx.send(Event::OnlineGiftsFetched {
+        request_id,
+        account_uid,
+        result,
+    });
+}
+
+fn room_command_failure(command: jlivertool_ui::app::RoomCommand) -> RoomEvent {
+    use jlivertool_ui::app::RoomCommand;
+    match command {
+        RoomCommand::Authenticated { login, action } => RoomEvent::ActionFinished {
+            login,
+            operation: action.operation(),
+            success: false,
+        },
+        RoomCommand::FetchAudienceList { request_id } => {
+            RoomEvent::AudienceListFailed { request_id }
+        }
+        RoomCommand::FetchGuardList { request_id, page } => {
+            RoomEvent::GuardListFailed { request_id, page }
+        }
+        RoomCommand::ClearHistory(scope) => RoomEvent::DataClearFailed(scope),
+    }
+}
+
+async fn fetch_user_info(api: BiliApi, event_tx: EventSender, uid: u64, request_id: u64) {
+    let result = api.get_user_info(uid).await.map_err(|e| {
+        error!("Failed to fetch user info for {}: {}", uid, e);
+    });
+    let _ = event_tx.send(Event::UserInfoFetched {
+        uid,
+        request_id,
+        result,
+    });
+}
+
+fn report_save_error(setting: &str, result: Result<()>) {
+    if let Err(e) = result {
+        error!("Failed to save {setting}: {e}");
+    }
+}
+
+fn save_setting(
+    config: &RwLock<ConfigStore>,
+    key: &str,
+    label: &str,
+    value: impl serde::Serialize + std::fmt::Display,
+) {
+    info!("Updating {label} to {value}");
+    report_save_error(key, config.write().set(key, value));
+}
+
+fn update_theme(config: &RwLock<ConfigStore>, theme: &str) {
+    info!("Updating theme to {}", theme);
+    let config_write = config.write();
+    if let Err(e) = config_write.set("theme", theme) {
+        error!("Failed to save theme: {}", e);
+    } else {
+        jlivertool_ui::set_theme(theme);
+    }
+}
+
+fn update_tts_enabled(config: &RwLock<ConfigStore>, tts_manager: &TtsManager, enabled: TtsEnabled) {
+    info!(
+        "Updating TTS enabled: danmu={}, gift={}, superchat={}",
+        enabled.danmu, enabled.gift, enabled.superchat
+    );
+    if let Err(e) = config.write().set_many(&[
+        ("tts_enabled", enabled.danmu.into()),
+        ("tts_gift_enabled", enabled.gift.into()),
+        ("tts_sc_enabled", enabled.superchat.into()),
+    ]) {
+        error!("Failed to save TTS switches: {e}");
+        return;
+    }
+    tts_manager.set_enabled(enabled);
+}
+
+fn update_tts_volume(config: &RwLock<ConfigStore>, tts_manager: &TtsManager, volume: f32) {
+    info!("Updating TTS volume to {}", volume);
+    if let Err(e) = config.write().set("tts_volume", volume) {
+        error!("Failed to save tts_volume: {}", e);
+    } else {
+        tts_manager.set_volume(volume);
+    }
+}
+
+fn update_tts_provider(
+    config: &RwLock<ConfigStore>,
+    tts_manager: &TtsManager,
+    provider: jlivertool_core::config::TtsProvider,
+) {
+    let store = config.read();
+    if let Err(e) = store.set("tts_provider", provider) {
+        error!("Failed to save tts_provider: {}", e);
+        return;
+    }
+    let profile = provider.profile_key().and_then(|k| store.get(k));
+    tts_manager.set_source(provider, profile.unwrap_or_default());
+}
+
+fn update_tts_profile(
+    config: &RwLock<ConfigStore>,
+    tts_manager: &TtsManager,
+    provider: jlivertool_core::config::TtsProvider,
+    profile: jlivertool_core::config::TtsProfile,
+) {
+    let Some(key) = provider.profile_key() else {
+        return;
+    };
+    let store = config.read();
+    if let Err(e) = store.set(key, &profile) {
+        error!("Failed to save TTS profile: {e}");
+        return;
+    }
+    if store.get("tts_provider") == Some(provider) {
+        tts_manager.set_source(provider, profile);
+    }
+}
+
+fn fetch_tts_models(
+    config: &RwLock<ConfigStore>,
+    provider: jlivertool_core::config::TtsProvider,
+    mut reply: tokio::sync::oneshot::Sender<
+        Result<Vec<jlivertool_core::tts::CatalogModel>, String>,
+    >,
+) {
+    let profile: Option<jlivertool_core::config::TtsProfile> =
+        provider.profile_key().and_then(|k| config.read().get(k));
+    if let Some(profile) = profile {
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = reply.closed() => {}
+                result = jlivertool_core::tts::list_models(provider, &profile.api_key) => {
+                    let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+                }
+            }
+        });
+    }
+}
+
+fn update_plugin_ports(config: &RwLock<ConfigStore>, ws_port: u16, http_port: u16) {
+    info!("Updating plugin ports: WS={}, HTTP={}", ws_port, http_port);
+    report_save_error(
+        "plugin ports",
+        config.write().set_many(&[
+            ("plugin_ws_port", ws_port.into()),
+            ("plugin_http_port", http_port.into()),
+        ]),
+    );
+}
+
+fn plugin_list(pm: &PluginManager) -> Vec<jlivertool_core::events::PluginInfoEvent> {
+    pm.get_plugins_with_paths()
+        .into_iter()
+        .map(|(meta, path)| jlivertool_core::events::PluginInfoEvent {
+            id: meta.id,
+            name: meta.name,
+            author: meta.author,
+            desc: meta.desc,
+            version: meta.version,
+            path,
+        })
+        .collect()
+}
+
+fn refresh_plugins(
+    config: &RwLock<ConfigStore>,
+    plugin_manager: &parking_lot::Mutex<PluginManager>,
+    event_tx: &EventSender,
+) {
+    info!("Refreshing plugins list");
+    let plugins_dir = config.read().data_dir().join("plugins");
+    info!("Plugins directory: {:?}", plugins_dir);
+
+    let pm = plugin_manager.lock();
+    pm.clear_plugins();
+    match pm.scan_plugins_dir(&plugins_dir) {
+        Ok(loaded) => info!("Refreshed plugins: {:?}", loaded),
+        Err(e) => warn!("Failed to scan plugins directory: {}", e),
+    }
+
+    let plugins = plugin_list(&pm);
+    info!("Sending {} plugins to UI", plugins.len());
+    let _ = event_tx.send(Event::PluginsRefreshed { plugins });
+}
+
+fn import_plugin(
+    config: &RwLock<ConfigStore>,
+    plugin_manager: &Arc<parking_lot::Mutex<PluginManager>>,
+    event_tx: &EventSender,
+    github_url: String,
+) {
+    info!("Importing plugin from GitHub: {}", github_url);
+    let plugins_dir = config.read().data_dir().join("plugins");
+    let pm = plugin_manager.clone();
+    let event_tx = event_tx.clone();
+    // Snapshot the registry in command order, then download without the lock.
+    let download = pm
+        .lock()
+        .download_plugin_from_github(github_url, plugins_dir);
+    tokio::spawn(async move {
+        let staged = match download.await {
+            Ok(staged) => staged,
+            Err(e) => {
+                error!("Failed to download plugin: {}", e);
+                let _ = event_tx.send(Event::PluginImportResult {
+                    success: false,
+                    message: format!("下载失败: {}", e),
+                });
+                return;
+            }
+        };
+        let mut pm = pm.lock();
+        match pm.install_plugin(staged) {
+            Ok(plugin_id) => {
+                info!("Successfully imported plugin: {}", plugin_id);
+                let _ = event_tx.send(Event::PluginImportResult {
+                    success: true,
+                    message: format!("插件 {} 导入成功", plugin_id),
+                });
+                let _ = event_tx.send(Event::PluginsRefreshed {
+                    plugins: plugin_list(&pm),
+                });
+            }
+            Err(e) => {
+                error!("Failed to load plugin: {}", e);
+                let _ = event_tx.send(Event::PluginImportResult {
+                    success: false,
+                    message: format!("加载插件失败: {}", e),
+                });
+            }
+        }
+    });
+}
+
+fn remove_plugin(
+    plugin_manager: &parking_lot::Mutex<PluginManager>,
+    event_tx: &EventSender,
+    plugin_id: String,
+    plugin_path: PathBuf,
+) {
+    info!("Removing plugin: {} at {:?}", plugin_id, plugin_path);
+    let pm = plugin_manager.lock();
+    match pm.remove_plugin(&plugin_id, &plugin_path) {
+        Ok(()) => {
+            info!("Successfully removed plugin: {}", plugin_id);
+            let _ = event_tx.send(Event::PluginsRefreshed {
+                plugins: plugin_list(&pm),
+            });
+        }
+        Err(e) => error!("Failed to remove plugin: {}", e),
+    }
+}
+
+fn open_data_folder(config: &RwLock<ConfigStore>) {
+    info!("Opening data folder");
+    let data_dir = config.read().data_dir();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&data_dir).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer")
+        .arg(&data_dir)
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(&data_dir)
+        .spawn();
+}
+
+fn set_auto_update_check(config: &RwLock<ConfigStore>, enabled: bool) {
+    info!("Updating auto update check setting: {}", enabled);
+    report_save_error(
+        "auto_update_check",
+        config.write().set("auto_update_check", enabled),
+    );
 }
 
 /// Handle incoming WebSocket message
@@ -1336,19 +1361,7 @@ fn handle_message(
         "DANMU_MSG" | "DANMU_MSG_MIRROR" => {
             if let Some(mut danmu) = DanmuMessage::from_raw(body, None) {
                 danmu.is_mirror = base_cmd == "DANMU_MSG_MIRROR";
-                // Store in database (only non-generated messages)
-                if !danmu.is_generated {
-                    #[cfg(test)]
-                    let started = std::time::Instant::now();
-                    if let Err(e) = database.insert_danmu(room_id, &danmu) {
-                        warn!("Failed to store danmu: {}", e);
-                    }
-                    #[cfg(test)]
-                    live_stress::record_write(started);
-                }
-                // TTS for danmu
-                tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
-                session.publish(RoomEvent::NewDanmu(danmu));
+                emit_danmu(danmu, room_id, session, database, tts_manager);
             }
         }
         "SEND_GIFT" => {
@@ -1363,39 +1376,12 @@ fn handle_message(
         }
         "USER_TOAST_MSG" => {
             if let Some(guard) = GuardMessage::from_raw(body, room_id) {
-                match database.insert_guard(&guard) {
-                    Ok(false) => return,
-                    Ok(true) => {}
-                    Err(e) => warn!("Failed to store guard: {}", e),
-                }
-                info!(
-                    "New guard: {} x{} (¥{:.2})",
-                    jlivertool_core::types::guard_level_name(guard.guard_level),
-                    guard.num,
-                    guard.price as f64 / 1000.0
-                );
-                session.publish(RoomEvent::NewGuard(guard));
+                emit_guard(guard, session, database);
             }
         }
         "SUPER_CHAT_MESSAGE" => {
             if let Some(sc) = SuperChatMessage::from_raw(body, room_id) {
-                #[cfg(test)]
-                let started = std::time::Instant::now();
-                match database.insert_superchat(&sc) {
-                    Ok(false) => return,
-                    Ok(true) => {}
-                    Err(e) => warn!("Failed to store superchat: {}", e),
-                }
-                #[cfg(test)]
-                live_stress::record_write(started);
-                info!("New superchat: ¥{}", sc.price);
-                // TTS for superchat
-                tts_manager.speak(TtsMessage::superchat(
-                    &sc.sender.uname,
-                    sc.price,
-                    &sc.message,
-                ));
-                session.publish(RoomEvent::NewSuperChat(sc));
+                emit_superchat(sc, session, database, tts_manager);
             }
         }
         "INTERACT_WORD" => {
@@ -1430,40 +1416,45 @@ fn handle_message(
         }
         "WARNING" => {
             if let Some(warning) = WarningMessage::from_raw(body) {
-                warn!("Received warning: {}", warning.msg);
-                // Show system notification
-                if let Err(e) = Notification::new()
-                    .summary("直播警告")
-                    .body(&warning.msg)
-                    .show()
-                {
-                    error!("Failed to show warning notification: {}", e);
-                }
-                session.publish(RoomEvent::Warning(warning));
+                emit_warning(warning, session);
             }
         }
         "CUT_OFF" => {
             if let Some(cutoff) = CutOffMessage::from_raw(body) {
-                info!("Received cutoff: {}", cutoff.msg);
-                // Show system notification
-                if let Err(e) = Notification::new()
-                    .summary("直播切断")
-                    .body(&cutoff.msg)
-                    .show()
-                {
-                    error!("Failed to show cutoff notification: {}", e);
-                }
-                session.publish(RoomEvent::CutOff(cutoff));
+                emit_cutoff(cutoff, session);
             }
         }
-        // Gift-related cmds we currently ignore — log to detect protocol shifts.
-        "COMBO_SEND" | "POPULARITY_RED_POCKET_NEW" | "POPULARITY_RED_POCKET_WINNER_LIST" => {
-            tracing::debug!("Unhandled gift-related WS cmd={base_cmd}");
+        _ => log_unhandled_command(base_cmd),
+    }
+}
+
+fn emit_danmu(
+    danmu: DanmuMessage,
+    room_id: u64,
+    session: &RoomSession,
+    database: &Database,
+    tts_manager: &TtsManager,
+) {
+    if !danmu.is_generated {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        if let Err(e) = database.insert_danmu(room_id, &danmu) {
+            warn!("Failed to store danmu: {}", e);
         }
-        _ => {
-            if base_cmd.contains("GIFT") || base_cmd.contains("COMBO") {
-                tracing::debug!("Unhandled gift-like WS cmd={base_cmd}");
-            }
+        #[cfg(test)]
+        live_stress::record_write(started);
+    }
+    tts_manager.speak(TtsMessage::danmu(&danmu.sender.uname, &danmu.content));
+    session.publish(RoomEvent::NewDanmu(danmu));
+}
+
+/// Suppress only confirmed replays; storage failures must not block live delivery.
+fn is_replay(kind: &str, insert: Result<bool>) -> bool {
+    match insert {
+        Ok(inserted) => !inserted,
+        Err(e) => {
+            warn!("Failed to store {kind}: {e}");
+            false
         }
     }
 }
@@ -1471,15 +1462,13 @@ fn handle_message(
 fn emit_gift(
     gift: GiftMessage,
     session: &RoomSession,
-    database: &Arc<Database>,
-    tts_manager: &Arc<TtsManager>,
+    database: &Database,
+    tts_manager: &TtsManager,
 ) {
     #[cfg(test)]
     let started = std::time::Instant::now();
-    match database.insert_gift(&gift) {
-        Ok(false) => return,
-        Ok(true) => {}
-        Err(e) => warn!("Failed to store gift: {}", e),
+    if is_replay("gift", database.insert_gift(&gift)) {
+        return;
     }
     #[cfg(test)]
     live_stress::record_write(started);
@@ -1493,6 +1482,68 @@ fn emit_gift(
         gift.num,
     ));
     session.publish(RoomEvent::NewGift(gift));
+}
+
+fn emit_guard(guard: GuardMessage, session: &RoomSession, database: &Database) {
+    if is_replay("guard", database.insert_guard(&guard)) {
+        return;
+    }
+    info!(
+        "New guard: {} x{} (¥{:.2})",
+        jlivertool_core::types::guard_level_name(guard.guard_level),
+        guard.num,
+        guard.price as f64 / 1000.0
+    );
+    session.publish(RoomEvent::NewGuard(guard));
+}
+
+fn emit_superchat(
+    sc: SuperChatMessage,
+    session: &RoomSession,
+    database: &Database,
+    tts_manager: &TtsManager,
+) {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    if is_replay("superchat", database.insert_superchat(&sc)) {
+        return;
+    }
+    #[cfg(test)]
+    live_stress::record_write(started);
+    info!("New superchat: ¥{}", sc.price);
+    tts_manager.speak(TtsMessage::superchat(&sc.sender.uname, sc.price, &sc.message));
+    session.publish(RoomEvent::NewSuperChat(sc));
+}
+
+fn emit_warning(warning: WarningMessage, session: &RoomSession) {
+    warn!("Received warning: {}", warning.msg);
+    show_room_notification("warning", "直播警告", &warning.msg);
+    session.publish(RoomEvent::Warning(warning));
+}
+
+fn emit_cutoff(cutoff: CutOffMessage, session: &RoomSession) {
+    info!("Received cutoff: {}", cutoff.msg);
+    show_room_notification("cutoff", "直播切断", &cutoff.msg);
+    session.publish(RoomEvent::CutOff(cutoff));
+}
+
+fn show_room_notification(kind: &str, summary: &str, message: &str) {
+    if let Err(e) = Notification::new().summary(summary).body(message).show() {
+        error!("Failed to show {kind} notification: {e}");
+    }
+}
+
+fn log_unhandled_command(base_cmd: &str) {
+    // Gift-related cmds we currently ignore — log to detect protocol shifts.
+    match base_cmd {
+        "COMBO_SEND" | "POPULARITY_RED_POCKET_NEW" | "POPULARITY_RED_POCKET_WINNER_LIST" => {
+            tracing::debug!("Unhandled gift-related WS cmd={base_cmd}");
+        }
+        _ if base_cmd.contains("GIFT") || base_cmd.contains("COMBO") => {
+            tracing::debug!("Unhandled gift-like WS cmd={base_cmd}");
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
