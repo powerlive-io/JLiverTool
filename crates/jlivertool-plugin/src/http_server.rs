@@ -253,10 +253,13 @@ fn inject_script_into_html(html: &str) -> String {
         }) else {
             break;
         };
-        let name = opening.split_ascii_whitespace().next().unwrap_or_default();
+        let name = opening
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default();
         if name.eq_ignore_ascii_case("head") {
-            let before = &html[..html.len() - after.len()];
-            return format!("{before}\n{script_tag}{after}");
+            rest = after;
+            break;
         }
         if !name.eq_ignore_ascii_case("html") && !name.eq_ignore_ascii_case("!doctype") {
             break;
@@ -264,18 +267,25 @@ fn inject_script_into_html(html: &str) -> String {
         rest = after;
     }
 
-    // Fallback: inject at the beginning of the document
-    log::warn!("Could not find <head> tag, injecting at beginning");
-    format!("{}\n{}", script_tag, html)
+    // If the document omits <head>, still preserve its doctype and <html>.
+    let before = &html[..html.len() - rest.len()];
+    format!("{before}\n{script_tag}{rest}")
 }
 
 #[test]
 fn injection_preserves_unicode_offsets_and_ignores_header_elements() {
-    for head in ["<HEAD>", "<Head lang=\"zh\" data-label='a>b'>"] {
-        let prefix = format!("<!doctype html><!-- İ <head lang='en'> --><html>{head}");
+    for opening in [
+        "<html><HEAD>",
+        "<html><Head lang=\"zh\" data-label='a>b'>",
+        "<html/><head>",
+        "<html><head/>",
+        "<html>",
+    ] {
+        let prefix = format!("<!doctype html><!-- İ <head lang='en'> -->{opening}");
         let html = inject_script_into_html(&format!("{prefix}标题"));
         assert!(html.starts_with(&format!("{prefix}\n<script>")));
         assert!(html.ends_with("</script>标题"));
     }
-    assert!(inject_script_into_html("<header>title</header>").starts_with("<script>"));
+    assert!(inject_script_into_html("<header>title</header>")
+        .ends_with("</script><header>title</header>"));
 }
