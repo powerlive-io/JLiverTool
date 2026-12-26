@@ -138,25 +138,46 @@ impl BiliWsMessage {
         self.buffer
     }
 
-    /// Parse buffer into PackResult
+    /// Parse one packet. The socket uses `packets` for batched binary messages.
     pub fn parse(&self) -> Result<PackResult> {
-        if self.buffer.len() < 16 {
-            return Err(anyhow!("Buffer too short"));
+        let mut packets = Self::packets(&self.buffer);
+        let packet = packets.next().context("Empty WebSocket message")??;
+        if packet.len() != self.buffer.len() {
+            bail!("Expected a single WebSocket packet");
         }
+        Self::decode(packet)
+    }
 
-        let packet_len = Self::read_u32_be(&self.buffer, 0);
-        let header_len = Self::read_u16_be(&self.buffer, 4);
-        let ver = WsBodyVer::try_from(Self::read_u16_be(&self.buffer, 6))?;
-        let op = MessageOp::try_from(Self::read_u32_be(&self.buffer, 8))?;
-        let seq = Self::read_u32_be(&self.buffer, 12);
+    /// Both the wire and decompressed payloads use the same framing. Stop
+    /// only when the boundary of the next packet cannot be determined.
+    fn packets(mut bytes: &[u8]) -> impl Iterator<Item = Result<&[u8]>> {
+        std::iter::from_fn(move || {
+            if bytes.is_empty() {
+                return None;
+            }
+            let remaining = std::mem::take(&mut bytes);
+            if remaining.len() < 16 {
+                return Some(Err(anyhow!("Truncated WebSocket header")));
+            }
+            let len = Self::read_u32_be(remaining, 0) as usize;
+            if !(16..=remaining.len()).contains(&len) {
+                return Some(Err(anyhow!("Invalid WebSocket packet length: {len}")));
+            }
+            let (packet, rest) = remaining.split_at(len);
+            bytes = rest;
+            let header = Self::read_u16_be(packet, 4);
+            if header != 16 {
+                return Some(Err(anyhow!("Invalid WebSocket header length: {header}")));
+            }
+            Some(Ok(packet))
+        })
+    }
 
-        if header_len != 16 {
-            bail!("Invalid WebSocket header length: {header_len}");
-        }
-        let data = self
-            .buffer
-            .get(header_len as usize..packet_len as usize)
-            .context("Invalid WebSocket packet length")?;
+    fn decode(packet: &[u8]) -> Result<PackResult> {
+        let ver = WsBodyVer::try_from(Self::read_u16_be(packet, 6))?;
+        let op = MessageOp::try_from(Self::read_u32_be(packet, 8))?;
+        let seq = Self::read_u32_be(packet, 12);
+        let data = &packet[16..];
         let mut body = Vec::new();
 
         match op {
@@ -171,12 +192,7 @@ impl BiliWsMessage {
                 }
             }
             MessageOp::SendMsgReply => {
-                debug!(
-                    "Received msg: length={}, ver={:?}",
-                    packet_len - header_len as u32,
-                    ver
-                );
-
+                debug!("Received msg: length={}, ver={:?}", data.len(), ver);
                 match ver {
                     WsBodyVer::Normal => {
                         if let Ok(json) = serde_json::from_slice(data) {
@@ -184,14 +200,10 @@ impl BiliWsMessage {
                         }
                     }
                     WsBodyVer::Deflate => {
-                        if let Ok(decompressed) = Self::inflate_deflate(data) {
-                            body = Self::parse_decompressed(&decompressed);
-                        }
+                        body = Self::decompress(flate2::read::ZlibDecoder::new(data))?;
                     }
                     WsBodyVer::Brotli => {
-                        if let Ok(decompressed) = Self::inflate_brotli(data) {
-                            body = Self::parse_decompressed(&decompressed);
-                        }
+                        body = Self::decompress(brotli::Decompressor::new(data, 4096))?;
                     }
                     _ => {
                         warn!("Unknown message body version: {:?}", ver);
@@ -204,8 +216,8 @@ impl BiliWsMessage {
         }
 
         Ok(PackResult {
-            packet_len,
-            header_len,
+            packet_len: packet.len() as u32,
+            header_len: 16,
             ver,
             op,
             seq,
@@ -213,58 +225,28 @@ impl BiliWsMessage {
         })
     }
 
-    /// Parse decompressed buffer into JSON bodies
-    fn parse_decompressed(buffer: &[u8]) -> Vec<Value> {
-        let mut bodies = Vec::new();
-        let mut offset = 0;
-
-        while offset < buffer.len() {
-            if buffer.len() - offset < 16 {
-                break;
-            }
-
-            let packet_len = Self::read_u32_be(buffer, offset) as usize;
-            let header_len = 16;
-
-            if offset + packet_len > buffer.len() {
-                break;
-            }
-
-            let data = &buffer[offset + header_len..offset + packet_len];
-            if let Ok(json) = serde_json::from_slice::<Value>(data) {
-                bodies.push(json);
-            }
-
-            offset += packet_len;
-        }
-
-        bodies
-    }
-
-    /// Decompress deflate data using pooled buffer
-    fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>> {
+    fn decompress(decoder: impl Read) -> Result<Vec<Value>> {
+        // Match tungstenite's default maximum message size after expansion.
+        const MAX_BYTES: u64 = 64 * 1024 * 1024;
         DECOMPRESS_BUFFER.with(|buf| {
             let mut buffer = buf.borrow_mut();
             buffer.clear();
-
-            let mut decoder = flate2::read::ZlibDecoder::new(data);
-            decoder.read_to_end(&mut buffer)?;
-
-            // Return a copy of the decompressed data
-            Ok(buffer.clone())
-        })
-    }
-
-    /// Decompress brotli data using pooled buffer
-    fn inflate_brotli(data: &[u8]) -> Result<Vec<u8>> {
-        DECOMPRESS_BUFFER.with(|buf| {
-            let mut buffer = buf.borrow_mut();
-            buffer.clear();
-
-            brotli::BrotliDecompress(&mut std::io::Cursor::new(data), &mut *buffer)?;
-
-            // Return a copy of the decompressed data
-            Ok(buffer.clone())
+            if decoder.take(MAX_BYTES + 1).read_to_end(&mut buffer)? > MAX_BYTES as usize {
+                bail!("Decompressed WebSocket message too large");
+            }
+            let mut bodies = Vec::new();
+            for packet in Self::packets(&buffer) {
+                match packet {
+                    Ok(packet) => {
+                        if let Ok(json) = serde_json::from_slice(&packet[16..]) {
+                            bodies.push(json);
+                        }
+                    }
+                    Err(err) if bodies.is_empty() => return Err(err),
+                    Err(err) => warn!("Malformed packet after live messages: {err}"),
+                }
+            }
+            Ok(bodies)
         })
     }
 
@@ -388,19 +370,26 @@ impl BiliWebSocket {
         while let Some(msg) = socket.next().await {
             match msg? {
                 Message::Binary(data) => {
-                    let pack = BiliWsMessage::from_buffer(data).parse()?;
-                    if pack.op != MessageOp::AuthReply {
-                        continue;
+                    let mut packets = BiliWsMessage::packets(&data);
+                    for packet in packets.by_ref() {
+                        let pack = BiliWsMessage::decode(packet?)?;
+                        if pack.op != MessageOp::AuthReply {
+                            continue;
+                        }
+                        let code = pack
+                            .body
+                            .first()
+                            .and_then(|body| body["code"].as_i64())
+                            .context("Missing or invalid WebSocket auth code")?;
+                        if code != 0 {
+                            bail!("WebSocket authentication failed (code {code})");
+                        }
+                        self.connected.store(true, Ordering::SeqCst);
+                        let _ = self.event_tx.send(WsEvent::Connected);
+                        let _ = self.event_tx.send(WsEvent::Authenticated);
+                        self.dispatch(packets);
+                        return Ok(socket);
                     }
-                    let code = pack
-                        .body
-                        .first()
-                        .and_then(|body| body["code"].as_i64())
-                        .context("Missing or invalid WebSocket auth code")?;
-                    if code != 0 {
-                        bail!("WebSocket authentication failed (code {code})");
-                    }
-                    return Ok(socket);
                 }
                 Message::Close(_) => break,
                 _ => {}
@@ -409,13 +398,35 @@ impl BiliWebSocket {
         bail!("WebSocket closed before authentication")
     }
 
+    fn dispatch<'a>(&self, packets: impl Iterator<Item = Result<&'a [u8]>>) {
+        for packet in packets {
+            let pack = match packet.and_then(BiliWsMessage::decode) {
+                Ok(pack) => pack,
+                Err(err) => {
+                    warn!("Failed to parse WebSocket message: {err}");
+                    continue;
+                }
+            };
+            match pack.op {
+                MessageOp::KeepAliveReply => {
+                    if let Some(count) = pack.body.first().and_then(|body| body["count"].as_u64()) {
+                        let _ = self.event_tx.send(WsEvent::HeartbeatReply(count as u32));
+                    }
+                }
+                MessageOp::SendMsgReply => {
+                    for body in pack.body {
+                        let _ = self.event_tx.send(WsEvent::Message(body));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn run_session(&self) -> Result<()> {
         let socket = timeout(CONNECT_TIMEOUT, self.authenticate())
             .await
             .context("WebSocket connection or authentication timed out")??;
-        self.connected.store(true, Ordering::SeqCst);
-        let _ = self.event_tx.send(WsEvent::Connected);
-        let _ = self.event_tx.send(WsEvent::Authenticated);
 
         // Neither half may outlive this future. The first interval tick is immediate.
         let (mut write, mut read) = socket.split();
@@ -438,28 +449,7 @@ impl BiliWebSocket {
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                let pack = match BiliWsMessage::from_buffer(data).parse() {
-                    Ok(pack) => pack,
-                    Err(err) => {
-                        warn!("Failed to parse WebSocket message: {}", err);
-                        continue;
-                    }
-                };
-                match pack.op {
-                    MessageOp::KeepAliveReply => {
-                        if let Some(count) =
-                            pack.body.first().and_then(|body| body["count"].as_u64())
-                        {
-                            let _ = self.event_tx.send(WsEvent::HeartbeatReply(count as u32));
-                        }
-                    }
-                    MessageOp::SendMsgReply => {
-                        for body in pack.body {
-                            let _ = self.event_tx.send(WsEvent::Message(body));
-                        }
-                    }
-                    _ => {}
-                }
+                self.dispatch(BiliWsMessage::packets(&data));
             }
             Ok(())
         };
@@ -710,6 +700,85 @@ mod tests {
                 "{next:?}"
             );
         }
+    }
+
+    fn message(ver: WsBodyVer, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut packet = BiliWsMessage::new(MessageOp::SendMsgReply, "").into_bytes();
+        BiliWsMessage::write_u16_be(&mut packet, 6, ver as u16);
+        match ver {
+            WsBodyVer::Normal => packet.extend_from_slice(data),
+            WsBodyVer::Deflate => {
+                let mut writer = flate2::write::ZlibEncoder::new(&mut packet, Default::default());
+                writer.write_all(data).unwrap();
+                writer.finish().unwrap();
+            }
+            WsBodyVer::Brotli => {
+                brotli::CompressorWriter::new(&mut packet, 4096, 1, 20)
+                    .write_all(data)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let len = packet.len() as u32;
+        BiliWsMessage::write_u32_be(&mut packet, 0, len);
+        packet
+    }
+
+    #[test]
+    fn invalid_inner_boundaries_are_rejected_without_panicking() {
+        for ver in [WsBodyVer::Deflate, WsBodyVer::Brotli] {
+            let mut inner = message(WsBodyVer::Normal, b"1");
+            for len in [0, 1, 15, 18, u32::MAX] {
+                BiliWsMessage::write_u32_be(&mut inner, 0, len);
+                assert!(BiliWsMessage::from_buffer(message(ver, &inner))
+                    .parse()
+                    .is_err());
+            }
+            BiliWsMessage::write_u32_be(&mut inner, 0, 17);
+            BiliWsMessage::write_u16_be(&mut inner, 4, 0);
+            assert!(BiliWsMessage::from_buffer(message(ver, &inner))
+                .parse()
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn delivers_batched_packets_in_order_and_recovers_after_bad_envelopes() {
+        let mut conn = TestConnection::start().await;
+        let normal = |data: &[u8]| message(WsBodyVer::Normal, data);
+        let auth = BiliWsMessage::new(MessageOp::AuthReply, r#"{"code":0}"#).into_bytes();
+        conn.server
+            .send(Message::Binary([auth, normal(b"1")].concat()))
+            .await
+            .unwrap();
+        assert!(matches!(conn.next_event().await, WsEvent::Connected));
+        assert!(matches!(conn.next_event().await, WsEvent::Authenticated));
+        conn.expect_heartbeat().await;
+        let batch = [
+            normal(b"2"),
+            normal(b"3"),
+            message(WsBodyVer::Deflate, &[0; 16]),
+            message(WsBodyVer::Deflate, &[normal(b"4"), normal(b"5")].concat()),
+            message(WsBodyVer::Brotli, &normal(b"6")),
+            message(WsBodyVer::Brotli, &[normal(b"7"), vec![0; 8]].concat()),
+        ];
+        conn.server
+            .send(Message::Binary(batch.concat()))
+            .await
+            .unwrap();
+        conn.server
+            .send(Message::Binary(normal(b"8")))
+            .await
+            .unwrap();
+        for expected in 1..=8 {
+            assert!(
+                matches!(conn.next_event().await, WsEvent::Message(value) if value == expected)
+            );
+        }
+        conn.client.disconnect();
+        conn.expect_closed().await;
+        conn.task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
