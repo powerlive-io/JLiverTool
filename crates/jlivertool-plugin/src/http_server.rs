@@ -233,16 +233,35 @@ fn inject_script_into_html(html: &str) -> String {
 
     // Tag names are ASCII. Unicode case conversion can change byte offsets
     // before the tag, making those offsets invalid in the original document.
-    let lower = html.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("<head") {
-        let tail = &html[start + "<head".len()..];
-        if !tail.starts_with('>') && !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+    let mut rest = html;
+    while let Some((_, tag)) = rest.split_once('<') {
+        if let Some(comment) = tag.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, rest)| rest);
             continue;
         }
-        if let Some(end) = tail.find('>') {
-            let (before, after) = html.split_at(start + "<head".len() + end + 1);
+        let mut quote = None;
+        let Some((opening, after)) = tag.split_once(|c| match quote {
+            Some(q) if c == q => {
+                quote = None;
+                false
+            }
+            None if matches!(c, '"' | '\'') => {
+                quote = Some(c);
+                false
+            }
+            _ => quote.is_none() && c == '>',
+        }) else {
+            break;
+        };
+        let name = opening.split_ascii_whitespace().next().unwrap_or_default();
+        if name.eq_ignore_ascii_case("head") {
+            let before = &html[..html.len() - after.len()];
             return format!("{before}\n{script_tag}{after}");
         }
+        if !name.eq_ignore_ascii_case("html") && !name.eq_ignore_ascii_case("!doctype") {
+            break;
+        }
+        rest = after;
     }
 
     // Fallback: inject at the beginning of the document
@@ -252,8 +271,8 @@ fn inject_script_into_html(html: &str) -> String {
 
 #[test]
 fn injection_preserves_unicode_offsets_and_ignores_header_elements() {
-    for head in ["<HEAD>", "<Head lang=\"zh\">"] {
-        let prefix = format!("<!-- İ -->{head}");
+    for head in ["<HEAD>", "<Head lang=\"zh\" data-label='a>b'>"] {
+        let prefix = format!("<!doctype html><!-- İ <head lang='en'> --><html>{head}");
         let html = inject_script_into_html(&format!("{prefix}标题"));
         assert!(html.starts_with(&format!("{prefix}\n<script>")));
         assert!(html.ends_with("</script>标题"));
