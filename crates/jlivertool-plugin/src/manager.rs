@@ -229,6 +229,45 @@ impl PluginManager {
             .map(|p| (**p).clone())
     }
 
+    // Resolve the current validated entry at click time, including after a reimport.
+    fn plugin_url(&self, plugin_id: &str, plugin_path: &Path) -> Result<reqwest::Url> {
+        let plugin = self
+            .get_plugin(plugin_id)
+            .filter(|plugin| plugin.path == plugin_path)
+            .context("Plugin no longer loaded at the selected path")?;
+        let http_port = self.http_port().context("Plugin HTTP server not running")?;
+        let ws_port = self
+            .ws_server()
+            .context("Plugin WebSocket server not running")?
+            .port();
+        ensure!(
+            plugin.path.parent() == self.plugins_dir.as_deref(),
+            "Plugin is not in the served plugins directory"
+        );
+        let folder = plugin
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid plugin folder name")?;
+
+        // The HTTP route expects the folder (not the metadata ID) and a nested path.
+        let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{http_port}/"))?;
+        url.path_segments_mut()
+            .expect("HTTP URLs support path segments")
+            .push(folder)
+            .extend(plugin.meta.index.split('/').filter(|part| !part.is_empty()));
+        url.query_pairs_mut()
+            .append_pair("ws_port", &ws_port.to_string());
+        Ok(url)
+    }
+
+    pub fn open_plugin(&self, plugin_id: &str, plugin_path: &Path) -> Result<()> {
+        let url = self.plugin_url(plugin_id, plugin_path)?;
+        log::info!("Opening plugin in browser: {url}");
+        open::that_detached(url.as_str())?;
+        Ok(())
+    }
+
     /// Clear all loaded plugins
     pub fn clear_plugins(&self) {
         self.plugins.write().unwrap().clear();
@@ -369,11 +408,6 @@ impl PluginManager {
             fs::create_dir(&staged)?;
             Self::download_github_folder(client, &contents_url, &branch, response, &staged).await?;
             let meta = validate_plugin(&staged)?;
-            // The desktop Open action always requests this URL.
-            ensure!(
-                staged.join("index.html").is_file(),
-                "Missing plugin index.html"
-            );
             let previous = snapshot
                 .into_iter()
                 .find(|plugin| plugin.path == destination);

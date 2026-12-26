@@ -48,7 +48,8 @@ use gpui::*;
 use jlivertool_core::{database::Database, events::{ClearScope, Event, RoomOperation}, types::RoomId};
 #[cfg(not(target_family = "wasm"))]
 use std::{
-    cell::{Cell, RefCell}, path::PathBuf, rc::Rc,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::Duration,
 };
 
@@ -390,10 +391,11 @@ impl MainView {
             });
 
             view.on_plugin_open({
-                let entity = entity.clone();
-                move |plugin_id, plugin_name, plugin_path, window, cx| {
-                    let _ = entity.update(cx, |view, cx| {
-                        view.open_plugin_in_browser(plugin_id, plugin_name, plugin_path, window, cx);
+                let tx = command_tx.clone();
+                move |plugin_id, _plugin_name, plugin_path, _window, _cx| {
+                    let _ = tx.send(UiCommand::OpenPlugin {
+                        plugin_id,
+                        plugin_path,
                     });
                 }
             });
@@ -1522,54 +1524,6 @@ impl MainView {
             if self.room.is_some() {
                 self.audience_view.update(cx, AudienceView::fetch_data);
             }
-        }
-    }
-
-    /// Open plugin in the system's default browser
-    fn open_plugin_in_browser(
-        &self,
-        _plugin_id: String,
-        _plugin_name: String,
-        plugin_path: PathBuf,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        let http_port = match self.http_port {
-            Some(port) => port,
-            None => {
-                tracing::error!("HTTP port not set, cannot open plugin in browser");
-                return;
-            }
-        };
-
-        let ws_port = match self.ws_port {
-            Some(port) => port,
-            None => {
-                tracing::error!("WebSocket port not set, cannot open plugin in browser");
-                return;
-            }
-        };
-
-        // Get the folder name from the plugin path
-        let folder_name = match plugin_path.file_name() {
-            Some(name) => name.to_string_lossy().to_string(),
-            None => {
-                tracing::error!("Invalid plugin path: {:?}", plugin_path);
-                return;
-            }
-        };
-
-        // Build the URL for the plugin
-        let url = format!(
-            "http://127.0.0.1:{}/{}/index.html?ws_port={}",
-            http_port, folder_name, ws_port
-        );
-
-        tracing::info!("Opening plugin in browser: {}", url);
-
-        // Open in the system's default browser
-        if let Err(e) = open::that(&url) {
-            tracing::error!("Failed to open plugin in browser: {}", e);
         }
     }
 }

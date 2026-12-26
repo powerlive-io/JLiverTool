@@ -144,6 +144,11 @@ pub enum UiCommand {
     RefreshPlugins,
     /// Import plugin from GitHub URL
     ImportPlugin(String),
+    /// Open the currently loaded entry for the selected plugin
+    OpenPlugin {
+        plugin_id: String,
+        plugin_path: std::path::PathBuf,
+    },
     /// Remove a plugin by ID and path
     RemovePlugin {
         plugin_id: String,

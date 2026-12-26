@@ -231,32 +231,61 @@ fn inject_script_into_html(html: &str) -> String {
     // Create inline script tag with the full script content
     let script_tag = format!("<script>\n{}\n</script>", JLIVER_API_JS);
 
-    // Try to inject after <head> tag
-    if let Some(pos) = html.to_lowercase().find("<head>") {
-        let insert_pos = pos + 6; // Length of "<head>"
-        let mut result = String::with_capacity(html.len() + script_tag.len() + 1);
-        result.push_str(&html[..insert_pos]);
-        result.push('\n');
-        result.push_str(&script_tag);
-        result.push_str(&html[insert_pos..]);
-        return result;
-    }
-
-    // Try to inject after <head ...> with attributes
-    let lower = html.to_lowercase();
-    if let Some(head_start) = lower.find("<head") {
-        if let Some(head_end) = lower[head_start..].find('>') {
-            let insert_pos = head_start + head_end + 1;
-            let mut result = String::with_capacity(html.len() + script_tag.len() + 1);
-            result.push_str(&html[..insert_pos]);
-            result.push('\n');
-            result.push_str(&script_tag);
-            result.push_str(&html[insert_pos..]);
-            return result;
+    // Tag names are ASCII. Unicode case conversion can change byte offsets
+    // before the tag, making those offsets invalid in the original document.
+    let mut rest = html;
+    while let Some((_, tag)) = rest.split_once('<') {
+        if let Some(comment) = tag.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, rest)| rest);
+            continue;
         }
+        let mut quote = None;
+        let Some((opening, after)) = tag.split_once(|c| match quote {
+            Some(q) if c == q => {
+                quote = None;
+                false
+            }
+            None if matches!(c, '"' | '\'') => {
+                quote = Some(c);
+                false
+            }
+            _ => quote.is_none() && c == '>',
+        }) else {
+            break;
+        };
+        let name = opening
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("head") {
+            rest = after;
+            break;
+        }
+        if !name.eq_ignore_ascii_case("html") && !name.eq_ignore_ascii_case("!doctype") {
+            break;
+        }
+        rest = after;
     }
 
-    // Fallback: inject at the beginning of the document
-    log::warn!("Could not find <head> tag, injecting at beginning");
-    format!("{}\n{}", script_tag, html)
+    // If the document omits <head>, still preserve its doctype and <html>.
+    let before = &html[..html.len() - rest.len()];
+    format!("{before}\n{script_tag}{rest}")
+}
+
+#[test]
+fn injection_preserves_unicode_offsets_and_ignores_header_elements() {
+    for opening in [
+        "<html><HEAD>",
+        "<html><Head lang=\"zh\" data-label='a>b'>",
+        "<html/><head>",
+        "<html><head/>",
+        "<html>",
+    ] {
+        let prefix = format!("<!doctype html><!-- İ <head lang='en'> -->{opening}");
+        let html = inject_script_into_html(&format!("{prefix}标题"));
+        assert!(html.starts_with(&format!("{prefix}\n<script>")));
+        assert!(html.ends_with("</script>标题"));
+    }
+    assert!(inject_script_into_html("<header>title</header>")
+        .ends_with("</script><header>title</header>"));
 }
